@@ -95,35 +95,30 @@ jobs:
       matrix:
         include:
           # Windows x86-64：zip + msi
-          - os: windows-2022
+          - os: windows-latest
             name: windows-x64
             package: windows
             target: x86_64-pc-windows-msvc
             wix_arch: x64
-          # Windows arm64：zip + msi（windows-11-arm 仅对公开仓库开放）
-          - os: windows-11-arm
+          # Windows arm64：zip + msi（windows-11-vs2026-arm 仅对公开仓库开放）
+          - os: windows-11-vs2026-arm
             name: windows-arm64
             package: windows
             target: aarch64-pc-windows-msvc
             wix_arch: arm64
-          # macOS x86-64：dmg（在 arm64 runner 上交叉编译）
+          # 共用一个 macOS 实例，分别生成两种架构的 DMG
           - os: macos-latest
-            name: macos-x64
+            name: macos
             package: macos
-            target: x86_64-apple-darwin
-          # macOS arm64：dmg
-          - os: macos-latest
-            name: macos-arm64
-            package: macos
-            target: aarch64-apple-darwin
-          # Linux x86-64：AppImage（22.04 = glibc 2.35，兼容性更好）
-          - os: ubuntu-22.04
+            target: aarch64-apple-darwin,x86_64-apple-darwin
+          # Linux x86-64：AppImage
+          - os: ubuntu-latest
             name: linux-x64
             package: linux
             target: x86_64-unknown-linux-gnu
             appimage_arch: x86_64
           # Linux arm64：AppImage
-          - os: ubuntu-22.04-arm
+          - os: ubuntu-26.04-arm
             name: linux-arm64
             package: linux
             target: aarch64-unknown-linux-gnu
@@ -137,7 +132,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libwayland-dev libgl1-mesa-dev libegl1-mesa-dev \
+            libwayland-dev libgl-dev libegl-dev \
             libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxinerama-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             pkg-config patchelf file curl
@@ -160,8 +155,7 @@ jobs:
         run: python packaging/ci/apply-ci-profile.py
 
       - name: 编译（release + opt-level=z + fat LTO）
-        env:
-          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.package == 'macos' && '11.0' || '' }}
+        if: matrix.package != 'macos'
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: 打包 zip + msi（Windows）
@@ -176,12 +170,16 @@ jobs:
             -ArchName '${{ matrix.name }}' `
             -OutDir 'dist'
 
-      - name: 打包 dmg（macOS）
+      - name: 编译并打包 DMG（macOS arm64 和 x64）
         if: matrix.package == 'macos'
         env:
           VERSION: ${{ needs.meta.outputs.version }}
           BUILD_VERSION: ${{ needs.meta.outputs.msi_version }}
-        run: bash packaging/macos/package.sh "$VERSION" "${{ matrix.target }}" "${{ matrix.name }}" "dist"
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+          bash packaging/macos/package.sh "$VERSION" aarch64-apple-darwin macos-arm64 dist
+          bash packaging/macos/package.sh "$VERSION" x86_64-apple-darwin macos-x64 dist
 
       - name: 打包 AppImage（Linux）
         if: matrix.package == 'linux'
@@ -264,12 +262,22 @@ jobs:
           retention-days: 30
           compression-level: 0
 
-      - name: 上传 DMG
+      - name: 上传 DMG（macos-arm64）
         if: matrix.package == 'macos'
         uses: actions/upload-artifact@v4
         with:
-          name: TianyiCloud-${{ needs.meta.outputs.version }}-${{ matrix.name }}-dmg
-          path: dist/*.dmg
+          name: TianyiCloud-${{ needs.meta.outputs.version }}-macos-arm64-dmg
+          path: dist/*-macos-arm64.dmg
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+      - name: 上传 DMG（macos-x64）
+        if: matrix.package == 'macos'
+        uses: actions/upload-artifact@v4
+        with:
+          name: TianyiCloud-${{ needs.meta.outputs.version }}-macos-x64-dmg
+          path: dist/*-macos-x64.dmg
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
