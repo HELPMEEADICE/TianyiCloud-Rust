@@ -813,26 +813,32 @@ pub async fn upload_folder_contents_recursive(
     control: &TransferControl,
 ) -> Result<usize> {
     let mut count = 0usize;
-    let mut entries = tokio::fs::read_dir(local_dir).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        // 每个条目开始前响应暂停/取消
+    // 显式保存每层的父目录和迭代位置，深层目录无需递归轮询 future。
+    let mut stack = vec![(folder_id.to_owned(), tokio::fs::read_dir(local_dir).await?)];
+    let total = Arc::new(AtomicU64::new(0));
+    while let Some((folder_id, entries)) = stack.last_mut() {
         control.checkpoint().await?;
+        let Some(entry) = entries.next_entry().await? else {
+            stack.pop();
+            continue;
+        };
         let path = entry.path();
         let ft = entry.file_type().await?;
         if ft.is_dir() {
             let name = entry.file_name().to_str().unwrap_or("folder").to_string();
             let child = client.create_folder(folder_id, &name).await?;
-            let sub = upload_folder_contents_recursive(
-                client,
-                &child.id,
-                &path,
-                opts,
-                progress.clone(),
-                control,
-            );
-            count += Box::pin(sub).await?;
+            stack.push((child.id, tokio::fs::read_dir(&path).await?));
         } else {
-            match upload(client, folder_id, &path, opts, progress.clone(), control).await? {
+            // upload 回报单文件累计值（完成时可能重复），每个文件只取一次起始偏移。
+            let offset = total.load(Ordering::Relaxed);
+            let total = total.clone();
+            let progress = progress.clone();
+            let report = Arc::new(move |bytes: u64| {
+                let done = offset.saturating_add(bytes);
+                total.store(done, Ordering::Relaxed);
+                progress(done);
+            });
+            match upload(client, folder_id, &path, opts, report, control).await? {
                 UploadOutcome::Completed(_) => count += 1,
                 UploadOutcome::Paused => return Err(Error::Paused),
                 UploadOutcome::Canceled => return Err(Error::Canceled),
@@ -1308,12 +1314,14 @@ mod tests {
         );
     }
 
-    /// 用本地 mock 服务跑通完整 upload() 流程，验证不会挂起/恐慌
-    #[tokio::test]
-    async fn test_upload_end_to_end_mock() {
+    async fn mock_upload_client() -> (
+        TianyiClient,
+        Arc<std::sync::atomic::AtomicU32>,
+        Arc<std::sync::atomic::AtomicBool>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use crate::config::AppConfig;
         use crate::models::{AccountConfig, TokenInfo};
-        use std::io::Write;
         use std::sync::atomic::{AtomicU32, Ordering};
 
         let put_count = Arc::new(AtomicU32::new(0));
@@ -1381,7 +1389,22 @@ mod tests {
                     let mut headers =
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
                             .to_string();
-                    let body = if path.starts_with("/person/initMultiUpload") {
+                    let body = if path.starts_with("/createFolder.action") {
+                        let url = url::Url::parse(&format!("{server_base}{path}")).unwrap();
+                        let query = url
+                            .query_pairs()
+                            .collect::<std::collections::HashMap<_, _>>();
+                        match (&*query["parentFolderId"], &*query["folderName"]) {
+                            ("ROOT", "资料") => r#"{"id":9007199254740993}"#.to_owned(),
+                            ("9007199254740993", "A + B") => r#"{"id":"child"}"#.to_owned(),
+                            ("child", "空目录") => r#"{"id":45}"#.to_owned(),
+                            ("9007199254740993", "同级") => r#"{"id":46}"#.to_owned(),
+                            _ => {
+                                headers = headers.replace("200 OK", "400 Bad Request");
+                                "invalid parentFolderId".to_owned()
+                            }
+                        }
+                    } else if path.starts_with("/person/initMultiUpload") {
                         r#"{"code":"SUCCESS","data":{"uploadFileId":"U1","fileDataExists":0,"uploadType":0,"uploadHost":""}}"#.to_string()
                     } else if path.starts_with("/person/getMultiUploadUrls") {
                         format!(
@@ -1417,8 +1440,47 @@ mod tests {
             },
             ..Default::default()
         };
-        let client = TianyiClient::new(config, account);
+        let mut client = TianyiClient::new(config, account);
+        client.api_base = base.clone();
         client.set_upload_base(&base);
+        (client, put_count, commit_lazy, server)
+    }
+
+    #[tokio::test]
+    async fn nested_upload_preserves_parent_ids_and_total_progress() {
+        let (client, _, _, server) = mock_upload_client().await;
+        let temp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let root = temp.join("资料");
+        std::fs::create_dir_all(root.join("A + B/空目录")).unwrap();
+        std::fs::create_dir(root.join("同级")).unwrap();
+        std::fs::write(root.join("A + B/a.txt"), b"abc").unwrap();
+        std::fs::write(root.join("同级/b.txt"), b"12345").unwrap();
+        let (progress, seen) = collect_progress();
+        let result = upload_folder_recursive(
+            &client,
+            "ROOT",
+            &root,
+            &UploadOptions {
+                rapid_upload: false,
+                ..Default::default()
+            },
+            progress,
+            &TransferControl::new(),
+        )
+        .await;
+        server.abort();
+        std::fs::remove_dir_all(temp).unwrap();
+        assert_eq!(result.unwrap(), 2);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.last(), Some(&8));
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    /// 用本地 mock 服务跑通完整 upload() 流程，验证不会挂起/恐慌
+    #[tokio::test]
+    async fn test_upload_end_to_end_mock() {
+        use std::io::Write;
+        let (client, put_count, commit_lazy, server) = mock_upload_client().await;
 
         // 构造一个 2 分片的小文件（>1 分片才走分片路径）
         let dir = std::env::temp_dir();

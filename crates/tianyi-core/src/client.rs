@@ -93,6 +93,8 @@ pub struct TianyiClient {
     session: std::sync::Mutex<SessionCache>,
     /// 上传基地址覆盖（测试用；默认 None 使用 consts::UPLOAD_URL）
     upload_base: std::sync::Mutex<Option<String>>,
+    #[cfg(test)]
+    pub(crate) api_base: String,
 }
 
 /// 会话缓存（刷新后更新）
@@ -114,6 +116,8 @@ impl TianyiClient {
             account: std::sync::Mutex::new(account),
             session: std::sync::Mutex::new(session),
             upload_base: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            api_base: consts::API_URL.to_owned(),
         }
     }
 
@@ -717,16 +721,27 @@ impl TianyiClient {
         } else {
             params.insert("parentFolderId".to_string(), parent_id.to_string());
         }
+        #[cfg(test)]
+        let base = &self.api_base;
+        #[cfg(not(test))]
+        let base = consts::API_URL;
         let url = if is_family {
-            format!("{}/family/file/createFolder.action", consts::API_URL)
+            format!("{base}/family/file/createFolder.action")
         } else {
-            format!("{}/createFolder.action", consts::API_URL)
+            format!("{base}/createFolder.action")
         };
         let text = self.signed_get_json(&url, params, is_family).await?;
         let resp: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| Error::Api(format!("parse folder: {e}")))?;
+        // 与目录列表共用 ID 解析规则，避免数字 ID 被当成空的下级 parentFolderId。
+        let id: Cloud189Id = serde_json::from_value(resp["id"].clone())
+            .map_err(|e| Error::Api(format!("创建文件夹「{name}」返回的 ID 无效: {e}")))?;
+        let id = id.as_string();
+        if id.trim().is_empty() {
+            return Err(Error::Api(format!("创建文件夹「{name}」返回了空 ID")));
+        }
         Ok(FolderObject {
-            id: resp["id"].as_str().unwrap_or("").to_string(),
+            id,
             name: name.to_string(),
             parent_id: resp["parentId"].as_i64().unwrap_or(0),
             is_dir: true,
@@ -997,6 +1012,8 @@ impl TianyiClient {
                 token: self.session_token(),
             }),
             upload_base: std::sync::Mutex::new(lock_or_recover(&self.upload_base).clone()),
+            #[cfg(test)]
+            api_base: self.api_base.clone(),
         }
     }
 }
@@ -1010,6 +1027,19 @@ mod tests {
 
     fn test_client() -> TianyiClient {
         TianyiClient::new(AppConfig::default(), AccountConfig::default())
+    }
+
+    #[tokio::test]
+    async fn create_folder_rejects_invalid_ids() {
+        let mut client = test_client();
+        for body in [r#"{}"#, r#"{"id":null}"#, r#"{"id":" "}"#, r#"{"id":1.5}"#] {
+            let (base, _) = spawn_mock_server(500, 0, body).await;
+            client.api_base = base;
+            assert!(matches!(
+                client.create_folder("1", "test").await,
+                Err(Error::Api(_))
+            ));
+        }
     }
 
     /// 极简进程内 HTTP mock：前 `fail_count` 个请求返回 `fail_status`，
