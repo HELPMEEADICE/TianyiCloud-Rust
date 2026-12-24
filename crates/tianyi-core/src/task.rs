@@ -407,6 +407,11 @@ impl TaskManager {
         self.lock().clone()
     }
 
+    /// 在持锁期间提取轻量快照。回调应快速返回，不能重入任务管理器。
+    pub fn inspect<R>(&self, read: impl FnOnce(&[Task]) -> R) -> R {
+        read(&self.lock())
+    }
+
     /// 按 ID 获取任务副本
     pub fn get(&self, id: u64) -> Option<Task> {
         self.lock().iter().find(|t| t.id == id).cloned()
@@ -520,7 +525,7 @@ impl TaskManager {
     }
 
     /// 清除所有终态任务（Completed / Canceled / Failed）
-    pub fn clear_finished(&self) {
+    pub fn clear_finished(&self) -> usize {
         let dropped: Vec<u64> = {
             let mut guard = self.lock();
             let dropped = guard
@@ -531,10 +536,12 @@ impl TaskManager {
             guard.retain(|t| !t.status.is_terminal());
             dropped
         };
+        let count = dropped.len();
         for id in dropped {
             self.mark_removed(id);
         }
         self.persist_blocking();
+        count
     }
 
     /// 更新任务

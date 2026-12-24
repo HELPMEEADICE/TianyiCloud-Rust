@@ -1,7 +1,7 @@
 //! 传输任务：入队与执行、暂停 / 继续 / 取消 / 重试 / 移除、面板刷新、关窗收尾。
 use super::*;
 use crate::app::TransferEntry;
-use slint::SharedString;
+use slint::{Model, SharedString};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -500,9 +500,7 @@ impl Controller {
     }
 
     pub(super) fn clear_finished_tasks(self: &Arc<Self>) {
-        let before = self.tasks.list().len();
-        self.tasks.clear_finished();
-        let removed = before - self.tasks.list().len();
+        let removed = self.tasks.clear_finished();
         self.refresh_transfers();
         if removed == 0 {
             self.notice("info", t("toast.no_finished_tasks"));
@@ -515,7 +513,7 @@ impl Controller {
     ///
     /// `dirty` 的语义是"可能变了"：先 `swap(false)` 原子取走，再看快照决定推不推。
     /// 取走不会丢信息——真正的判据是 `refresh_transfers` 里的快照比较，脏标记只负责
-    /// 省掉一次全量 `tasks.list()`；反过来，即使这一跳没推，下一次置脏也会重新评估。
+    /// 省掉一次快照计算；反过来，即使这一跳没推，下一次置脏也会重新评估。
     pub fn tick(self: &Arc<Self>) {
         if self.dirty.swap(false, Ordering::SeqCst) {
             self.refresh_transfers();
@@ -529,52 +527,39 @@ impl Controller {
     /// 状态变化、任务集合变化、或进度跨过 `PROGRESS_PUBLISH_PERMILLE` 才真正重建。
     /// 筛选器切换这类快照里看不出来的变化由 `force_publish` 强制推一次。
     pub(super) fn refresh_transfers(self: &Arc<Self>) {
-        let filter = self
-            .ui
-            .upgrade()
-            .map(|ui| ui.get_transfer_filter())
-            .unwrap_or(0);
-        let mut tasks = self.tasks.list();
-        tasks.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
-        let snapshot = transfer_snapshot(&tasks);
-        let force = self.force_publish.swap(false, Ordering::SeqCst);
-        {
-            let mut prev = lock_or_recover(&self.last_snapshot);
-            if !force && !needs_publish(&prev, &snapshot) {
-                return;
-            }
-            *prev = snapshot;
-        }
-        let active: Vec<TransferEntry> = tasks
-            .iter()
-            .filter(|t| {
-                matches!(
-                    t.status,
-                    TaskStatus::Pending | TaskStatus::Running | TaskStatus::Paused
-                )
-            })
-            .take(MAX_TRANSFER_ROWS)
-            .map(to_transfer_entry)
-            .collect();
-        let rows: Vec<TransferEntry> = tasks
-            .iter()
-            .filter(|t| match filter {
-                1 => matches!(
-                    t.status,
-                    TaskStatus::Pending | TaskStatus::Running | TaskStatus::Paused
-                ),
-                2 => t.status == TaskStatus::Completed,
-                3 => matches!(t.status, TaskStatus::Failed | TaskStatus::Canceled),
-                _ => true,
-            })
-            .take(MAX_TRANSFER_ROWS)
-            .map(to_transfer_entry)
-            .collect();
-        let active_count = active.len() as i32;
-        let finished = self.tasks.finished_count() as i32;
+        let this = Arc::clone(self);
         self.set_ui_state(move |ui| {
-            ui.set_transfer_list(transfers_model(rows));
-            ui.set_active_transfer_list(transfers_model(active));
+            let filter = ui.get_transfer_filter();
+            let force = this.force_publish.swap(false, Ordering::SeqCst);
+            let next = this.tasks.inspect(|tasks| {
+                let snapshot = transfer_snapshot(tasks);
+                let mut prev = lock_or_recover(&this.last_snapshot);
+                if !force && !needs_publish(&prev, &snapshot) {
+                    return None;
+                }
+                *prev = snapshot;
+                drop(prev);
+                Some(select_rows(tasks, filter))
+            });
+            let Some((selected, active_count, finished, matched)) = next else {
+                return;
+            };
+            let mut rows = Vec::new();
+            let mut active = Vec::new();
+            for (task, in_list, in_panel) in selected {
+                let entry = to_transfer_entry(&task);
+                if in_panel {
+                    active.push(entry.clone());
+                }
+                if in_list {
+                    rows.push(entry);
+                }
+            }
+            update_rows(ui.get_transfer_list(), rows, |m| ui.set_transfer_list(m));
+            update_rows(ui.get_active_transfer_list(), active, |m| {
+                ui.set_active_transfer_list(m)
+            });
+            ui.set_matched_transfers(matched);
             ui.set_active_transfers(active_count);
             ui.set_finished_transfers(finished);
         });
@@ -714,8 +699,64 @@ pub(super) fn to_transfer_entry(t: &Task) -> TransferEntry {
     }
 }
 
-fn transfers_model(entries: Vec<TransferEntry>) -> slint::ModelRc<TransferEntry> {
-    slint::ModelRc::new(slint::VecModel::from(entries))
+// 先排序引用，只复制两个列表实际需要的任务。总数不受显示上限影响。
+type SelectedRows = (Vec<(Task, bool, bool)>, i32, i32, i32);
+
+pub(super) fn select_rows(tasks: &[Task], filter: i32) -> SelectedRows {
+    let mut ordered: Vec<_> = tasks.iter().collect();
+    ordered.sort_unstable_by_key(|t| std::cmp::Reverse((t.created_at, t.id)));
+    let mut selected = Vec::new();
+    let mut active = 0;
+    let mut matched = 0;
+    for task in ordered {
+        let ongoing = !task.status.is_terminal();
+        let matches_filter = match filter {
+            1 => ongoing,
+            2 => task.status == TaskStatus::Completed,
+            3 => matches!(task.status, TaskStatus::Failed | TaskStatus::Canceled),
+            _ => true,
+        };
+        let in_panel = ongoing && active < MAX_TRANSFER_ROWS;
+        let in_list = matches_filter && matched < MAX_TRANSFER_ROWS;
+        active += usize::from(ongoing);
+        matched += usize::from(matches_filter);
+        if in_panel || in_list {
+            selected.push((task.clone(), in_list, in_panel));
+        }
+    }
+    (
+        selected,
+        active as i32,
+        (tasks.len() - active) as i32,
+        matched as i32,
+    )
+}
+
+// 同一批任务只通知变化行，保留滚动位置、焦点和悬停提示。
+fn update_rows(
+    model: slint::ModelRc<TransferEntry>,
+    entries: Vec<TransferEntry>,
+    replace: impl FnOnce(slint::ModelRc<TransferEntry>),
+) {
+    if let Some(rows) = model
+        .as_any()
+        .downcast_ref::<slint::VecModel<TransferEntry>>()
+    {
+        if rows.row_count() == entries.len()
+            && rows
+                .iter()
+                .zip(&entries)
+                .all(|(old, new)| old.id == new.id && old.status == new.status)
+        {
+            for (index, entry) in entries.into_iter().enumerate() {
+                if rows.row_data(index).as_ref() != Some(&entry) {
+                    rows.set_row_data(index, entry);
+                }
+            }
+            return;
+        }
+    }
+    replace(slint::ModelRc::new(slint::VecModel::from(entries)));
 }
 
 // 目录大小统计已下沉到 tianyi-core：GUI 拖入目录与 CLI 上传目录必须报同一个数字。

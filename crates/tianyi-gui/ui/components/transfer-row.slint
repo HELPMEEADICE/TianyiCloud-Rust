@@ -93,6 +93,15 @@ export component TransferRow inherits Rectangle {
                     vertical-alignment: center;
                 }
 
+                if (root.paused || root.entry.status == "running") && root.entry.progress > 0: Text {
+                    text: Math.floor(root.entry.progress) + "%";
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-caption;
+                    font-weight: Theme.weight-semibold;
+                    color: root.status-color;
+                    vertical-alignment: center;
+                }
+
                 // 状态徽章
                 Rectangle {
                     height: 20px;
@@ -131,7 +140,7 @@ export component TransferRow inherits Rectangle {
             if root.running || root.paused: FluentProgressBar {
                 value: root.entry.progress;
                 indeterminate: root.entry.status == "pending" || (root.running && root.entry.progress <= 0.0);
-                bar-color: root.failed || root.canceled ? Theme.danger : root.paused ? Theme.warning : Theme.accent;
+                bar-color: root.paused ? Theme.warning : Theme.accent;
                 bar-height: 3px;
             }
 
@@ -139,7 +148,7 @@ export component TransferRow inherits Rectangle {
                 text: root.entry.error != "" ? root.entry.error : root.entry.detail;
                 font-family: Theme.font-family;
                 font-size: Theme.font-caption;
-                color: root.failed ? Theme.danger : root.canceled ? Theme.text-tertiary : Theme.text-tertiary;
+                color: root.failed ? Theme.danger : Theme.text-tertiary;
                 overflow: elide;
                 vertical-alignment: center;
             }

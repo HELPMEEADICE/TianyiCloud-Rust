@@ -6,6 +6,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme/tokens.slint";
 import { Icon, IconName } from "../theme/icons.slint";
+import { FluentIconButton } from "../components/icon-button.slint";
 import { FluentButton } from "../components/button.slint";
 import { FluentSegmented } from "../components/segmented.slint";
 import { TransferRow } from "../components/transfer-row.slint";
@@ -16,6 +17,8 @@ export component TransfersPage inherits Rectangle {
     in property <[TransferEntry]> rows: [];
     in-out property <int> filter: 0;
     in property <string> status-text: "";
+    in property <int> matched-count: 0;
+    private property <bool> compact: root.width < 980px;
     in property <int> active-count: 0;
     in property <int> finished-count: 0;
 
@@ -54,7 +57,7 @@ export component TransfersPage inherits Rectangle {
             }
 
             FluentSegmented {
-                width: 300px;
+                width: 420px;
                 items: [@tr("全部"), @tr("进行中"), @tr("已完成"), @tr("失败/取消")];
                 current: root.filter;
                 changed(idx) => {
@@ -69,7 +72,7 @@ export component TransfersPage inherits Rectangle {
                 background: transparent;
             }
 
-            FluentButton {
+            if !root.compact: FluentButton {
                 text: @tr("打开下载目录");
                 icon: IconName.folder-open;
                 subtle: true;
@@ -78,14 +81,26 @@ export component TransfersPage inherits Rectangle {
                 }
             }
 
-            FluentButton {
-                text: @tr("清理已完成");
+            if !root.compact: FluentButton {
+                text: @tr("清理已结束任务");
                 icon: IconName.delete;
                 subtle: true;
                 enabled: root.finished-count > 0;
                 clicked => {
                     root.clear-finished();
                 }
+            }
+
+            if root.compact: FluentIconButton {
+                icon: IconName.folder-open;
+                tooltip: @tr("打开下载目录");
+                clicked => { root.open-download-dir(); }
+            }
+            if root.compact: FluentIconButton {
+                icon: IconName.delete;
+                tooltip: @tr("清理已结束任务");
+                enabled: root.finished-count > 0;
+                clicked => { root.clear-finished(); }
             }
         }
 
@@ -165,7 +180,9 @@ export component TransfersPage inherits Rectangle {
             cross-axis-alignment: center;
 
             Text {
-                text: root.status-text;
+                text: root.matched-count > root.rows.length
+                    ? @tr("显示最近 {0} 条，共 {1} 条", root.rows.length, root.matched-count)
+                    : root.status-text;
                 font-family: Theme.font-family;
                 font-size: Theme.font-caption;
                 color: Theme.text-tertiary;

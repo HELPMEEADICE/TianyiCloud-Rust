@@ -217,8 +217,11 @@ msgstr "清除"
 msgid "清理列表"
 msgstr "清理清單"
 
-msgid "清理已完成"
-msgstr "清理已完成"
+msgid "清理已结束任务"
+msgstr "清理已結束任務"
+
+msgid "显示最近 {0} 条，共 {1} 条"
+msgstr "顯示最近 {0} 筆，共 {1} 筆"
 
 msgid "请输入图片验证码"
 msgstr "請輸入圖形驗證碼"

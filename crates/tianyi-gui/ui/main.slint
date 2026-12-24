@@ -106,6 +106,7 @@ export component MainWindow inherits Window {
     in property <[TransferEntry]> transfer-list: [];
     in property <[TransferEntry]> active-transfer-list: [];
     in property <int> active-transfers: 0;
+    in property <int> matched-transfers: 0;
     in property <int> finished-transfers: 0;
     in-out property <int> transfer-filter: 0;
     in-out property <bool> transfer-panel-open: false;
@@ -1237,6 +1238,7 @@ export component MainWindow inherits Window {
                     filter <=> root.transfer-filter;
                     active-count: root.active-transfers;
                     finished-count: root.finished-transfers;
+                    matched-count: root.matched-transfers;
 
                     filter-changed(idx) => {
                         root.transfer_filter_changed(idx);

@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::models::*;
 use crate::ratelimit::RateLimiter;
 use crate::task::{ControlState, TransferControl};
-use futures::stream::{FuturesUnordered, StreamExt};
+use futures::stream::StreamExt;
 use log::{info, warn};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
@@ -135,23 +135,28 @@ fn into_upload_result(e: Error) -> Result<UploadOutcome> {
 /// 边界：`start >= file_size` 返回空；`chunk_size == 0` 按 4 MiB 处理；
 /// `file_size == 0` 返回空。
 pub fn plan_chunks(file_size: u64, start: u64, chunk_size: u64) -> Vec<(u64, u64)> {
+    chunk_ranges(file_size, start, chunk_size).collect()
+}
+
+fn chunk_ranges(
+    file_size: u64,
+    mut offset: u64,
+    chunk_size: u64,
+) -> impl Iterator<Item = (u64, u64)> {
     let chunk_size = if chunk_size == 0 {
         DEFAULT_CHUNK_SIZE
     } else {
         chunk_size
     };
-    let mut chunks = Vec::new();
-    let mut offset = start;
-    while offset < file_size {
-        let len = chunk_size.min(file_size - offset);
-        chunks.push((offset, len));
-        match offset.checked_add(len) {
-            Some(next) => offset = next,
-            // 只有 offset + len 溢出 u64 才可能走到这里（正常不会发生）
-            None => break,
+    std::iter::from_fn(move || {
+        if offset >= file_size {
+            return None;
         }
-    }
-    chunks
+        let len = chunk_size.min(file_size - offset);
+        let range = (offset, len);
+        offset += len;
+        Some(range)
+    })
 }
 
 /// 上传入口
@@ -175,8 +180,7 @@ pub async fn upload(
         ControlState::Running => {}
     }
 
-    let local_path = local_path.to_path_buf();
-    let file = tokio::fs::File::open(&local_path).await?;
+    let file = tokio::fs::File::open(local_path).await?;
     let meta = file.metadata().await?;
     let file_size = meta.len();
     let file_name = local_path
@@ -195,7 +199,7 @@ pub async fn upload(
     // 计算整文件 MD5 + 分片 MD5 + SHA-1 piece hashes（一次性读取计算）
     // 计算期间在每个分片边界响应暂停：哈希上下文保留，恢复后接着算
     let (file_md5, slice_md5s, piece_sha1s) =
-        match compute_md5s(&local_path, part_size, control).await {
+        match compute_md5s(local_path, part_size, control).await {
             Ok(v) => v,
             Err(e) => return into_upload_result(e),
         };
@@ -280,51 +284,20 @@ pub async fn upload(
         file_size % part_size_u
     };
 
-    // 需要计算每个分片的 partInfo（MD5 base64）
-    // 我们已在 compute_md5s 中得到各分片 MD5（大写 hex），转 base64
-    let part_infos: Vec<String> = slice_md5s
-        .iter()
-        .enumerate()
-        .map(|(i, md5)| {
-            let hex_bytes = hex::decode(md5).unwrap_or_default();
-            let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, hex_bytes);
-            format!("{}-{}", i + 1, b64)
-        })
-        .collect();
-
-    // 断点续传恢复：查询已有进度（如果服务端支持）
-    // 这里简化处理：每次都重新上传所有分片；服务端对已上传分片会跳过或覆盖
-    let uploaded = Arc::new(AtomicU64::new(0));
-
-    // 并发上传分片
-    let upload_file_id = init.upload_file_id.clone();
-    let mut handles = Vec::new();
+    // 只为并发窗口内的分片构造请求。失败或取消时，丢弃流会一起释放在途请求。
     let thread_count = opts.thread_count.max(1) as usize;
-    let sem = Arc::new(tokio::sync::Semaphore::new(thread_count));
-
-    for part_info in part_infos.iter() {
-        let part_info = part_info.clone();
-        let upload_file_id = upload_file_id.clone();
-        let client = client.clone_for_transfer();
-        let sem = sem.clone();
-        let uploaded = uploaded.clone();
-        let progress = progress.clone();
-        let local_path = local_path.clone();
-        // 限速桶按 Arc 克隆：N 个并发分片拿到的是**同一个**桶，
-        // 因此聚合速率是整批上传的上限，而不是每片各一份额度
-        let rate = opts.rate.clone();
-        // 每个分片任务各持一份控制器副本（watch 句柄很轻）
-        let control = control.clone();
-
-        handles.push(tokio::spawn(async move {
-            let _permit = sem
-                .acquire()
-                .await
-                .map_err(|_| Error::Transfer("sem".into()))?;
-            let part_no = part_info.split('-').next().unwrap_or("?").to_string();
+    let upload_file_id = &init.upload_file_id;
+    let rate = opts.rate.as_deref();
+    let hashes = &slice_md5s;
+    let mut parts = futures::stream::iter(0..hashes.len())
+        .map(|i| async move {
+            let part_no = i + 1;
+            let hex_bytes = hex::decode(&hashes[i]).unwrap_or_default();
+            let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, hex_bytes);
+            let part_info = format!("{part_no}-{b64}");
             // 请求分片上传 URL 前的检查点：暂停时不发起新请求
             control.checkpoint().await?;
-            let urls = get_multi_upload_urls(&client, &upload_file_id, &[part_info]).await?;
+            let urls = get_multi_upload_urls(client, upload_file_id, &[part_info]).await?;
             let url_info = urls
                 .first()
                 .ok_or_else(|| Error::Transfer(format!("part {part_no}: empty upload url list")))?;
@@ -342,12 +315,12 @@ pub async fn upload(
             };
 
             // 读分片数据（限速在这里记账：见 read_part_throttled）
-            let buf = read_part_throttled(&local_path, offset, len, rate.as_deref()).await?;
+            let buf = bytes::Bytes::from(read_part_throttled(local_path, offset, len, rate).await?);
 
             // PUT 上传（带重试）
             let mut attempt = 0u32;
             loop {
-                match put_part(&client, &req_url, &headers, &buf).await {
+                match put_part_bytes(client, &req_url, &headers, buf.clone()).await {
                     Ok(()) => break,
                     Err(e) => {
                         attempt += 1;
@@ -364,21 +337,17 @@ pub async fn upload(
                 }
             }
             info!("part {part_no} uploaded, {} bytes", len);
-            let done = uploaded.fetch_add(len, Ordering::SeqCst) + len;
-            progress(done);
-            Ok::<(), Error>(())
-        }));
-    }
-
-    let mut futs = FuturesUnordered::new();
-    for h in handles {
-        futs.push(h);
-    }
-    while let Some(res) = futs.next().await {
-        let joined = res.map_err(|e| Error::Transfer(format!("task join: {e}")))?;
-        if let Err(e) = joined {
-            // 中断（暂停/取消）不上报为失败；分片任务会各自在检查点退出
-            return into_upload_result(e);
+            Ok::<_, Error>(len)
+        })
+        .buffer_unordered(thread_count);
+    let mut uploaded = 0;
+    while let Some(result) = parts.next().await {
+        match result {
+            Ok(len) => {
+                uploaded += len;
+                progress(uploaded);
+            }
+            Err(e) => return into_upload_result(e),
         }
     }
 
@@ -685,10 +654,19 @@ pub async fn put_part(
     headers: &[(String, String)],
     data: &[u8],
 ) -> Result<()> {
+    put_part_bytes(client, url, headers, bytes::Bytes::copy_from_slice(data)).await
+}
+
+async fn put_part_bytes(
+    client: &TianyiClient,
+    url: &str,
+    headers: &[(String, String)],
+    data: bytes::Bytes,
+) -> Result<()> {
     let mut req = client
         .upload_client()
         .put(url)
-        .body(data.to_vec())
+        .body(data)
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
         // 与 OpenList 189pc put 一致：追加 clientSuffix 查询参数
         .query(&crate::crypto::client_suffix());
@@ -1072,7 +1050,7 @@ async fn download_round(
 ) -> Result<(RoundEnd, u64)> {
     part_file.seek(SeekFrom::Start(start)).await?;
     let mut written = start;
-    let chunks = plan_chunks(file_size, start, chunk_size);
+    let chunks = chunk_ranges(file_size, start, chunk_size);
     let mut stream = Box::pin(
         futures::stream::iter(chunks)
             .map(|(offset, len)| {
@@ -1142,11 +1120,7 @@ async fn fetch_chunk(
 /// 服务端忽略 `Range` 直接返回整个文件时（200），按窗口截取，绝不把
 /// 多余字节写进 `.part`。
 ///
-/// 限速粒度：用 `bytes_stream()` **边收边租借**，每收到一块（reqwest/hyper 给的
-/// 大小，典型 8～64 KiB）就按实际字节数 `acquire` 一次，因此限的是真实吞吐，
-/// 与分片大小无关；代价是每个分片多了一个 await 点，且 `rate == None` 时
-/// 这条路径与原来完全一致——`if let Some(rate)` 直接跳过，不加锁、不 sleep、
-/// 不做无意义的判断。
+/// 按实际收到的字节限速，包括 200 响应中跳过的前缀。
 async fn fetch_chunk_once(
     client: &TianyiClient,
     dl_url: &str,
@@ -1156,7 +1130,7 @@ async fn fetch_chunk_once(
 ) -> Result<Vec<u8>> {
     let end = offset.saturating_add(len); // 不含
     let range = format!("bytes={}-{}", offset, end.saturating_sub(1));
-    let resp = client
+    let mut resp = client
         .http_client()
         .get(dl_url)
         .header(reqwest::header::RANGE, &range)
@@ -1164,8 +1138,13 @@ async fn fetch_chunk_once(
         .await?;
     let status = resp.status();
     if status != reqwest::StatusCode::PARTIAL_CONTENT && status != reqwest::StatusCode::OK {
-        // 错误响应体很小，不节流：这里必须先读完 body 才能把报错内容带出去
-        let body = resp.bytes().await.unwrap_or_default();
+        let mut body = Vec::new();
+        while body.len() < 800 {
+            let Ok(Some(piece)) = resp.chunk().await else {
+                break;
+            };
+            body.extend_from_slice(&piece[..piece.len().min(800 - body.len())]);
+        }
         return Err(Error::Api(format!(
             "download chunk http {status}: {}",
             String::from_utf8_lossy(&body)
@@ -1175,45 +1154,36 @@ async fn fetch_chunk_once(
         )));
     }
 
-    // 逐块收取并按块租借令牌。缓冲区仍然整片攒齐后再返回，所以
-    // 「服务器忽略 Range 时按窗口截取」的容错逻辑一行都不用改。
-    //
-    // 不限速时**不走**流式分支：直接 `bytes()` 一把读完，与引入限速前的代码
-    // 完全一致——不包 stream、每块也不多一个「要不要租借」的 await 点。
-    let body: Vec<u8> = match rate {
-        None => resp.bytes().await?.to_vec(),
-        Some(rate) => {
-            let mut buf: Vec<u8> = Vec::with_capacity(len as usize);
-            let mut stream = resp.bytes_stream();
-            while let Some(piece) = stream.next().await {
-                let piece = piece?;
-                rate.acquire(piece.len() as u64).await;
-                buf.extend_from_slice(&piece);
-            }
-            buf
+    // 200 可能是整个文件。逐块跳过前缀，窗口收满即停止，避免缓存整包。
+    let full = status == reqwest::StatusCode::OK;
+    let mut skip = if full { offset } else { 0 };
+    let size = usize::try_from(len).map_err(|_| Error::Transfer(format!("分片过大: {len}")))?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size)
+        .map_err(|e| Error::Transfer(e.to_string()))?;
+    while let Some(piece) = resp.chunk().await? {
+        if let Some(rate) = rate {
+            rate.acquire(piece.len() as u64).await;
         }
-    };
-
-    if status == reqwest::StatusCode::PARTIAL_CONTENT {
-        if body.len() as u64 != len {
-            return Err(Error::Transfer(format!(
-                "分片长度不符：期望 {len}，实收 {}",
-                body.len()
-            )));
+        let discard = skip.min(piece.len() as u64);
+        skip -= discard;
+        let data = &piece[discard as usize..];
+        let remaining = size - buf.len();
+        if !full && data.len() > remaining {
+            return Err(Error::Transfer(format!("分片长度超过预期 {len}")));
         }
-        return Ok(body);
+        buf.extend_from_slice(&data[..remaining.min(data.len())]);
+        if full && buf.len() == size {
+            break;
+        }
     }
-
-    let begin =
-        usize::try_from(offset).map_err(|_| Error::Transfer(format!("分片偏移越界: {offset}")))?;
-    let stop = usize::try_from(end).map_err(|_| Error::Transfer(format!("分片结束越界: {end}")))?;
-    if body.len() < stop {
+    if buf.len() != size {
         return Err(Error::Transfer(format!(
-            "分片数据不足：需要到 {stop}，实收 {}",
-            body.len()
+            "分片长度不符：期望 {len}，实收 {}",
+            buf.len()
         )));
     }
-    Ok(body[begin..stop].to_vec())
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -1541,6 +1511,38 @@ mod tests {
 
     const MIB: u64 = 1024 * 1024;
     const KIB_U: u64 = 1024;
+
+    #[tokio::test]
+    async fn ignored_range_returns_without_waiting_for_tail() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = sock.read(&mut request).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\nabcdef")
+                .await
+                .unwrap();
+            // 保持连接，但不发送窗口之后的数据。
+            std::future::pending::<()>().await;
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            fetch_chunk_once(&test_client(), &url, 2, 3, None),
+        )
+        .await;
+        server.abort();
+        assert_eq!(result.expect("不应等待整包").unwrap(), b"cde");
+    }
+
+    #[test]
+    fn chunk_ranges_can_start_without_materializing_the_file() {
+        assert_eq!(
+            chunk_ranges(u64::MAX, 0, 1).take(2).collect::<Vec<_>>(),
+            [(0, 1), (1, 1)]
+        );
+    }
 
     #[test]
     fn test_plan_chunks_coverage() {

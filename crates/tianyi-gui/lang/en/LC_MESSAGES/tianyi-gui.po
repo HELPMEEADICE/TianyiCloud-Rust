@@ -217,8 +217,11 @@ msgstr "Clear"
 msgid "清理列表"
 msgstr "Clear list"
 
-msgid "清理已完成"
-msgstr "Clear completed"
+msgid "清理已结束任务"
+msgstr "Clear finished tasks"
+
+msgid "显示最近 {0} 条，共 {1} 条"
+msgstr "Showing the latest {0} of {1}"
 
 msgid "请输入图片验证码"
 msgstr "Enter the image captcha"

@@ -1474,6 +1474,27 @@ mod tests {
     // ---------------- 传输条目映射 ----------------
 
     #[test]
+    fn transfer_counts_include_tasks_beyond_the_display_limit() {
+        let mut tasks: Vec<_> = (1..=MAX_TRANSFER_ROWS as u64 + 2)
+            .map(|id| task(id, TaskDirection::Download, TaskStatus::Running))
+            .collect();
+        tasks.push(task(500, TaskDirection::Upload, TaskStatus::Failed));
+        let (rows, active, finished, matched) = transfers::select_rows(&tasks, 3);
+        assert_eq!(
+            (active, finished, matched),
+            (MAX_TRANSFER_ROWS as i32 + 2, 1, 1)
+        );
+        assert_eq!(rows.len(), MAX_TRANSFER_ROWS + 1);
+        assert_eq!(rows[0].0.id, 500);
+        assert!(rows[0].1 && !rows[0].2);
+        assert!(rows[1..].iter().all(|(_, list, panel)| !list && *panel));
+        let (rows, _, _, matched) = transfers::select_rows(&tasks, 1);
+        assert_eq!(matched, active);
+        assert_eq!(rows.len(), MAX_TRANSFER_ROWS);
+        assert!(rows.iter().all(|(_, list, panel)| *list && *panel));
+    }
+
+    #[test]
     fn transfer_entry_reports_status_and_progress() {
         let mut t = task(7, TaskDirection::Upload, TaskStatus::Running);
         t.bytes_done = 250;
