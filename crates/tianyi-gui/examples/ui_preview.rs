@@ -123,6 +123,16 @@ fn demo_files() -> Vec<FileEntry> {
     ]
 }
 
+fn demo_message(zh: &str, hant: &str, en: &str, ja: &str) -> SharedString {
+    match i18n::current() {
+        Lang::ZhHans => zh,
+        Lang::ZhHant => hant,
+        Lang::En => en,
+        Lang::Ja => ja,
+    }
+    .into()
+}
+
 fn demo_transfers() -> Vec<TransferEntry> {
     vec![
         TransferEntry {
@@ -171,7 +181,12 @@ fn demo_transfers() -> Vec<TransferEntry> {
             status_text: t("task.failed").into(),
             speed: SharedString::default(),
             detail: "148 MB / 1.21 GB".into(),
-            error: "网络中断：连接被对端重置".into(),
+            error: demo_message(
+                "网络中断，连接被对端重置",
+                "網路中斷，連線已重設",
+                "Connection reset by peer",
+                "接続がリセットされました",
+            ),
         },
     ]
 }
@@ -411,9 +426,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let summary = active_rows
         .iter()
         .map(|row| {
-            format!("{} {}", row.status_text, row.speed)
-                .trim_end()
-                .to_owned()
+            if row.speed.is_empty() {
+                format!("{} 1", row.status_text)
+            } else {
+                format!("{} 1 · {}", row.status_text, row.speed)
+            }
         })
         .collect::<Vec<_>>()
         .join(" · ");
@@ -442,7 +459,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     files[4].selected = true;
     ui.set_file_list(ModelRc::new(VecModel::from(files)));
     ui.set_selected_count(3);
-    ui.set_status_text(SharedString::from("已选择 3 项"));
+    ui.set_status_text(tf("status.select_all", &[("count", &3)]).into());
     shoot(&ui, &window, &out, "03-cloud-multiselect", 1180, 760)?;
 
     // ---------------- 4. 空目录 ----------------
@@ -462,17 +479,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ---------------- 7. 错误态 ----------------
     ui.set_list_state(SharedString::from("error"));
-    ui.set_file_error(SharedString::from(
-        "加载目录失败：网络连接超时，请检查网络后重试",
-    ));
-    ui.set_status_text(SharedString::from("加载目录失败：网络连接超时"));
+    let timeout = demo_message(
+        "网络连接超时",
+        "網路連線逾時",
+        "Connection timed out",
+        "接続がタイムアウトしました",
+    );
+    let load_error = SharedString::from(tf("error.load_dir_failed", &[("e", &timeout)]));
+    ui.set_file_error(load_error.clone());
+    ui.set_status_text(load_error.clone());
     shoot(&ui, &window, &out, "07-cloud-error", 1180, 760)?;
 
     // ---------------- 8. 无搜索结果 ----------------
     ui.set_list_state(SharedString::from("empty-search"));
     ui.set_searching(true);
     ui.set_search_keyword(SharedString::from("合同扫描件"));
-    ui.set_status_text(SharedString::from("“合同扫描件”的搜索结果：0 项"));
+    ui.set_status_text(
+        tf(
+            "status.search_result",
+            &[("keyword", &"合同扫描件"), ("count", &0)],
+        )
+        .into(),
+    );
     shoot(&ui, &window, &out, "08-cloud-search-empty", 1180, 760)?;
 
     // ---------------- 9. 传输任务 ----------------
@@ -481,7 +509,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_current_page(2);
     // 文案跟随计数（`active_count` 由演示数据算出来）：写死一句文案就会与导航徽章、
     // 页面页脚「进行中 N」各说一套，而那三处本来就该是同一个数。
-    ui.set_status_text(SharedString::from(format!("{active_count} 个任务进行中")));
+    ui.set_status_text(ui.get_transfer_summary());
     shoot(&ui, &window, &out, "09-transfers", 1180, 760)?;
 
     // ---------------- 10. 传输任务（深色） ----------------
@@ -552,8 +580,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ---------------- 20. 登录页（最窄窗口 + 验证码 + 错误） ----------------
     ui.set_show_captcha(true);
     ui.set_captcha_image(captcha_demo_image());
-    ui.set_login_error(SharedString::from(
+    ui.set_login_error(demo_message(
         "账号或密码不正确，请检查后重试（剩余尝试次数 4）",
+        "帳號或密碼有誤，請再試一次（剩餘 4 次）",
+        "Incorrect account or password. 4 attempts remaining.",
+        "アカウントまたはパスワードが正しくありません。残り4回です。",
     ));
     ui.set_saved_accounts(ModelRc::new(VecModel::from(vec![
         SharedString::from("10000000000@189.cn"),
@@ -578,7 +609,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     ));
     ui.set_qr_state(SharedString::from("waiting"));
-    ui.set_qr_status(SharedString::from("等待扫码…"));
+    ui.set_qr_status(demo_message(
+        "等待扫码…",
+        "等待掃碼…",
+        "Waiting for scan…",
+        "スキャン待ち…",
+    ));
     shoot(&ui, &window, &out, "21-login-qr", 1180, 760)?;
 
     // ---------------- 22. 文件右键菜单（菜单项图标覆盖） ----------------
@@ -616,7 +652,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_list_state(SharedString::from("ready"));
     ui.set_file_list(ModelRc::new(VecModel::from(narrow_rows)));
     ui.set_selected_count(3);
-    ui.set_status_text(SharedString::from("已选择 3 项"));
+    ui.set_status_text(tf("status.select_all", &[("count", &3)]).into());
     shoot(&ui, &window, &out, "23-cloud-narrow-actions", 900, 760)?;
 
     // ---------------- 24. 行内错误条（有数据时的加载失败） ----------------
@@ -626,10 +662,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_file_list(ModelRc::new(VecModel::from(demo_files())));
     ui.set_selected_count(0);
     ui.set_list_state(SharedString::from("error"));
-    ui.set_file_error(SharedString::from(
-        "刷新目录失败：网络连接超时，已显示上一次成功的结果",
-    ));
-    ui.set_status_text(SharedString::from("刷新失败：网络连接超时"));
+    ui.set_file_error(load_error);
+    ui.set_status_text(timeout);
     shoot(&ui, &window, &out, "24-cloud-inline-error", 1180, 760)?;
 
     // ---------------- 25. 登录页字段红框（S-03 的 invalid） ----------------
@@ -644,8 +678,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 先真绘一帧把重建出来的登录页实例化，再写错误文案：否则新实例的初值直接就是
     // 错误文案，`changed login-error` 不触发，红框不会出现（见 render_frame 的说明）。
     render_frame(&window, 900, 760);
-    ui.set_login_error(SharedString::from(
+    ui.set_login_error(demo_message(
         "账号或密码不正确，请检查后重试（剩余尝试次数 4）",
+        "帳號或密碼有誤，請再試一次（剩餘 4 次）",
+        "Incorrect account or password. 4 attempts remaining.",
+        "アカウントまたはパスワードが正しくありません。残り4回です。",
     ));
     shoot(&ui, &window, &out, "25-login-invalid", 900, 760)?;
 
@@ -666,7 +703,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     ui.set_file_list(ModelRc::new(VecModel::from(compact_rows)));
     ui.set_selected_count(3);
-    ui.set_status_text(SharedString::from("已选择 3 项"));
+    ui.set_status_text(tf("status.select_all", &[("count", &3)]).into());
     shoot(&ui, &window, &out, "26-cloud-compact-nav", 1000, 760)?;
 
     // ---------------- 27. 排序浮层打开态（D-12 的入口） ----------------

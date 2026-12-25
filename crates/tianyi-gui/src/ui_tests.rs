@@ -126,6 +126,29 @@ pub(crate) fn settle() {
     slint::platform::update_timers_and_animations();
 }
 
+#[test]
+fn result_notices_open_links_or_the_failed_task_filter_only_on_click() {
+    for (action, page) in [("links", 3), ("failed", 2)] {
+        let ui = boot(NARROW);
+        ui.set_logged_in(true);
+        ui.set_notice_action(action.into());
+        ui.set_notice_text("操作结果".into());
+        let closed = Rc::new(Cell::new(false));
+        let flag = closed.clone();
+        ui.on_notice_closed(move || flag.set(true));
+        settle();
+        let link = by_id(&ui, "MainWindow::notice-link");
+        settle_until(|| link.absolute_position().y);
+        assert_eq!(ui.get_current_page(), 0);
+        click_center(&ui, &link);
+        assert_eq!(ui.get_current_page(), page);
+        assert!(closed.get());
+        if page == 2 {
+            assert_eq!(ui.get_transfer_filter(), 3);
+        }
+    }
+}
+
 /// 按 slint 元素 id 取元素；查不到返回 None
 ///
 /// 与 `by_id` 分开是因为有一类断言要区分"元素在那里但位置不对"与"元素整个被移出
@@ -3069,14 +3092,14 @@ fn check_detail_level_uses_capped_width() {
 /// 几何与可访问性，读不到 `drop-shadow-*` 的取值；`BoxShadow` 又是**原生项而不是元素**，
 /// `ElementQuery` 根本看不见它（实测 `match_inherits("BoxShadow")` 恒为 0 个）。所以这条
 /// 断言拆成三截：
-///  1. **源码结构（闭集）**：九个面板各有一整套投影声明，取值全部引 `Theme`，没有字面量；
+///  1. **源码结构（闭集）**：八个面板各有一整套投影声明，取值全部引 `Theme`，没有字面量；
 ///  2. **源码规则（规模无关）**：凡引用 `Theme.flyout-bg` 的文件，`Theme.shadow-blur`
-///     的出现次数不得少于它，且全仓差额恰为 2（Tooltip 和登录卡片）。这一截是这次补的，
+///     的出现次数不得少于它，且全仓差额恰为 1（Tooltip）。这一截是这次补的，
 ///     它把断言从"枚举已知浮层"升级成"约束所有浮层"，代价见 `strip_line_comments` 与
 ///     规则块里的注释（文本计数、非解析；不走 flyout-bg 的新浮层靠差额那一条兜）；
 ///  3. **编译产物**：`<id>_shadow_<行号>` 这个 `BoxShadow` 字段必须真的出现在 slint 生成的
 ///     代码里（`drop-shadow-*` 是语法糖，由编译器 `passes/lower_shadows.rs` 落成原生项，
-///     插在那个元素下面的 item 树里），且这样的字段总数 ≥ 9。源码能证明"写了"，
+///     插在那个元素下面的 item 树里），且这样的字段总数 ≥ 8。源码能证明"写了"，
 ///     产物能证明"真的进了 item 树"。
 ///
 /// **像素级判别在这条渲染路径上不存在**：`ui_preview` 走的软件渲染器把 `draw_box_shadow`
@@ -3104,11 +3127,6 @@ fn check_flyout_has_elevation() {
 
     for (source, tag, anchor) in [
         (MAIN_SLINT, "Toast", "toast := Rectangle {"),
-        (
-            include_str!("../ui/pages/login.slint"),
-            "登录卡片",
-            "card := Rectangle {",
-        ),
         (MAIN_SLINT, "任务详情", "drawer := Rectangle {"),
         (
             include_str!("../ui/pages/cloud.slint"),
@@ -3128,14 +3146,14 @@ fn check_flyout_has_elevation() {
     //
     // 「逐个查已知浮层」抓不到第 6 个：`components/sort-menu.slint` 就是这么漏掉的
     // （排序浮层一直是 flyout-bg + 零投影，J3 一路绿）。升级成规则式要用一个事实：
-    // 除另有底色的 Tooltip 和登录卡片，其余浮层面板都用 `Theme.flyout-bg`。Tooltip 用
+    // 除另有底色的 Tooltip，其余浮层面板都用 `Theme.flyout-bg`。Tooltip 用
     // `Theme.tooltip-bg`（气泡要"深色底 + 白字"，本来就不是浮层那套色阶）。
     // 于是「某文件里引用 flyout-bg 的次数」是该文件里浮层个数的下界，
     // 「引用 shadow-blur 的次数」是投影个数的下界，前者不得超过后者。
     //
     // 代价（写清以免误判）：这是**文本计数**，不是解析。同一文件里写两处 flyout-bg
     // 却共用一个投影写法会被抓到（正确）；新增一个**不走 flyout-bg** 的浮层它帮不上忙，
-    // 那靠下面那条"全局差额"兜——差额一旦不是 2 就会红。
+    // 那靠下面那条"全局差额"兜——差额一旦不是 1 就会红。
     let sources = slint_sources();
     let mut total_bg = 0usize;
     let mut total_blur = 0usize;
@@ -3155,9 +3173,9 @@ fn check_flyout_has_elevation() {
             ));
         }
     }
-    // Tooltip 和登录卡片各自有独立底色，除此以外投影与浮层应当一一对应。
-    expect(&mut failures, total_blur == total_bg + 2, || {
-        format!("浮层底色共 {total_bg} 处，投影共 {total_blur} 处，应只多出 Tooltip 与登录卡片")
+    // Tooltip 有独立底色，除此以外投影与浮层应当一一对应。
+    expect(&mut failures, total_blur == total_bg + 1, || {
+        format!("浮层底色共 {total_bg} 处，投影共 {total_blur} 处，应只多出 Tooltip")
     });
 
     // 和 slint::include_modules! 在编译期读取同一份输入。运行测试时 Cargo 可能已
@@ -3168,7 +3186,7 @@ fn check_flyout_has_elevation() {
         ("menu", 1),
         ("ctx", 1),
         ("tooltip", 1),
-        ("card", 2), // 登录卡片和确认对话框
+        ("card", 1), // 确认对话框
         ("flyout", 1),
         ("drawer", 1),
         ("path_menu", 1),

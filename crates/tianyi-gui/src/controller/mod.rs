@@ -231,6 +231,8 @@ impl Controller {
         // 一个只读的 AppData 不应该让整个客户端起不来。
         let (store, degraded) = ConfigStore::open();
         let c = Self::with_store(ui, backend, store);
+        c.refresh_saved_accounts();
+        c.initial_sync();
         // 降级提示需要在 initial_sync 完成后发出，避免被初始化清空。
         if let Some(d) = degraded {
             c.notice("warning", degrade_message(&d));
@@ -294,8 +296,6 @@ impl Controller {
             drag_out_busy: AtomicBool::new(false),
         });
         Self::bind_ui(Arc::clone(&c));
-        c.refresh_saved_accounts();
-        c.initial_sync();
         c
     }
 

@@ -47,12 +47,6 @@ component StateScaffold inherits Rectangle {
             root.enter-fade = 1.0;
         }
     }
-    opacity: Theme.reduce-motion ? 1.0 : root.enter-fade;
-
-    animate opacity {
-        duration: Theme.motion-normal;
-        easing: ease-out;
-    }
 
     // 文字组的实际宽度：随窗口收缩，但不超过可读上限
     property <length> text-width:
@@ -170,6 +164,18 @@ component StateScaffold inherits Rectangle {
                 }
             }
         }
+    }
+
+    // 只淡出内容区域的底色，避免在大窗口上为整块空状态分配透明图层。
+    Rectangle {
+        property <float> fade: Theme.reduce-motion ? 0.0 : 1.0 - root.enter-fade;
+        animate fade { duration: Theme.motion-normal; easing: ease-out; }
+        visible: self.fade > 0;
+        x: Theme.space-1;
+        y: Theme.space-1;
+        width: parent.width - 2 * self.x;
+        height: parent.height - 2 * self.y;
+        background: Theme.card-bg.with-alpha(self.fade);
     }
 }
 

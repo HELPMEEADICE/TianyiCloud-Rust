@@ -670,11 +670,8 @@ export component MainWindow inherits Window {
     }
 
     // ==================== 页面转场（配方 B，见 theme/tokens.slint） ====================
-    // 页面容器里的所有页面都是常驻元素（切换只改 visible，不重建），因此重播入场动画
-    // 只能由 current-page 的变化驱动：先把不透明度目标落到 0，再由 1ms 单次 Timer 在
-    // 下一帧抬回 1 —— 同一帧里改两次属性不会产生动画，必须跨帧。
-    // 这条配方只驱动 opacity，不碰任何几何，所以几何回归与采图都不受影响；
-    // 状态与定时器放在窗口根部（而不是页面容器里），保证未登录时也不存在访问空元素的问题。
+    // 用单色遮罩淡出，避免在高 DPI 下把整个页面子树画进透明度图层。
+    // 以当前页变化为起点，跨帧启动淡入，页面几何与输入命中区域保持稳定。
     private property <bool> page-shown: true;
 
     page-fade := Timer {
@@ -710,7 +707,7 @@ export component MainWindow inherits Window {
         // 切页时收起 Tooltip：气泡由文件末尾的窗口级浮层渲染，而行内按钮（传输行、
         // 直链行里的图标按钮）随页面一起隐藏时**不会**产生 has-hover=false，
         // 气泡会原地常驻、指向一个已经不存在的控件。清零点放在这里与页面转场并列，
-        // 互不影响：一个驱动 opacity，一个只关气泡。
+        // 互不影响：一个驱动淡入，一个只关气泡。
         TooltipState.visible = false;
     }
 
@@ -1062,12 +1059,6 @@ export component MainWindow inherits Window {
             page-host := Rectangle {
                 vertical-stretch: 1;
                 background: Theme.window-bg;
-                opacity: (Theme.reduce-motion || root.page-shown) ? 1.0 : 0.0;
-
-                animate opacity {
-                    duration: Theme.motion-normal;
-                    easing: ease-out;
-                }
 
                 CloudPage {
                     x: 0;
@@ -1367,6 +1358,13 @@ export component MainWindow inherits Window {
                     clear-error => {
                         root.mount_error_clear();
                     }
+                }
+
+                Rectangle {
+                    property <float> fade: (Theme.reduce-motion || root.page-shown) ? 0.0 : 1.0;
+                    animate fade { duration: root.page-shown ? Theme.motion-normal : 0ms; easing: ease-out; }
+                    visible: self.fade > 0;
+                    background: Theme.window-bg.with-alpha(self.fade);
                 }
             }
         }

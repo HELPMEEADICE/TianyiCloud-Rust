@@ -76,14 +76,13 @@ export component LinksPage inherits Rectangle {
                 background: Theme.card-bg;
                 border-width: 1px;
                 border-color: Theme.stroke;
-                clip: true;
-
+                // 列表自身裁剪滚动内容。圆角只画在背景上，避免额外的整页纹理。
                 ListView {
                     viewport-y <=> root.scroll-y;
-                    x: 0;
-                    y: 0;
-                    width: parent.width;
-                    height: parent.height;
+                    x: Theme.space-05;
+                    y: Theme.space-05;
+                    width: parent.width - 2 * self.x;
+                    height: parent.height - 2 * self.y;
 
                     // 滚动即收起 Tooltip：行被回收时行尾的图标按钮不会收到 has-hover=false，
                     // 气泡会挂在旧位置指着已回收的行。滚轮/拖动滚动条/触摸板滑动都会

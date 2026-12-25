@@ -24,9 +24,7 @@ export global Theme {
     /// 窗口底色（Mica 不可用时的回退）
     out property <color> window-bg: dark ? #1D2026 : #F7F9FC;
     /// 导航底色和选中状态在两套主题中保持独立于文件列表的层次。
-    out property <brush> navigation-bg: dark
-        ? @linear-gradient(165deg, #1C2531 0%, #1C1F26 68%, #20232B 100%)
-        : @linear-gradient(165deg, #E6EFFB 0%, #F1F5FB 65%, #EAF0F8 100%);
+    out property <color> navigation-bg: dark ? #1D232D : #ECF2FA;
     out property <color> navigation-active: dark ? #31465D : #D1E5FC;
     out property <color> file-picture: dark ? #CCB3FC : #7C4DC7;
     out property <color> file-media: dark ? #F6A3CD : #AD3E78;

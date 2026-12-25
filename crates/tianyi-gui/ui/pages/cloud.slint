@@ -683,9 +683,9 @@ export component CloudPage inherits Rectangle {
                     background: Theme.card-bg;
                     border-width: 1px;
                     border-color: Theme.stroke;
-                    clip: true;
-
+                    // 圆角仅用于外框。滚动由 ListView 自身的矩形视口裁剪。
                     VerticalLayout {
+                        padding: Theme.space-05;
                         spacing: 0px;
 
                         // 刷新指示：只占 2px，不清空列表（非侵入式加载反馈）
@@ -702,6 +702,8 @@ export component CloudPage inherits Rectangle {
                         // 表头
                         Rectangle {
                             height: FileColumns.header-height;
+                            border-top-left-radius: Theme.radius-control;
+                            border-top-right-radius: Theme.radius-control;
                             background: Theme.card-bg-alt;
 
                             HorizontalLayout {

@@ -67,12 +67,7 @@ export component LoginPage inherits Rectangle {
     // 矮窗口只在需要为已保存账号或验证码留空间时收紧表单。
     private property <bool> compact: root.height < 680px && !root.qr-mode
         && (root.saved-accounts.length > 0 || root.show-captcha);
-    background: Theme.window-bg;
-
-    // 背景柔光：静态渐变，不使用实时模糊
-    Rectangle {
-        background: @linear-gradient(145deg, Theme.login-glow 0%, Theme.window-bg 62%, Theme.layer-bg 100%);
-    }
+    background: Theme.login-glow;
 
     ScrollView {
         // 卡片在竖直方向居中；内容超出窗口时整页滚动。
@@ -106,16 +101,7 @@ export component LoginPage inherits Rectangle {
                 background: Theme.card-bg;
                 border-width: 1px;
                 border-color: Theme.stroke;
-                drop-shadow-color: Theme.shadow;
-                drop-shadow-blur: Theme.shadow-blur;
-                drop-shadow-offset-y: Theme.shadow-offset-y;
-                opacity: Theme.reduce-motion ? 1.0 : card.enter-fade;
-
-                animate opacity {
-                    duration: Theme.motion-slow;
-                    easing: ease-out;
-                }
-
+                // 登录卡片是固定表面，使用描边，投影仅用于临时浮层。
                 VerticalLayout {
                     padding-left: Theme.space-6;
                     padding-right: Theme.space-6;
@@ -534,6 +520,13 @@ export component LoginPage inherits Rectangle {
                         horizontal-alignment: center;
                         wrap: word-wrap;
                     }
+                }
+
+                Rectangle {
+                    property <float> fade: 1.0 - card.enter-fade;
+                    animate fade { duration: Theme.motion-slow; easing: ease-out; }
+                    visible: !Theme.reduce-motion && self.fade > 0;
+                    background: Theme.login-glow.with-alpha(self.fade);
                 }
             }
         }
