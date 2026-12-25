@@ -17,14 +17,15 @@ DISPLAY / Wayland / 桌面会话的 Linux 服务器、SSH 终端与 Docker 容�
 - 切换登录方式、刷新二维码、退出登录都会作废在途的异步登录结果（generation 校验），不会出现“旧二维码结果覆盖新会话”
 
 ### 文件管理
-- Windows 11 资源管理器风格 Details View：名称 / 大小 / 修改时间 / 类型四列，`ListView` 虚拟化
+- 文件列表随可用宽度显示名称、大小、修改时间和类型。目录和视图共享同一份记录，按需生成可见行，切换选择只更新发生变化的行
 - 真正的面包屑导航（点击任意层级跳转，与目录 ID 状态严格同步）
 - 新建文件夹、重命名（F2 原地编辑）、批量删除（含确认框）、复制、拖动移动、移动到上级
-- 提取下载直链（302 重定向解析），结果进入“下载直链”页可再次复制
+- 提取下载直链后保留文件列表，提示中可进入“下载直链”页查看和再次复制，返回时保留原来的云空间、搜索和路径
 - 个人云 / 家庭云空间切换（家庭云端点 `family/file` + familyId，失败自动回退并提示）
 - 容量显示、搜索（输入去抖 + 乱序结果丢弃 + 一键退出搜索）
 
 ### 传输
+- 添加下载、上传或拖入文件后继续浏览当前目录。底部汇总传输中、等待和暂停的任务，只累计正在传输的速度。点击摘要查看详情，Esc 收起并恢复焦点。完整任务页和浮层均按需加载，各显示最新的 200 条匹配记录，统计覆盖全部任务
 - **上传**：分片并发上传（线程数可配），支持**秒传**（同 MD5 免流量）、断点续传
 - **下载**：按 4 MiB 定长分片 + 有界并发下载；`.part` 始终是目标文件的**合法前缀**（分片按偏移升序整片追加），断点续传不会产生空洞
 - **暂停 / 继续 / 取消**：协作式检查点实现，暂停时任务在检查点挂起（保留 HTTP 会话与 multipart 会话），继续时原地恢复，不是“假暂停”，也不等同于取消
@@ -36,23 +37,21 @@ DISPLAY / Wayland / 桌面会话的 Linux 服务器、SSH 终端与 Docker 容�
 - **拖出下载**（Windows）：Shift/Alt + 拖动文件行，先把云端文件取到临时目录再交给系统拖放
 
 ### 预览
-- 音频 / 视频 / PDF / Office / 文本：取直链后交给系统默认程序（音视频流式播放，不落盘）
-- 图片与其它类型：下载临时副本后打开
+- 音视频由系统播放器流式播放。文档、图片等文件分块写入独立临时目录，成功完成后交给默认程序打开
+- 在同一会话和云空间内按文件版本复用未修改的临时文件。最多保留 8 份，磁盘缓存预算为 512 MiB，单个超大文件可单独保留。外部程序改动过的副本会保留在临时目录
 
 ### 界面
 - WinUI 3 / Fluent Design 2 视觉：中性色分层表面、单一强调色、4px 圆角体系、4px 间距栅格
 - 浅色 / 深色 / 跟随系统三态主题，跟随系统时轮询系统偏好并实时切换
-- 可折叠 NavigationView（窗口 < **1148px** 自动收窄为 56px 图标栏，折叠态有 Tooltip；断点是算出来的而不是调出来的：`Theme.nav-width` 248 + `LayoutMetrics.min-capability-width` 900 = 1148，只有「展开的导航栏」挤完还剩 900px 内容区才值得展开。批量栏的图标档判据同源，按**内容区** < 900px 触发，所以窗口 900–955px 走图标档——窗口更宽时能力不会反而更少）
-- 云盘页工作区限宽 `Theme.workspace-max-width`（1360px）并居中：1920 宽窗口下文件行不再被拉成一条线。上限必须 ≥ `LayoutMetrics.detail-level-of` 的最高档门槛 1300px，否则「类型」列永远不可达（`detail-level` 按限宽后的宽度判定）
-- 排序入口与窗口宽度无关：命令栏「排序」下拉（名称 / 大小 / 修改时间，右侧显示当前列的方向箭头），窄窗口下也能按修改时间排序；宽档点击列头排序照旧
-- 浮层生命周期统一：Tooltip 在底部目标处翻到目标上方并钳在窗口内、整表换模型（刷新 / 重排 / 换筛选）时熄灭；账号菜单支持 Esc 关闭与 ↑↓ + Enter 触发；窗口失焦时 Tooltip / 账号菜单 / 右键菜单 / 排序浮层一起收掉（它们都算 `modals-blocking`，挂着不收会让背景控件一直退出 Tab 序列）
-- 对话框、账号菜单、右键菜单、Toast、Tooltip、命令栏排序下拉六处浮层统一带 `Theme.shadow` 投影（blur 16px / offset-y 4px）；投影的回归断言是**规则式**的（凡用 `Theme.flyout-bg` 作底色的浮层都必须带投影），新增浮层漏配会直接红灯，不依赖"记住把新浮层加进断言名单"
-- 可展开的传输抽屉（默认收起，状态栏有实时任务计数）、统一 InfoBar 状态反馈、轻量 Tooltip 浮层
+- 侧栏分组展示个人云和家庭云，以及传输、直链与挂载。窗口窄于 1148px 时收为图标栏，保留提示与辅助名称
+- 文件工作区最大宽度为 1360px。默认窗口可看到修改时间，窄窗仍能通过下拉菜单排序。长路径优先显示当前目录，祖先目录从菜单访问
+- 主文件列表在切换工具页时保留，其余页面按需创建。传输明细隐藏后释放行模型，后台任务继续运行
+- 账号、文件右键、排序、路径和传输浮层支持键盘操作和失焦收起。错误提示可直接进入失败任务列表
 - 零自绘图标：全部图标来自微软官方 Fluent UI System Icons（MIT）的原始 SVG，
   编译期嵌入、以 alpha 蒙版随主题着色，任意 DPI 清晰；默认 Regular、选中态 Filled。
   详见 [docs/ICON_SYSTEM_MIGRATION.md](docs/ICON_SYSTEM_MIGRATION.md) 与
   `crates/tianyi-gui/ui/assets/icons/SOURCES.md`
-- 动效统一走 `Theme.motion-*` 令牌（90 / 180 / 240ms）：浮层入场、页面切换淡入、传输抽屉展开、
+- 动效统一走 `Theme.motion-*` 令牌（90 / 180 / 240ms）：浮层入场、页面切换淡入、传输详情展开、
   状态切换淡入与控件状态过渡；「减少动画」开关会把全部动效时长归零。
   配方与取舍见 [docs/MOTION_REPORT.md](docs/MOTION_REPORT.md)
 - 支持“减少动画”，关闭全部过渡动画
@@ -179,22 +178,9 @@ cargo build --release -p tianyi-app --no-default-features --features gui
 
 ## 测试与门禁
 
-- **单元测试**：`cargo test --workspace`，当前 **276 条**——core 96 / gui 87 / cli 65 /
-  app 启动器 5 / 集成测试 15（`tianyi-gui/tests/i18n_catalog.rs` 4、`tianyi-core/tests/persistence.rs` 8、
-  `tianyi-app/tests/cli_e2e.rs` 3 组共 11 条端到端用例）。CLI 层新增的 65 条覆盖参数解析、
-  路径与分页、JSON 信封形状、错误码映射、表格对齐、NDJSON 请求解析、Ctrl+C 语义与配置读-改-写。
-  其中 UI 层有
-  **22 个 `#[test]`** 基于 Slint 测试后端（`crates/tianyi-gui/src/ui_tests.rs`），在无窗口环境下校验布局几何、
-  控件可访问语义与键盘交互：1 个聚合的几何断言 + 21 条独立断言，失败时测试名本身就是结论。
-  第四轮新增 13 条，守的是断点单调性、排序可达性、断点常量单点化、Tooltip 翻转/换模型熄灯、
-  账号菜单键盘闭合、失焦收浮层、工作区限宽、`detail-level` 吃限宽宽度、浮层投影、速度限制行、
-  设置页卡片高度与末行不裁切。
-  测试后端用线程局部哨兵而非进程级初始化，多个 `#[test]` 因此可以并行。
-- **视觉基线**：`screenshots/after/` 共 **29 张**，由 `examples/ui_preview.rs` 采集（`pwsh tools/ui-preview.ps1`
-  一条命令重采，默认写到该目录）。比对用 `pwsh tools/visual-diff.ps1 -Before <dir> -After <dir> [-Noise 60]`，
-  或 `-BeforeRev HEAD` 直接与上一个提交里的基线比；逐通道统计差异像素数并给包围盒，
-  存在 changed 时退出码 1。默认噪声底 60 像素：只有 `06-cloud-loading` 与 `21-login-qr` 的 spinner
-  相位会抖（同一二进制两次渲染实测 48 / 26 像素），其余 27 张逐字节相同。
+- **工作区测试** 运行 `cargo test --workspace --locked`。界面测试使用 Slint 无窗口测试后端，覆盖布局断点、键盘焦点、菜单、工具页与文件列表切换、任务摘要、传输浮层和多语言
+- **视觉基线** [新版截图](screenshots/after/) 共 35 个场景。用 `pwsh tools/ui-preview.ps1` 重新采集，用 `pwsh tools/visual-diff.ps1 -Before <dir> -After <dir>` 对比。存在显著变化或缺图时退出码为 1
+- **性能复测** 见[测量工具说明](tools/ui-perf/README.md)和[本轮验收报告](docs/WINUI_MEMORY_REPORT.md)。原生窗口与软件渲染的数据分开记录
 - **代码门禁**：`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets --locked -- -D warnings`
   在 CI 中都是硬门禁（`ci` 汇总作业会因此失败）；`cargo check --workspace --all-targets` 覆盖三平台。
 - **本机（MSYS2 ucrt64）跑 clippy**：本机没有 rustup/`link.exe`，`cargo clippy` 会转发到 msvc 工具链而失败，
