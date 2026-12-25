@@ -482,6 +482,38 @@ mod tests {
         CloudFs::new(backend, Space::Personal, "tester", opts).unwrap()
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "需要 WinFsp 和空闲盘符，使用本地模拟云端"]
+    fn winfsp_overlapping_opens_survive_close() {
+        use crate::mount::{drive_type_of, mount, MountOptions, DRIVE_REMOTE};
+        use std::fs::File;
+        use std::io::Read;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let data = b"0123456789abcdef";
+        let url = runtime.block_on(spawn_range_server(data.to_vec(), true));
+        let cloud = fs_with(MockBackend::new(&url), FsOptions::default());
+        let options = MountOptions {
+            unc_prefix: Some(format!(r"\TianyiTest-{}\Personal", std::process::id())),
+            ..Default::default()
+        };
+        let handle = mount(Arc::new(cloud), options).unwrap();
+        let root = format!("{}\\", handle.mount_point());
+        assert_eq!(drive_type_of(&root), DRIVE_REMOTE);
+        let path = std::path::Path::new(&root).join("a.txt");
+        for _ in 0..32 {
+            let first = File::open(&path).unwrap();
+            let mut second = File::open(&path).unwrap();
+            drop(first);
+            let mut buf = [0; 16];
+            second.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, data);
+        }
+        assert!(File::options().write(true).open(&path).is_err());
+        handle.unmount().unwrap();
+    }
+
     #[tokio::test]
     async fn resolve_walks_directories_case_insensitively() {
         let backend = MockBackend::new("http://127.0.0.1:1/none");
