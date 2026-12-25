@@ -552,7 +552,10 @@ fn build_volume_params(label: &str, unc_prefix: &str) -> VolumeParams {
         Flags: VP_FLAG_CASE_PRESERVED_NAMES
             | VP_FLAG_UNICODE_ON_DISK
             | VP_FLAG_READ_ONLY_VOLUME
-            | VP_FLAG_ALWAYS_USE_DOUBLE_BUFFERING,
+            | VP_FLAG_ALWAYS_USE_DOUBLE_BUFFERING
+            // Open/Create 每次分配一个 Box，Close 独占释放。默认 UserContext
+            // 由同一文件的所有打开共享，交错关闭会导致悬空指针或重复释放。
+            | VP_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2,
         Prefix: [0; 192],
         FileSystemName: [0; 16],
         FlagsV1: 0,
@@ -765,6 +768,13 @@ pub fn is_mounted(mount_point: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_context_is_per_open_descriptor() {
+        let p = build_volume_params("test", r"\TianyiTest\Personal");
+        // fsctl.h: UmFileContextIsUserContext2 = 1, UmFileContextIsFullContext = 0
+        assert_eq!(p.Flags & (0b11 << 16), 1 << 16);
+    }
 
     #[test]
     fn volume_params_request_a_read_only_unicode_volume() {

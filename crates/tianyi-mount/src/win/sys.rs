@@ -109,6 +109,7 @@ pub const VP_FLAG_CASE_PRESERVED_NAMES: u32 = 1 << 1;
 pub const VP_FLAG_UNICODE_ON_DISK: u32 = 1 << 2;
 pub const VP_FLAG_READ_ONLY_VOLUME: u32 = 1 << 9;
 pub const VP_FLAG_ALWAYS_USE_DOUBLE_BUFFERING: u32 = 1 << 12;
+pub const VP_FLAG_UM_FILE_CONTEXT_IS_USER_CONTEXT2: u32 = 1 << 16;
 
 /// FSP_FSCTL_VOLUME_INFO（88 字节）
 #[repr(C)]
