@@ -167,6 +167,8 @@ cargo build --release -p tianyi-app --no-default-features --features cli
 cargo build --release -p tianyi-app --no-default-features --features gui
 ```
 
+Windows 上含 GUI 的 Release 使用窗口子系统。双击启动时不会创建控制台，传入 CLI 参数时会尝试连接父控制台，并保留重定向。交互式终端可能提前返回提示符。需要等待命令结束时，可在 cmd 中使用 `start /wait "" tianyi-app.exe -c status`，或使用纯 CLI 构建。
+
 开发模式：`cargo run -p tianyi-app`（GUI）、`cargo run -p tianyi-app -- -c status`（CLI）。
 
 仓库根目录的 `rust-toolchain.toml` 固定了 `channel = "stable"`，并声明 `rustfmt` / `clippy` 两个组件
