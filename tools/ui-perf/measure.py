@@ -150,6 +150,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=ROOT)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--compare-with", type=Path,
+                        help="Directory containing an already built baseline probe. "
+                             "Run pairs in alternating order; results go next to each probe.")
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("--idle", type=int, default=60)
@@ -161,12 +164,20 @@ def main():
         build(args.source.resolve(), exe)
     if args.build_only:
         return
+    probes = [exe]
+    if args.compare_with:
+        other = args.compare_with.resolve() / exe.name
+        if not other.is_file() or other == exe:
+            parser.error("Provide a separate directory containing a baseline probe")
+        probes.insert(0, other)
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             for trial in range(1, args.rounds + 1):
                 for case in args.cases:
-                    record(exe, args, server, case, trial)
+                    for probe in probes:
+                        record(probe, args, server, case, trial)
+                probes.reverse()
         finally:
             server.shutdown()
 

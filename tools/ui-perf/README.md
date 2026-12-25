@@ -11,7 +11,13 @@ python tools/ui-perf/measure.py --skip-build --output target/perf/new --cases na
 python tools/ui-perf/summarize.py target/perf/base target/perf/new
 ```
 
-`--build-only` 只生成探针。修改源码后需重新编译。可用 `--skip-build --cases list10000 preview256 --rounds 5` 复测特定场景。正式对比时让两版依次运行，关闭其他高负载任务。默认三轮，每轮每项单独启动进程。原版和新版的探针必须使用同一版脚本。
+`--build-only` 只生成探针。修改源码后需重新编译。默认三轮，每轮每项单独启动进程。原版和新版的探针必须使用同一版脚本。
+
+对于耗时较短的场景，可在两版构建后用以下命令做五轮配对复测。每项运行两次，每轮交换两版先后顺序。数据写在各自的探针旁，会覆盖所选场景对应的旧轮次。
+
+```powershell
+python tools/ui-perf/measure.py --skip-build --compare-with target/perf/base --output target/perf/new --cases list1000 list10000 preview32 preview256 download1 download3 --rounds 5
+```
 
 ## 场景
 

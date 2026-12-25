@@ -13,6 +13,7 @@ def metrics(file):
     case = file.stem.rsplit("-", 1)[0]
     phases = {}
     timings = defaultdict(list)
+    returns = []
     samples = []
     with file.open(newline="") as raw:
         for row in csv.DictReader(raw):
@@ -26,6 +27,9 @@ def metrics(file):
                 timings[event[1]].append(int(event[2]) / 1000)
                 if event[1] == "elapsed":
                     phases["end"] = at
+                elif event[1].startswith("page-") and event[1].endswith("-0"):
+                    # Bookmark time relative to the page switch, not frame completion.
+                    returns.append(at - int(event[2]) / 1_000_000)
     if "end" not in phases:
         raise ValueError(f"Incomplete trace: {file}")
     results = {}
@@ -46,6 +50,10 @@ def metrics(file):
                 end = phases[next_stage]
                 last = 10 if stage in ("initial", "return") else 1
                 results[f"{stage} {kind} MiB"] = median(window(max(end - last, phases[stage]), end))
+        for index, start in enumerate(returns, 1):
+            pause = window(start + .20, start + .27)
+            if pause:
+                results[f"cycle {index} {kind} MiB"] = median(pause)
     if "select" in timings:
         values = sorted(timings["select"])
         results["select P95 ms"] = values[ceil(.95 * len(values)) - 1]
