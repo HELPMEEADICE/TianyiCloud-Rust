@@ -260,6 +260,7 @@ cargo run -p tianyi-mount --example netdrive_probe -- --mount Z: --unc-prefix '\
 ## 10. 开发与测试
 
 ```text
+pwsh -File tools/test-winfsp-explorer.ps1         # Windows 桌面，使用模拟云端验证同一窗口正常卸载和异常恢复
 cargo test -p tianyi-mount                       # 单测 + 集成测试（含零缓存静态审计）
 cargo clippy -p tianyi-mount --all-targets       # 注意：本机若 PATH 里有 rustup 的 MSVC 影子，
                                                  # 要显式用 C:\msys64\ucrt64\bin\cargo-clippy.exe
