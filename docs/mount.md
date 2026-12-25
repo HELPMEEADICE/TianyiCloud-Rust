@@ -154,6 +154,12 @@ tianyi-app -c unmount X:        # 控制另一个进程卸载
 实时读取速度与累计流量、UNC 路径、"在资源管理器中打开"、错误提示。
 WinFsp 缺失时挂载按钮禁用并显示安装指引。
 
+关闭主窗口后，程序会等待已开始的挂载和卸载操作收尾。在 Windows 上，每个使用默认 UNC 的活动挂载独占
+`%LOCALAPPDATA%\tianyi-cloud-rust\mounts\<盘符>.target`，记录设备 GUID 和 UNC（可能含账号），卸载后清空内容。
+如果进程被强制结束，下次打开 GUI 或创建挂载时会检查这些记录，只解除与记录完全匹配的遗留映射，并通知资源管理器刷新。
+也可以运行 `cargo run -p tianyi-mount --example netdrive_purge` 手动触发同一检查。
+旧版本没有记录的磁盘映射和自定义 UNC 不会被自动断开。只有符合默认命名规则且未被映射占用的 Shell 缓存项会被清理。
+
 ### 库
 
 ```text

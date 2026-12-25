@@ -634,15 +634,10 @@ pub fn start(
     let params = build_volume_params(cloud.label(), &unc);
     let interface = build_interface();
 
-    // 上一次被强杀留下的同名卷会让 FspFileSystemCreate 直接返回 ERROR_FILE_EXISTS，
-    // 所以挂载前先把「这个盘符 + 这个 UNC 前缀」的残留清扫掉。
-    netuse::cleanup_before_mount(&mount_point, &unc);
-
     let stop = Arc::new((Mutex::new(false), Condvar::new()));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<std::result::Result<(), String>>();
     let stop_thread = stop.clone();
     let mp = mount_point.clone();
-    let unc_for_teardown = unc.clone();
 
     let thread = std::thread::Builder::new()
         .name("tianyi-mount-winfsp".into())
@@ -679,11 +674,13 @@ pub fn start(
                     return;
                 }
 
+                let record = netuse::remember(&mp, &unc);
                 let status = (api.start_dispatcher)(fs, 0);
                 if status != STATUS_SUCCESS {
                     (api.remove_mount_point)(fs);
                     unregister_host(fs);
                     (api.delete)(fs);
+                    netuse::cleanup(&mp, record);
                     let _ = ready_tx.send(Err(format!(
                         "WinFsp 启动 dispatcher 失败：NTSTATUS 0x{status:08X}"
                     )));
@@ -716,9 +713,7 @@ pub fn start(
                 unregister_host(fs);
                 (api.delete)(fs);
 
-                // 退出清理：把盘符映射、网络连接、Explorer 的网络位置缓存一起抹掉，
-                // 否则「此电脑 → 网络位置」里会留下一排红叉的僵尸图标。
-                netuse::cleanup(&mp, &unc_for_teardown);
+                netuse::cleanup(&mp, record);
                 log::info!("WinFsp 挂载已卸载：{mp}");
             }
         })

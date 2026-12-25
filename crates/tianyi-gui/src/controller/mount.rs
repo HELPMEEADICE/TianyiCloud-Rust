@@ -11,8 +11,8 @@
 //! * 按钮的 busy 态有超时兜底：busy_since 超过 busy_limit(phase) 就解 busy 并报错。
 //!   真结果晚到时（代际仍匹配但 busy 已复位）当场卸载并提示 —— 绝不让"迟到的挂载"
 //!   变成一个没人管的后台挂载点。
-//! * 关窗时必须卸载：shutdown_mount 把句柄搬进独立线程做卸载，UI 线程不等待；
-//!   进程退出时 MountHandle::drop 还有一道幂等卸载 + 有界等待兜底。
+//! * UI 事件循环返回后封闭挂载入口，等待已进入系统挂载或卸载阶段的工作线程。
+//!   仍在准备网络会话的线程随后会被拒绝，不阻塞退出。
 
 use super::*;
 use crate::app::{DriveRow, MountTexts};
@@ -48,6 +48,9 @@ pub(super) enum Phase {
 
 /// 挂载页的会话内状态：**唯一事实来源**，UI 属性全部由它推出来
 pub(super) struct MountState {
+    closing: bool,
+    // 与 UI 的 busy 超时独立。每个操作持有一个发送端，线程退出（含 panic）即断开。
+    workers: Vec<std::sync::mpsc::Receiver<()>>,
     /// 活着的挂载（None = 没挂载）
     handle: Option<Arc<MountHandle>>,
     /// 后台线程在途
@@ -73,6 +76,8 @@ pub(super) struct MountState {
 impl Default for MountState {
     fn default() -> Self {
         Self {
+            closing: false,
+            workers: Vec::new(),
             handle: None,
             busy: false,
             busy_since: None,
@@ -85,6 +90,27 @@ impl Default for MountState {
             mount_point: String::new(),
             ticker_started: false,
         }
+    }
+}
+
+impl MountState {
+    fn track_worker(&mut self) -> std::sync::mpsc::Sender<()> {
+        self.workers
+            .retain(|rx| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.workers.push(rx);
+        tx
+    }
+
+    fn begin_mount_io(&mut self, gen: u64) -> Option<std::sync::mpsc::Sender<()>> {
+        (!self.closing && self.gen == gen && self.busy && self.phase == Phase::Mounting)
+            .then(|| self.track_worker())
+    }
+
+    fn close(&mut self) -> (Option<Arc<MountHandle>>, Vec<std::sync::mpsc::Receiver<()>>) {
+        self.closing = true;
+        self.gen += 1;
+        (self.handle.take(), std::mem::take(&mut self.workers))
     }
 }
 
@@ -438,7 +464,7 @@ impl Controller {
         }
         let (gen, options) = {
             let mut st = lock_or_recover(&self.mount);
-            if st.busy || st.handle.is_some() {
+            if st.closing || st.busy || st.handle.is_some() {
                 return;
             }
             if st.mount_point.trim().is_empty() {
@@ -478,15 +504,21 @@ impl Controller {
         let spawned = std::thread::Builder::new()
             .name("tianyi-gui-mount".into())
             .spawn(move || {
+                let mut worker = None;
                 let result = (|| -> Result<Arc<MountHandle>, String> {
                     let (store, _degrade) = ConfigStore::open();
                     let (_session, fs) =
                         tianyi_mount::mount::prepare(store, &options).map_err(|e| e.to_string())?;
+                    worker = lock_or_recover(&c.mount).begin_mount_io(gen);
+                    if worker.is_none() {
+                        return Err(t("mount.error_timeout").to_string());
+                    }
                     let handle =
                         tianyi_mount::mount::mount(fs, options).map_err(|e| e.to_string())?;
                     Ok(Arc::new(handle))
                 })();
                 c.mount_finished(gen, result);
+                drop(worker);
             });
         if let Err(e) = spawned {
             log::warn!("挂载线程创建失败：{e}");
@@ -548,32 +580,17 @@ impl Controller {
             MountSettle::Late(Some(handle)) => {
                 // 迟到的成功：当场卸载，并把这件事告诉用户（否则盘符会莫名消失）
                 let point = handle.mount_point();
-                let spawned = std::thread::Builder::new()
-                    .name("tianyi-gui-mount-late".into())
-                    .spawn(move || {
-                        let _ = handle.unmount();
-                    });
-                if let Err(e) = spawned {
-                    log::warn!("迟到挂载的卸载线程创建失败：{e}");
-                }
+                let _ = handle.unmount();
                 self.set_mount_error(tf("mount.error_late_unmounted", &[("point", &point)]));
             }
             MountSettle::Late(None) => self.push_mount_state(),
-            MountSettle::Stale(Some(handle)) => {
-                let spawned = std::thread::Builder::new()
-                    .name("tianyi-gui-mount-stale".into())
-                    .spawn(move || drop(handle));
-                if let Err(e) = spawned {
-                    log::warn!("过期挂载的清理线程创建失败：{e}");
-                }
-            }
-            MountSettle::Stale(None) => {}
+            MountSettle::Stale(handle) => drop(handle),
         }
     }
 
     /// 「卸载」：把句柄搬进后台线程，UI 立刻回到"在途"状态
     pub(super) fn request_unmount(self: &Arc<Self>) {
-        let (gen, handle) = {
+        let (gen, handle, worker) = {
             let mut st = lock_or_recover(&self.mount);
             if st.busy {
                 return;
@@ -585,7 +602,7 @@ impl Controller {
             st.busy_since = Some(Instant::now());
             st.phase = Phase::Unmounting;
             st.gen += 1;
-            (st.gen, handle)
+            (st.gen, handle, st.track_worker())
         };
         self.push_mount_state();
         self.push_mount_stats();
@@ -597,6 +614,7 @@ impl Controller {
                 let result = handle.unmount().map_err(|e| e.to_string());
                 drop(handle);
                 c.unmount_finished(gen, result);
+                drop(worker);
             });
         if let Err(e) = spawned {
             log::warn!("卸载线程创建失败：{e}");
@@ -804,23 +822,23 @@ impl Controller {
         }
     }
 
-    /// 关窗路径：把挂载搬进后台线程卸载，UI 线程不等待
-    ///
-    /// 不能直接 drop：MountHandle::drop 会 join 后台线程（上限 10 秒），窗口会僵住。
-    /// 线程也建不出来时退回同步 drop（阻塞但正确，比留下一个孤儿挂载点强）。
-    pub(super) fn shutdown_mount(self: &Arc<Self>) {
-        let handle = lock_or_recover(&self.mount).handle.take();
-        let Some(handle) = handle else {
-            return;
-        };
-        log::info!("关窗：卸载挂载点 {}", handle.mount_point());
-        let spawned = std::thread::Builder::new()
-            .name("tianyi-gui-mount-exit".into())
-            .spawn(move || {
-                let _ = handle.unmount();
-            });
-        if let Err(e) = spawned {
-            log::warn!("关窗卸载线程创建失败，改由 Drop 卸载：{e}");
+    /// 窗口已隐藏。锁内封闭入口并取走句柄，锁外等待，允许迟到的结果回收自身。
+    pub(crate) fn shutdown_mount(&self) {
+        let (handle, workers) = lock_or_recover(&self.mount).close();
+        if let Some(handle) = handle {
+            if let Err(e) = handle.unmount() {
+                log::warn!("退出时卸载失败：{e}");
+            }
+        }
+        let deadline = Instant::now() + UNMOUNT_LIMIT;
+        for worker in workers {
+            if matches!(
+                worker.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                log::warn!("退出时等待挂载操作超时");
+                break;
+            }
         }
     }
 
@@ -920,6 +938,32 @@ fn open_in_file_manager(point: &str) -> std::result::Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_blocks_preparation_and_tracks_both_io_phases_even_after_timeout() {
+        let mut state = MountState {
+            busy: true,
+            phase: Phase::Mounting,
+            ..Default::default()
+        };
+        let mounting = state.begin_mount_io(0).unwrap();
+        state.busy = false;
+        assert!(state.begin_mount_io(0).is_none());
+        let unmounting = state.track_worker();
+        let (_, pending) = state.close();
+        assert_ne!(state.gen, 0);
+        state.busy = true;
+        assert!(state.begin_mount_io(state.gen).is_none());
+        assert_eq!(pending.len(), 2);
+        for rx in &pending {
+            assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        }
+        drop((mounting, unmounting));
+        for rx in pending {
+            assert!(rx.recv().is_err());
+        }
+        assert!(state.close().1.is_empty());
+    }
 
     /// 手搓一份 MountStatus：字段全是公开的，不需要真挂载就能覆盖格式化
     fn status_fixture() -> MountStatus {

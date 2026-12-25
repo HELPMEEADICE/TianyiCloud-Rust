@@ -1,233 +1,213 @@
-//! 退出清理：把挂载期间在系统里留下的「网络驱动器」痕迹全部抹掉
-//!
-//! WinFsp 的网络文件系统挂到盘符上之后，系统里有**三处**痕迹，缺一个就会在
-//! 资源管理器「此电脑 → 网络位置」里留下一个红叉的僵尸图标：
-//!
-//! 1. **DOS 设备映射**（QueryDosDeviceW / DefineDosDeviceW）：盘符 X: →
-//!    \Device\Volume{...}\Server\Share。进程被强杀、或 RemoveMountPoint 没跑到时，
-//!    这个映射会留下来，Explorer 于是显示一个打不开的网络盘。
-//! 2. **网络连接表**（WNetCancelConnection2W）：「net use X: /delete」对 WinFsp.Np 的连接
-//!    不起作用（它不是 LanmanWorkstation 的连接，会返回 2250），必须走 WNet 或直接删
-//!    DOS 设备映射。
-//! 3. **Shell 的网络位置缓存**（HKCU\...\Explorer\MountPoints2\##Server#Share）：
-//!    浏览过 UNC 之后 Explorer 会记住它，即使卷已经没了也照样显示。
-//!
-//! 本模块只做 best-effort 清理：每一步独立成败、只记日志，绝不让清理失败影响
-//! 卸载本身的返回值（用户已经要求卸载了，清理只是收尾）。
+//! WinFsp 自行管理网络提供程序。不要按盘符取消 WNet 连接，也不要清空用户的网络历史。
+//! 每个盘符用独占文件记录本次 WinFsp 的完整设备目标，进程异常结束会自动释放文件锁。
+use super::sys::to_wide;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::{Storage::FileSystem::*, System::Com::CoTaskMemFree, UI::Shell::*};
+use winreg::{enums::HKEY_CURRENT_USER, RegKey};
 
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
+const CACHE: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2";
 
-/// 让一段字符串变成以 0 结尾的宽字符
-fn wide(s: &str) -> Vec<u16> {
-    OsStr::new(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-/// 盘符当前的 DOS 设备目标（例如 \Device\Volume{...}\TianyiCloud-x\Personal）
 pub fn dos_device_target(local: &str) -> Option<String> {
-    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
-    let name = wide(local);
-    let mut buf = vec![0u16; 2048];
-    let n = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    let mut buf = [0u16; 2048];
+    let n = unsafe { QueryDosDeviceW(to_wide(local).as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
     if n == 0 {
         return None;
     }
-    let end = buf.iter().position(|c| *c == 0).unwrap_or(n as usize);
-    Some(String::from_utf16_lossy(&buf[..end]))
+    String::from_utf16(buf.split(|&c| c == 0).next()?).ok()
 }
 
-/// 删除某盘符的全部 DOS 设备定义（只删盘符映射，不动卷本身）
-pub fn remove_dos_device(local: &str) -> bool {
-    use windows_sys::Win32::Storage::FileSystem::{
-        DefineDosDeviceW, DDD_NO_BROADCAST_SYSTEM, DDD_REMOVE_DEFINITION,
-    };
-    let name = wide(local);
-    let ok = unsafe {
-        DefineDosDeviceW(
-            DDD_REMOVE_DEFINITION | DDD_NO_BROADCAST_SYSTEM,
-            name.as_ptr(),
-            std::ptr::null(),
-        )
-    };
-    ok != 0
-}
-
-/// 取消一条网络连接（盘符或 UNC 都可以），返回 Win32 错误码（0 = 成功）
-pub fn cancel_network_connection(path: &str) -> u32 {
-    use windows_sys::Win32::NetworkManagement::WNet::WNetCancelConnection2W;
-    let p = wide(path);
-    unsafe { WNetCancelConnection2W(p.as_ptr(), 0, 1) }
-}
-
-/// UNC 路径 → Shell 网络位置缓存键名（\\Server\Share → ##Server#Share）
-pub fn shell_location_key(unc: &str) -> Option<String> {
-    let trimmed = unc.trim_start_matches('\\');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut parts = trimmed.splitn(2, '\\');
-    let server = parts.next().unwrap_or_default();
-    let share = parts.next().unwrap_or_default();
-    if server.is_empty() {
-        return None;
-    }
-    if share.is_empty() {
-        Some(format!("##{server}"))
-    } else {
-        Some(format!("##{server}#{share}"))
-    }
-}
-
-/// 删掉 Explorer 记住的那个网络位置（只删我们自己创建的那一个）
-pub fn forget_shell_network_location(unc: &str) -> bool {
-    use winreg::enums::HKEY_CURRENT_USER;
-    use winreg::RegKey;
-    let Some(key) = shell_location_key(unc) else {
+/// 只接受 unc_prefix 能生成的名字，拒绝额外的路径段和任意 CLI 自定义共享。
+fn cloud_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    let Some((server, share)) = lower.strip_prefix("##").and_then(|s| s.split_once('#')) else {
         return false;
     };
-    let path = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\{key}");
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    match hkcu.delete_subkey_all(&path) {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(e) => {
-            log::debug!("删除网络位置缓存 {key} 失败：{e}");
-            false
-        }
-    }
+    matches!(share, "personal" | "family")
+        && (server == "tianyicloud"
+            || server.strip_prefix("tianyicloud-").is_some_and(|id| {
+                (1..=40).contains(&id.len())
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            }))
 }
 
-/// 一次性清掉一个挂载留下的全部痕迹（幂等，可在卸载后、退出前、下次挂载前反复调用）
-///
-/// * local：盘符形式，例如 "X:"
-/// * unc：卷前缀，例如 "\\TianyiCloud-user\\Personal"（反斜杠开头、不带尾部斜杠）
-pub fn cleanup(local: &str, unc: &str) {
-    // 1. 先取消网络连接（盘符 + UNC 两种形式都试；不在连接表里会返回 2250，忽略）
-    let r1 = cancel_network_connection(local);
-    let unc_path = format!("\\{}", unc.trim_start_matches('\\'));
-    let r2 = cancel_network_connection(&unc_path);
-    if r1 == 0 || r2 == 0 {
-        log::debug!("已取消网络连接 {local} / {unc_path}");
+fn shell_key(target: &str) -> Option<String> {
+    let (guid, unc) = target.strip_prefix(r"\Device\Volume{")?.split_once(r"}\")?;
+    if guid.len() != 36
+        || !guid.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+    {
+        return None;
     }
-
-    // 2. 再删 DOS 设备映射：上面若因进程已被强杀而没生效，这一步保证盘符消失
-    if dos_device_target(local).is_some() && remove_dos_device(local) {
-        log::info!("已清除盘符映射 {local}");
-    }
-
-    // 3. 最后删 Shell 的网络位置缓存，避免「此电脑」里留一个红叉图标
-    forget_shell_network_location(unc);
+    let (server, share) = unc.split_once('\\')?;
+    let key = format!("##{server}#{share}");
+    cloud_key(&key).then_some(key)
 }
 
-/// DOS 设备目标是否像「本程序挂出来的网络卷」
-///
-/// WinFsp 网络卷的目标形如 \Device\Volume{guid}\TianyiCloud-<账号>\Personal；
-/// 本地盘是 \Device\HarddiskVolumeN，SMB 映射是 \Device\LanmanRedirector\...。
-/// 因此判定条件：必须以 \Device\Volume{ 开头，且服务器名段以 Tianyi 开头。
-pub fn target_is_cloud_volume(target: &str) -> bool {
-    let lower = target.to_ascii_lowercase();
-    if !lower.starts_with("\\device\\volume{") {
+fn letters() -> impl Iterator<Item = String> {
+    ('A'..='Z').map(|c| format!("{c}:"))
+}
+
+fn forget_if_unused(key: &str) -> bool {
+    if !cloud_key(key) {
         return false;
     }
-    let mut parts = target.trim_start_matches('\\').split('\\');
-    let _device = parts.next();
-    let _volume = parts.next();
-    matches!(parts.next(), Some(server) if server.to_ascii_lowercase().starts_with("tianyi"))
-}
-
-/// 从 DOS 设备目标里取出 UNC 前缀（\Device\Volume{guid}\Server\Share → \Server\Share）
-pub fn unc_from_dos_target(target: &str) -> String {
-    let mut parts = target.trim_start_matches('\\').splitn(3, '\\');
-    let _device = parts.next();
-    let _volume = parts.next();
-    match parts.next() {
-        Some(rest) if !rest.is_empty() => format!("\\{}", rest),
-        _ => String::new(),
-    }
-}
-
-/// 清理注册表/快捷方式里其它可能残留「网络驱动器」的位置（best-effort）
-///
-/// 不同 Windows 版本与挂载方式会把映射记在不同地方，逐个清比猜一个可靠：
-/// * HKCU\Network\<盘符>：持久化映射（net use /persistent 写这里）；
-/// * %APPDATA%\Microsoft\Windows\Network Shortcuts\*.lnk：「此电脑 → 网络位置」的快捷方式；
-/// * Explorer\Map Network Drive MRU：映射对话框的历史记录。
-pub fn purge_shell_traces() -> usize {
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_ALL_ACCESS};
-    use winreg::RegKey;
-    let mut removed = 0usize;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-
-    if let Ok(net) = hkcu.open_subkey_with_flags("Network", KEY_ALL_ACCESS) {
-        let names: Vec<String> = net.enum_keys().filter_map(|k| k.ok()).collect();
-        for name in names {
-            if hkcu.delete_subkey_all(format!("Network\\{name}")).is_ok() {
-                log::info!("删除持久化映射 HKCU\\Network\\{name}");
-                removed += 1;
-            }
+    let unc = key.replace('#', "\\").to_ascii_lowercase();
+    for local in letters() {
+        // 其他进程的活动卷、SMB 和持久化映射也可能指向同一个 UNC。
+        if dos_device_target(&local).is_some_and(|t| t.to_ascii_lowercase().ends_with(&unc[1..]))
+            || hkcu
+                .open_subkey(format!(r"Network\{}", &local[..1]))
+                .and_then(|k| k.get_value::<String, _>("RemotePath"))
+                .is_ok_and(|s| s.eq_ignore_ascii_case(&unc))
+        {
+            return false;
         }
     }
+    hkcu.delete_subkey_all(format!(r"{CACHE}\{key}")).is_ok()
+}
 
-    if let Some(appdata) = dirs::data_dir() {
-        let dir = appdata
-            .join("Microsoft")
-            .join("Windows")
-            .join("Network Shortcuts");
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for e in entries.flatten() {
-                let path = e.path();
-                let is_lnk = path
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .map(|x| x.eq_ignore_ascii_case("lnk"))
-                    == Some(true);
-                if is_lnk {
-                    let name = path.file_name().map(|n| n.to_string_lossy().to_string());
-                    if std::fs::remove_file(&path).is_ok() {
-                        log::info!("删除网络位置快捷方式 {:?}", name);
-                        removed += 1;
-                    }
-                }
-            }
+/// 同时通知具体盘符和“此电脑”虚拟文件夹。即便设备和网络表已空，旧视图仍需重新枚举。
+fn refresh(local: Option<&str>) {
+    unsafe {
+        if let Some(mp) = local.filter(|mp| dos_device_target(mp).is_none()) {
+            // 已打开的“此电脑”可能忽略 SHCNE_UPDATEDIR。和正常摘盘一样，
+            // 只为已消失且有本次挂载记录的网络卷发送移除消息。
+            use windows_sys::Win32::UI::WindowsAndMessaging::*;
+            let volume = DEV_BROADCAST_VOLUME {
+                dbcv_size: std::mem::size_of::<DEV_BROADCAST_VOLUME>() as u32,
+                dbcv_devicetype: DBT_DEVTYP_VOLUME,
+                dbcv_reserved: 0,
+                dbcv_unitmask: 1 << (mp.as_bytes()[0] - b'A'),
+                dbcv_flags: DBTF_NET,
+            };
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_DEVICECHANGE,
+                DBT_DEVICEREMOVECOMPLETE as usize,
+                std::ptr::addr_of!(volume) as isize,
+                SMTO_ABORTIFHUNG,
+                250,
+                null_mut(),
+            );
+            let root = to_wide(&format!("{mp}\\"));
+            SHChangeNotify(
+                SHCNE_DRIVEREMOVED as i32,
+                SHCNF_PATHW | SHCNF_FLUSH,
+                root.as_ptr().cast(),
+                null(),
+            );
+        }
+        let mut drives = null_mut();
+        if SHGetSpecialFolderLocation(null_mut(), CSIDL_DRIVES as i32, &mut drives) >= 0
+            && !drives.is_null()
+        {
+            SHChangeNotify(
+                SHCNE_UPDATEDIR as i32,
+                SHCNF_IDLIST | SHCNF_FLUSH,
+                drives.cast(),
+                null(),
+            );
+            CoTaskMemFree(drives.cast());
         }
     }
+}
 
-    if let Ok(mru) = hkcu.open_subkey_with_flags(
-        r"Software\Microsoft\Windows\CurrentVersion\Explorer\Map Network Drive MRU",
-        KEY_ALL_ACCESS,
-    ) {
-        let names: Vec<String> = mru
-            .enum_values()
-            .filter_map(|v| v.ok())
-            .map(|(n, _)| n)
+fn record(local: &str, create: bool) -> Option<File> {
+    let dir = dirs::data_local_dir()?
+        .join("tianyi-cloud-rust")
+        .join("mounts");
+    if create {
+        std::fs::create_dir_all(&dir).ok()?;
+    }
+    File::options()
+        .read(true)
+        .write(true)
+        .create(create)
+        .share_mode(0)
+        .open(dir.join(format!("{}.target", &local[..1])))
+        .ok()
+}
+
+pub(super) fn remember(local: &str, unc: &str) -> Option<File> {
+    let target = dos_device_target(local)?;
+    if !shell_key(&target)?.eq_ignore_ascii_case(&format!("#{}", unc.replace('\\', "#"))) {
+        return None;
+    }
+    let mut file = record(local, true)?;
+    file.set_len(0).ok()?;
+    file.write_all(target.as_bytes()).ok()?;
+    Some(file)
+}
+
+pub(super) fn cleanup(local: &str, file: Option<File>) {
+    if !file.is_some_and(|f| recover(local, f)) {
+        refresh(Some(local));
+    }
+}
+
+fn recover(local: &str, mut file: File) -> bool {
+    use std::io::Seek;
+    let mut target = String::new();
+    if file.rewind().is_err()
+        || Read::by_ref(&mut file)
+            .take(2048)
+            .read_to_string(&mut target)
+            .is_err()
+    {
+        return false;
+    }
+    let Some(key) = shell_key(&target) else {
+        return false;
+    };
+    if dos_device_target(local).as_deref() == Some(&target) {
+        // 即便检查后盘符被复用，内核仍只删除匹配此 GUID 和 UNC 的定义。
+        let ok = unsafe {
+            DefineDosDeviceW(
+                DDD_RAW_TARGET_PATH | DDD_EXACT_MATCH_ON_REMOVE | DDD_REMOVE_DEFINITION,
+                to_wide(local).as_ptr(),
+                to_wide(&target).as_ptr(),
+            )
+        };
+        if ok == 0 {
+            return false;
+        }
+    }
+    forget_if_unused(&key);
+    // 通知完成前保留记录，避免清理中途进程终止后丢失需要刷新的盘符。
+    refresh(Some(local));
+    let _ = file.set_len(0);
+    true
+}
+
+/// 启动时也处理旧版本仅残留在 Explorer 中的本应用默认共享。
+pub fn cleanup_stale() -> usize {
+    let mut count = 0;
+    for local in letters() {
+        if record(&local, false).is_some_and(|f| recover(&local, f)) {
+            count += 1;
+        }
+    }
+    if let Ok(cache) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(CACHE) {
+        let keys: Vec<_> = cache
+            .enum_keys()
+            .flatten()
+            .filter(|k| cloud_key(k))
             .collect();
-        for name in names {
-            if name.eq_ignore_ascii_case("MRUList") {
-                continue;
-            }
-            if mru.delete_value(&name).is_ok() {
-                removed += 1;
-            }
-        }
+        count += keys.iter().filter(|k| forget_if_unused(k)).count();
     }
-
-    removed
-}
-
-/// 挂载前清扫上一次同名残留（进程被强杀后的典型情况）
-///
-/// 不清的后果很具体：同名 UNC 卷已存在 → FspFileSystemCreate 返回 ERROR_FILE_EXISTS
-/// （0x80070050），用户只看到「挂载失败」却不知道为什么。
-pub fn cleanup_before_mount(local: &str, unc: &str) {
-    if let Some(target) = dos_device_target(local) {
-        if target_is_cloud_volume(&target) {
-            log::warn!("盘符 {local} 上有上次遗留的挂载（{target}），先清理");
-            cleanup(local, unc);
-        }
-    }
+    refresh(None);
+    count
 }
 
 #[cfg(test)]
@@ -235,35 +215,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shell_location_key_matches_explorer_convention() {
+    fn accepts_only_full_volume_and_unc_pairs() {
+        let volume = r"\Device\Volume{01234567-89ab-cdef-0123-456789abcdef}";
+        let target = format!(r"{volume}\TianyiCloud-alice\Personal");
         assert_eq!(
-            shell_location_key(r"\\TianyiCloud-alice\Personal").as_deref(),
+            shell_key(&target).as_deref(),
             Some("##TianyiCloud-alice#Personal")
         );
-        assert_eq!(
-            shell_location_key(r"\TianyiCloud-alice\Personal").as_deref(),
-            Some("##TianyiCloud-alice#Personal"),
-            "单个前导反斜杠也要能解析"
-        );
-        assert_eq!(
-            shell_location_key(r"\\OnlyServer").as_deref(),
-            Some("##OnlyServer")
-        );
-        assert_eq!(shell_location_key(""), None);
+        assert!(shell_key(&format!(r"{target}\child")).is_none());
+        assert!(shell_key(&format!(r"{volume}\TianyiBackup\Personal")).is_none());
     }
 
     #[test]
-    fn c_drive_always_has_a_dos_device_mapping() {
-        let c = dos_device_target("C:");
-        assert!(c.is_some(), "C: 必须有 DOS 设备映射");
-        assert!(c.unwrap().to_ascii_uppercase().contains("DEVICE"));
-        // 不存在的盘符返回 None 而不是 panic
-        assert!(dos_device_target("Q:").is_none());
-    }
-
-    #[test]
-    fn cancelling_a_non_connection_is_harmless() {
-        let rc = cancel_network_connection(r"\\NoSuchServer-zzz\NoSuchShare");
-        assert_ne!(rc, 0);
+    fn only_default_cloud_shares_are_candidates() {
+        assert!(cloud_key("##TianyiCloud#Personal"));
+        assert!(cloud_key("##TianyiCloud-a_b-1#Family"));
+        for key in [
+            "##TianyiTest#Family",
+            "##TianyiCloud-#Personal",
+            "##TianyiCloud-a#other",
+            "##TianyiCloud-a#Family#extra",
+            r"##TianyiCloud-a\sub#Personal",
+            "##server#Personal",
+        ] {
+            assert!(!cloud_key(key));
+        }
+        assert!(shell_key(r"\Device\HarddiskVolume1").is_none());
+        assert!(shell_key(r"\Device\LanmanRedirector\TianyiCloud-a\Personal").is_none());
+        assert!(shell_key(r"\Device\Volume{bad}\TianyiCloud-a\Personal").is_none());
     }
 }

@@ -968,9 +968,6 @@ impl Controller {
             let weak = ui.as_weak();
             ui.window().on_close_requested(move || {
                 c.begin_close();
-                // 挂载点必须在关窗时卸载：句柄搬进后台线程做（UI 线程不等待卸载，
-                // 见 controller/mount.rs 的 shutdown_mount）
-                c.shutdown_mount();
                 // 显式 hide：即便某个平台不按 CloseRequested 的返回值收窗口，也能关掉
                 if let Some(win) = weak.upgrade() {
                     let _ = win.window().hide();

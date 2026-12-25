@@ -226,6 +226,8 @@ pub fn run() -> anyhow::Result<()> {
         log_dir.display()
     );
 
+    #[cfg(windows)]
+    tianyi_mount::win::netuse::cleanup_stale();
     let ui = MainWindow::new()?;
     // 界面语种由配置里的 language 字段决定，读取路径与控制器完全同源——都走
     // `ConfigStore::open()` 加 `load_config()`，主目录不可写时一起退到临时目录，
@@ -284,7 +286,9 @@ pub fn run() -> anyhow::Result<()> {
     // 将窗口居中显示
     center_window(&ui_handle);
 
-    ui.run()?;
+    let result = ui.run();
+    controller.shutdown_mount();
+    result?;
     // 定时器需要在 UI 事件循环存活期间保持存在
     drop(ticker);
     drop(theme_timer);

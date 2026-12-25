@@ -495,12 +495,25 @@ mod tests {
         let url = runtime.block_on(spawn_range_server(data.to_vec(), true));
         let cloud = fs_with(MockBackend::new(&url), FsOptions::default());
         let options = MountOptions {
-            unc_prefix: Some(format!(r"\TianyiTest-{}\Personal", std::process::id())),
+            unc_prefix: Some(format!(
+                r"\TianyiCloud-test-{}\Personal",
+                std::process::id()
+            )),
             ..Default::default()
         };
         let handle = mount(Arc::new(cloud), options).unwrap();
         let root = format!("{}\\", handle.mount_point());
         assert_eq!(drive_type_of(&root), DRIVE_REMOTE);
+        let local = handle.mount_point();
+        let target = crate::win::netuse::dos_device_target(&local).unwrap();
+        eprintln!("mounted {local} {target}");
+        crate::win::netuse::cleanup_stale();
+        assert_eq!(crate::win::netuse::dos_device_target(&local), Some(target));
+        // 真机验收时可通过 stdin 控制卸载时机，或强制结束子进程来验证崩溃恢复。
+        if std::env::var_os("TIANYI_TEST_HOLD_MOUNT").is_some() {
+            eprintln!("ready {local}");
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+        }
         let path = std::path::Path::new(&root).join("a.txt");
         for _ in 0..32 {
             let first = File::open(&path).unwrap();
@@ -512,6 +525,7 @@ mod tests {
         }
         assert!(File::options().write(true).open(&path).is_err());
         handle.unmount().unwrap();
+        assert!(crate::win::netuse::dos_device_target(&local).is_none());
     }
 
     #[tokio::test]

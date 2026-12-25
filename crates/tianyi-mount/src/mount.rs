@@ -486,8 +486,15 @@ impl Drop for MountHandle {
 /// 启动挂载（平台分发）
 pub fn mount(fs: Arc<CloudFs>, options: MountOptions) -> Result<MountHandle> {
     let target = options.target()?;
+    #[cfg(windows)]
+    crate::win::netuse::cleanup_stale();
     if let MountTarget::Drive(letter) = target {
-        if drive_in_use(letter) {
+        #[cfg(windows)]
+        let occupied =
+            crate::win::netuse::dos_device_target(&format!("{}:", letter as char)).is_some();
+        #[cfg(not(windows))]
+        let occupied = false;
+        if occupied || drive_in_use(letter) {
             return Err(Error::MountPointBusy(format!(
                 "{}: 已被占用，请换一个盘符",
                 letter as char
