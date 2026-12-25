@@ -12,6 +12,8 @@
 
 import { Theme } from "../theme/tokens.slint";
 import { Icon, IconName } from "../theme/icons.slint";
+import { ActivateScope } from "../components/activate-scope.slint";
+import { FluentMenuItem } from "../components/menu.slint";
 import { FluentButton } from "../components/button.slint";
 import { FluentIconButton } from "../components/icon-button.slint";
 import { FluentProgressBar } from "../components/progress-bar.slint";
@@ -21,7 +23,43 @@ import { FileRow, FileColumns } from "../components/file-row.slint";
 import { FluentEmptyState, FluentLoadingState, FluentErrorState } from "../components/state-view.slint";
 import { DropOverlay } from "../components/drop-overlay.slint";
 import { ListView } from "std-widgets.slint";
-import { FileEntry, CrumbEntry, LayoutMetrics, ModifiersApi, TooltipState } from "../types.slint";
+import { FileEntry, CrumbEntry, LayoutMetrics, ModifiersApi, TooltipState, ModalsApi, InputMode } from "../types.slint";
+
+// 中间目录保持自然宽度，长目录名被省略，给最末级标题留出空间。
+component AncestorButton inherits Rectangle {
+    in property <string> label;
+    in property <length> limit: 115px;
+    callback navigate();
+    width: Math.min(root.limit, title.preferred-width + 12px);
+    height: Theme.control-height-large;
+    border-radius: Theme.radius-control;
+    border-color: Theme.focus-ring;
+    border-width: keys.has-focus && InputMode.keyboard ? Theme.focus-width : 0px;
+    background: hit.has-hover ? Theme.hover-bg : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.navigate(); }
+
+    title := Text {
+        x: 6px;
+        width: parent.width - 12px;
+        text: root.label;
+        color: Theme.text-secondary;
+        font-family: Theme.font-family;
+        font-size: Theme.font-body-large;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.navigate(); }
+    }
+    keys := ActivateScope {
+        activated => { root.navigate(); }
+    }
+}
+
+enum CloudReturnFocus { none, files, summary, sort }
 
 export component CloudPage inherits Rectangle {
     in property <string> space-label: @tr("个人云");
@@ -36,6 +74,9 @@ export component CloudPage inherits Rectangle {
     in property <string> status-text: "";
     in property <string> capacity-text: "";
     in property <int> active-transfers: 0;
+    in property <string> transfer-summary: "";
+    in property <bool> transfer-panel-open: false;
+    in-out property <bool> path-menu-open: false;
     in property <int> selected-count: 0;
     in property <bool> drop-active: false;
     in property <string> drop-target-name: "";
@@ -120,13 +161,33 @@ export component CloudPage inherits Rectangle {
 
     background: Theme.window-bg;
 
-    // 右键菜单打开期间焦点被菜单拿走（菜单需要焦点才能收 Esc）。
-    // 菜单一关就把焦点还给文件列表，否则 F5 / Delete / Enter 这些快捷键
-    // 会在关掉菜单之后集体失效，直到用户又点中某一行。
-    changed context-menu-open => {
-        if (!root.context-menu-open) {
+    // 弹层刚关闭时，MainWindow 可能还没解除背景阻塞。此时 focus() 会被忽略。
+    // 记住触发控件，等背景控件真正恢复 enabled 后再交还焦点。
+    private property <bool> blocked: ModalsApi.blocking;
+    private property <CloudReturnFocus> return-focus: CloudReturnFocus.none;
+    changed blocked => {
+        if (root.blocked) {
+            root.return-focus = root.transfer-panel-open ? CloudReturnFocus.summary
+                : root.sort-menu-open ? CloudReturnFocus.sort
+                : root.context-menu-open || root.path-menu-open ? CloudReturnFocus.files
+                : CloudReturnFocus.none;
+        } else if (root.visible && root.renaming-id == "") {
+            if (root.return-focus == CloudReturnFocus.summary) {
+                summary-keys.focus();
+            } else if (root.return-focus == CloudReturnFocus.sort) {
+                sort-menu.take-focus();
+            } else if (root.return-focus == CloudReturnFocus.files) {
+                list-area.focus();
+            }
+        }
+    }
+    changed visible => {
+        if (root.visible && root.renaming-id == "") {
             list-area.focus();
         }
+    }
+    changed path-menu-open => {
+        TooltipState.visible = false;
     }
 
     // ---------------- 视口跟随 ----------------
@@ -177,131 +238,84 @@ export component CloudPage inherits Rectangle {
             width: Math.min(parent.width, Theme.workspace-max-width);
             padding-left: Theme.space-4;
             padding-right: Theme.space-4;
-            padding-top: Theme.space-3;
+            padding-top: Theme.space-4;
             padding-bottom: Theme.space-2;
             spacing: Theme.space-2;
 
-            // ---------------- 主命令栏 ----------------
+            // 标题区固定显示当前目录。深路径只展开最末两级，其余目录可从省略号进入。
             HorizontalLayout {
-                height: Theme.header-height;
+                height: 46px;
                 spacing: Theme.space-2;
-                // 明确用 Stretch：由面包屑吸收剩余宽度，其余控件保持自身首选宽度
-                alignment: stretch;
                 cross-axis-alignment: center;
-
-                FluentIconButton {
+                if root.crumbs.length > 1: FluentIconButton {
                     icon: IconName.back;
                     tooltip: @tr("返回上级目录 (Alt+←)");
-                    enabled: root.crumbs.length > 1 && !root.searching;
-                    clicked => {
-                        root.navigate-up();
-                    }
+                    enabled: !root.searching;
+                    clicked => { root.navigate-up(); }
                 }
 
-                // 面包屑：占据剩余宽度并在超长时裁剪，保证右侧搜索框永不被挤出窗口
-                Rectangle {
+                path := Rectangle {
                     horizontal-stretch: 1;
-                    height: Theme.control-height;
+                    height: 42px;
                     clip: true;
-                    background: transparent;
-
                     HorizontalLayout {
                         spacing: 2px;
                         cross-axis-alignment: center;
-
-                        for crumb[idx] in root.crumbs : HorizontalLayout {
-                            spacing: 2px;
-                            cross-axis-alignment: center;
-
-                            crumb-btn := Rectangle {
-                                height: 26px;
-                                max-width: 200px;
-                                border-radius: Theme.radius-control;
-                                background: crumb-ta.has-hover ? Theme.control-bg-hover : transparent;
-
-                                HorizontalLayout {
-                                    padding-left: 6px;
-                                    padding-right: 6px;
-
-                                    Text {
-                                        text: crumb.name;
-                                        font-family: Theme.font-family;
-                                        font-size: Theme.font-body;
-                                        color: idx == root.crumbs.length - 1 ? Theme.text-primary : Theme.text-secondary;
-                                        font-weight: idx == root.crumbs.length - 1 ? Theme.weight-semibold : Theme.weight-regular;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-                                }
-
-                                crumb-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => {
-                                        root.navigate-crumb(idx);
-                                    }
-                                }
-                            }
-
-                            if idx < root.crumbs.length - 1: Icon {
-                                name: IconName.chevron-right;
-                                size: Theme.icon-xs;
-                                icon-color: Theme.text-tertiary;
-                            }
+                        if root.crumbs.length > 1: AncestorButton {
+                            label: root.crumbs[0].name;
+                            limit: Math.min(138px, workspace-column.width * 0.1);
+                            navigate => { root.navigate-crumb(0); }
                         }
-
-                        if root.crumbs.length == 0: Text {
-                            text: @tr("根目录");
+                        if root.crumbs.length > 1: Icon {
+                            name: IconName.chevron-right;
+                            size: Theme.icon-xs;
+                            icon-color: Theme.text-tertiary;
+                        }
+                        if root.crumbs.length > 3: FluentIconButton {
+                            icon: IconName.more;
+                            checked: root.path-menu-open;
+                            tooltip: @tr("上级目录");
+                            clicked => { root.path-menu-open = true; }
+                        }
+                        if root.crumbs.length > 3: Icon {
+                            name: IconName.chevron-right;
+                            size: Theme.icon-xs;
+                            icon-color: Theme.text-tertiary;
+                        }
+                        if root.crumbs.length > 2: AncestorButton {
+                            label: root.crumbs[root.crumbs.length - 2].name;
+                            limit: Math.min(200px, workspace-column.width * 0.12);
+                            navigate => { root.navigate-crumb(root.crumbs.length - 2); }
+                        }
+                        if root.crumbs.length > 2: Icon {
+                            name: IconName.chevron-right;
+                            size: Theme.icon-xs;
+                            icon-color: Theme.text-tertiary;
+                        }
+                        current-folder := Text {
+                            text: root.crumbs.length == 0 ? root.space-label : root.crumbs[root.crumbs.length - 1].name;
                             font-family: Theme.font-family;
-                            font-size: Theme.font-body;
-                            color: Theme.text-secondary;
+                            font-size: root.crumbs.length > 1 ? Theme.font-title : Theme.font-title-large;
+                            font-weight: Theme.weight-semibold;
+                            color: Theme.text-primary;
                             vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
                         }
                     }
                 }
-
                 search := FluentSearchBox {
-                    width: root.narrow ? 172px : 232px;
+                    width: root.narrow ? 206px : Math.min(320px, workspace-column.width * 0.27);
                     text <=> root.search-text;
                     placeholder: @tr("搜索云盘文件");
-                    search(t) => {
-                        root.search-changed(t);
-                    }
-                    submitted(t) => {
-                        root.search-submitted(t);
-                    }
-                    cleared => {
-                        root.search-cleared();
-                    }
+                    enabled: !ModalsApi.blocking;
+                    search(t) => { root.search-changed(t); }
+                    submitted(t) => { root.search-submitted(t); }
+                    cleared => { root.search-cleared(); }
                 }
-
-                // 排序：命令栏常驻入口。列头里的「修改时间」要 detail-level >= 2
-                // 才渲染（整窗 ≥ 1368px 且导航展开），默认 1180px 窗口下没有它，
-                // 所以按时间排序的入口只能放在这里（D-12）。
-                //
-                // 这里只放一个**布局占位**：真身 `sort-menu` 声明在本页最后。
-                // 原因是 Slint 没有 z-index——绘制顺序就是元素树顺序，而排序浮层要盖住
-                // 下面的操作栏与文件列表卡片；声明在布局里就只能被它们盖住（实测浮层
-                // 被列表卡片整块吞掉）。占位保住了命令栏的顺序
-                // 搜索 → 排序 → 刷新 → 新建 → 上传，真身按占位的位置绝对定位。
-                sort-slot := Rectangle {
-                    width: Theme.control-height;
-                    height: Theme.control-height;
-                    horizontal-stretch: 0;
-                    background: transparent;
-                }
-
-                FluentIconButton {
-                    icon: IconName.refresh;
-                    tooltip: @tr("刷新 (F5)");
-                    enabled: root.list-state != "loading" && !root.refreshing;
-                    clicked => {
-                        root.refresh();
-                    }
-                }
-
                 // 窄窗口：次要操作折叠为图标按钮，核心操作（上传）始终可见
                 if root.narrow: FluentIconButton {
-                    icon: IconName.folder;
+                    icon: IconName.folder-add;
                     tooltip: @tr("新建文件夹");
                     enabled: root.list-state != "loading";
                     clicked => {
@@ -311,7 +325,7 @@ export component CloudPage inherits Rectangle {
 
                 if !root.narrow: FluentButton {
                     text: @tr("新建文件夹");
-                    icon: IconName.add;
+                    icon: IconName.folder-add;
                     enabled: root.list-state != "loading";
                     clicked => {
                         root.create-folder();
@@ -329,144 +343,118 @@ export component CloudPage inherits Rectangle {
                 }
             }
 
-            // ---------------- 操作栏（高度固定，内容随选中态切换） ----------------
-            // 高度固定 + space-between 两端对齐：切换选中态时不会引起整页布局跳动，
-            // 也不会出现"按钮被拉伸到整行"的异常宽度。
-            Rectangle {
-                height: 36px;
-                border-radius: Theme.radius-control;
-                background: root.has-selection ? Theme.accent-soft : transparent;
+            // 不改变行高和列表位置。选中后把同一行切换为面向所选文件的命令。
+            commands := Rectangle {
+                height: 42px;
+                border-radius: Theme.radius-card;
+                background: root.has-selection ? Theme.selected-bg : Theme.card-bg;
+                border-width: 1px;
+                border-color: root.has-selection ? Theme.navigation-active : Theme.stroke;
 
                 HorizontalLayout {
-                    padding-left: root.has-selection ? Theme.space-3 : 0px;
-                    padding-right: Theme.space-1;
-                    spacing: Theme.space-2;
-                    alignment: space-between;
+                    padding-left: Theme.space-2;
+                    padding-right: Theme.space-2;
+                    spacing: Theme.space-1;
                     cross-axis-alignment: center;
-
-                    // ---- 左组：选择状态与批量操作 ----
-                    // 最小窗口形态（900–955px 窗口，内容区 844–899px）下这些按钮只留图标：
-                    // 文字被清空后，悬停说明与可读名称都只能由 tooltip 提供，因此每个按钮
-                    // 都固定传一份，与 text 的窄档取值无关（tooltip 恒定，不是 root.narrow 的
-                    // 三元式）。档位本身由 LayoutMetrics.min-capability-width（900px）判定：
-                    // zh 下带文字的整行约占 748px、en 下约 810–860px，加左右内边距后
-                    // 需要 900px 才排得下，低于它才值得退化成图标档。
-                    HorizontalLayout {
-                        alignment: start;
-                        spacing: Theme.space-2;
-                        cross-axis-alignment: center;
-
-                        if root.has-selection: Text {
-                            text: @tr("已选择 {0} 项", root.selected-count);
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-small;
-                            font-weight: Theme.weight-semibold;
-                            color: Theme.accent;
-                            vertical-alignment: center;
-                        }
-
-                        if !root.has-selection: Text {
-                            text: root.rows.length > 0 ? @tr("共 {0} 个项目", root.rows.length) : "";
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-small;
-                            color: Theme.text-tertiary;
-                            vertical-alignment: center;
-                        }
-
-                        if root.has-selection: FluentButton {
-                            text: @tr("下载");
-                            tooltip: @tr("下载");
-                            icon: IconName.download;
-                            subtle: true;
-                            clicked => {
-                                root.download-selected();
-                            }
-                        }
-
-                        if root.has-selection && root.selected-count == 1: FluentButton {
-                            text: @tr("重命名");
-                            tooltip: @tr("重命名");
-                            icon: IconName.rename;
-                            subtle: true;
-                            clicked => {
-                                root.rename-selected();
-                            }
-                        }
-
-                        if root.has-selection: FluentButton {
-                            text: root.narrow ? "" : @tr("复制");
-                            tooltip: @tr("复制");
-                            icon: IconName.copy;
-                            subtle: true;
-                            clicked => {
-                                root.copy-selected();
-                            }
-                        }
-
-                        if root.has-selection: FluentButton {
-                            text: root.narrow ? "" : @tr("移动到上级");
-                            tooltip: @tr("移动到上级");
-                            icon: IconName.folder;
-                            subtle: true;
-                            enabled: root.crumbs.length > 1;
-                            clicked => {
-                                root.move-selected-up();
-                            }
-                        }
-
-                        if root.has-selection: FluentButton {
-                            text: root.narrow ? "" : @tr("提取直链");
-                            tooltip: @tr("提取直链");
-                            icon: IconName.link;
-                            subtle: true;
-                            clicked => {
-                                root.link-selected();
-                            }
-                        }
-
-                        if root.has-selection: FluentButton {
-                            text: root.narrow ? "" : @tr("删除");
-                            tooltip: @tr("删除");
-                            icon: IconName.delete;
-                            danger: true;
-                            subtle: true;
-                            clicked => {
-                                root.delete-selected();
-                            }
-                        }
-
-                        if root.has-selection: FluentButton {
-                            text: root.narrow ? "" : @tr("取消选择");
-                            tooltip: @tr("取消选择");
-                            subtle: true;
-                            clicked => {
-                                root.clear-selection();
-                            }
-                        }
+                    if !root.has-selection: FluentButton {
+                        text: @tr("全选");
+                        icon: IconName.select-all;
+                        subtle: true;
+                        enabled: root.rows.length > 0;
+                        clicked => { root.select-all(); }
+                    }
+                    if !root.has-selection: Rectangle {
+                        width: 1px;
+                        height: 18px;
+                        background: Theme.stroke;
                     }
 
-                    // ---- 右组：提示与全选 ----
-                    HorizontalLayout {
-                        alignment: end;
-                        spacing: Theme.space-2;
-                        cross-axis-alignment: center;
-
-                        if !root.has-selection: Text {
-                            text: root.narrow ? "" : @tr("Ctrl+单击多选 · Shift+单击范围选择");
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-caption;
-                            color: Theme.text-tertiary;
-                            vertical-alignment: center;
-                        }
-
-                        if !root.has-selection: FluentButton {
-                            text: @tr("全选");
-                            subtle: true;
-                            enabled: root.rows.length > 0;
-                            clicked => {
-                                root.select-all();
-                            }
-                        }
+                    if !root.has-selection: Text {
+                        horizontal-stretch: 1;
+                        text: "  " + @tr("Ctrl+单击多选 · Shift+单击范围选择");
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-small;
+                        color: Theme.text-tertiary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.has-selection: Text {
+                        text: @tr("已选择 {0} 项", root.selected-count);
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-small;
+                        font-weight: Theme.weight-semibold;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                    }
+                    if root.has-selection: FluentButton {
+                        text: @tr("下载");
+                        tooltip: @tr("下载");
+                        icon: IconName.download;
+                        subtle: true;
+                        clicked => { root.download-selected(); }
+                    }
+                    if root.selected-count == 1: FluentButton {
+                        text: @tr("重命名");
+                        tooltip: @tr("重命名");
+                        icon: IconName.rename;
+                        subtle: true;
+                        clicked => { root.rename-selected(); }
+                    }
+                    if root.has-selection: FluentButton {
+                        text: root.narrow ? "" : @tr("复制");
+                        tooltip: @tr("复制");
+                        icon: IconName.copy;
+                        subtle: true;
+                        clicked => { root.copy-selected(); }
+                    }
+                    if root.has-selection: FluentButton {
+                        text: root.narrow ? "" : @tr("移动到上级");
+                        tooltip: @tr("移动到上级");
+                        icon: IconName.move;
+                        subtle: true;
+                        enabled: root.crumbs.length > 1;
+                        clicked => { root.move-selected-up(); }
+                    }
+                    if root.has-selection: FluentButton {
+                        text: root.narrow ? "" : @tr("提取直链");
+                        tooltip: @tr("提取直链");
+                        icon: IconName.link;
+                        subtle: true;
+                        clicked => { root.link-selected(); }
+                    }
+                    if root.has-selection: FluentButton {
+                        text: root.narrow ? "" : @tr("删除");
+                        tooltip: @tr("删除");
+                        icon: IconName.delete;
+                        danger: true;
+                        subtle: true;
+                        clicked => { root.delete-selected(); }
+                    }
+                    if root.has-selection: Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                    if root.has-selection: clear-selection-button := FluentButton {
+                        text: root.narrow || workspace-column.width < 1120px ? "" : @tr("取消选择");
+                        tooltip: @tr("取消选择");
+                        icon: IconName.close;
+                        subtle: true;
+                        clicked => { root.clear-selection(); }
+                    }
+                    Rectangle {
+                        width: 1px;
+                        height: 18px;
+                        background: Theme.stroke;
+                    }
+                    // 排序菜单绘制在表格上方，通过占位元素将浮层锚定至此。
+                    sort-slot := Rectangle {
+                        width: Theme.control-height;
+                        height: Theme.control-height;
+                    }
+                    FluentIconButton {
+                        icon: IconName.refresh;
+                        tooltip: @tr("刷新 (F5)");
+                        enabled: root.list-state != "loading" && !root.refreshing;
+                        clicked => { root.refresh(); }
                     }
                 }
             }
@@ -551,6 +539,7 @@ export component CloudPage inherits Rectangle {
 
             // ---------------- 文件列表 ----------------
             list-area := FocusScope {
+                enabled: !ModalsApi.blocking;
                 vertical-stretch: 1;
                 horizontal-stretch: 1;
 
@@ -713,7 +702,7 @@ export component CloudPage inherits Rectangle {
                         // 表头
                         Rectangle {
                             height: FileColumns.header-height;
-                            background: Theme.layer-bg;
+                            background: Theme.card-bg-alt;
 
                             HorizontalLayout {
                                 padding-left: FileColumns.pad-left;
@@ -751,7 +740,7 @@ export component CloudPage inherits Rectangle {
                                         Text {
                                             text: @tr("名称");
                                             font-family: Theme.font-family;
-                                            font-size: Theme.font-caption;
+                                            font-size: Theme.font-small;
                                             font-weight: root.sort-key == 0 ? Theme.weight-semibold : Theme.weight-regular;
                                             color: root.sort-key == 0 ? Theme.text-secondary : Theme.text-tertiary;
                                             vertical-alignment: center;
@@ -788,7 +777,7 @@ export component CloudPage inherits Rectangle {
                                         Text {
                                             text: @tr("大小");
                                             font-family: Theme.font-family;
-                                            font-size: Theme.font-caption;
+                                            font-size: Theme.font-small;
                                             font-weight: root.sort-key == 1 ? Theme.weight-semibold : Theme.weight-regular;
                                             color: root.sort-key == 1 ? Theme.text-secondary : Theme.text-tertiary;
                                             vertical-alignment: center;
@@ -804,6 +793,9 @@ export component CloudPage inherits Rectangle {
                                 }
 
                                 // 修改时间（可排序）
+                                if root.detail-level >= 2: Rectangle {
+                                    width: FileColumns.column-inset;
+                                }
                                 if root.detail-level >= 2: time-header := Rectangle {
                                     width: FileColumns.time;
                                     horizontal-stretch: 0;
@@ -818,7 +810,7 @@ export component CloudPage inherits Rectangle {
                                         Text {
                                             text: @tr("修改时间");
                                             font-family: Theme.font-family;
-                                            font-size: Theme.font-caption;
+                                            font-size: Theme.font-small;
                                             font-weight: root.sort-key == 2 ? Theme.weight-semibold : Theme.weight-regular;
                                             color: root.sort-key == 2 ? Theme.text-secondary : Theme.text-tertiary;
                                             vertical-alignment: center;
@@ -843,7 +835,7 @@ export component CloudPage inherits Rectangle {
                                     width: FileColumns.kind;
                                     text: @tr("类型");
                                     font-family: Theme.font-family;
-                                    font-size: Theme.font-caption;
+                                    font-size: Theme.font-small;
                                     color: Theme.text-tertiary;
                                     vertical-alignment: center;
                                 }
@@ -986,65 +978,128 @@ export component CloudPage inherits Rectangle {
                 }
             }
 
-            // ---------------- 状态栏 ----------------
+            // 底栏为传输摘要预留稳定的位置，目录提示与任务速度各自更新。
             HorizontalLayout {
                 height: Theme.statusbar-height;
                 spacing: Theme.space-3;
                 cross-axis-alignment: center;
-
                 Text {
-                    text: root.status-text;
+                    text: root.status-text != "" ? root.status-text
+                        : root.rows.length > 0 ? @tr("共 {0} 个项目", root.rows.length) : "";
                     font-family: Theme.font-family;
-                    font-size: Theme.font-caption;
-                    color: Theme.text-tertiary;
+                    font-size: Theme.font-small;
+                    color: Theme.text-secondary;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
                     overflow: elide;
                 }
-
                 task-chip := Rectangle {
-                    height: 24px;
-                    horizontal-stretch: 0;
-                    border-radius: 12px;
-                    background: chip-ta.has-hover ? Theme.control-bg-hover : Theme.control-bg;
-                    border-width: 1px;
-                    border-color: chip-ta.has-hover ? Theme.stroke-strong : Theme.stroke;
+                    property <string> label: root.transfer-summary != "" ? root.transfer-summary
+                        : root.active-transfers > 0 ? @tr("传输中 {0}", root.active-transfers) : @tr("传输任务");
+                    width: Math.min(workspace-column.width * 0.66, summary-text.preferred-width + 72px);
+                    height: Theme.control-height;
+                    border-radius: Theme.radius-card;
+                    background: chip-ta.has-hover || root.transfer-panel-open ? Theme.navigation-active
+                        : root.active-transfers > 0 ? Theme.selected-bg : Theme.card-bg;
+                    border-width: summary-keys.has-focus && InputMode.keyboard ? Theme.focus-width : 1px;
+                    border-color: summary-keys.has-focus && InputMode.keyboard ? Theme.focus-ring : Theme.stroke;
+                    accessible-role: button;
+                    accessible-label: self.label;
+                    changed label => {
+                        if (TooltipState.owner == "transfer-summary" && TooltipState.visible) {
+                            TooltipState.text = self.label;
+                        }
+                    }
+                    accessible-action-default => { root.toggle-transfers(); }
 
                     HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 10px;
-                        spacing: 6px;
+                        padding-left: Theme.space-3;
+                        padding-right: Theme.space-3;
+                        spacing: Theme.space-2;
                         cross-axis-alignment: center;
-
                         Icon {
                             name: IconName.transfer;
                             size: Theme.icon-sm;
-                            icon-color: root.active-transfers > 0 ? Theme.accent : Theme.text-tertiary;
+                            icon-color: root.active-transfers > 0 ? Theme.accent : Theme.text-secondary;
                         }
-
-                        Text {
-                            text: root.active-transfers > 0 ? @tr("传输中 {0}", root.active-transfers) : @tr("传输任务");
+                        summary-text := Text {
+                            text: task-chip.label;
                             font-family: Theme.font-family;
-                            font-size: Theme.font-caption;
+                            font-size: Theme.font-small;
+                            font-weight: Theme.weight-medium;
                             color: root.active-transfers > 0 ? Theme.accent : Theme.text-secondary;
                             vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        Icon {
+                            name: root.transfer-panel-open ? IconName.chevron-down : IconName.chevron-up;
+                            size: Theme.icon-xs;
+                            icon-color: Theme.text-secondary;
                         }
                     }
-
                     chip-ta := TouchArea {
                         mouse-cursor: pointer;
-                        clicked => {
-                            root.toggle-transfers();
+                        clicked => { root.toggle-transfers(); }
+                        changed has-hover => {
+                            if (self.has-hover && !root.transfer-panel-open) {
+                                TooltipState.owner = "transfer-summary";
+                                TooltipState.text = task-chip.label;
+                                TooltipState.x = self.absolute-position.x;
+                                TooltipState.y = self.absolute-position.y + self.height + 4px;
+                                TooltipState.visible = true;
+                            } else if (TooltipState.owner == "transfer-summary") {
+                                TooltipState.visible = false;
+                            }
                         }
                     }
+                    summary-keys := ActivateScope {
+                        activated => { root.toggle-transfers(); }
+                    }
                 }
+            }
+        }
+    }
 
-                if root.capacity-text != "" && !root.narrow: Text {
-                    text: root.capacity-text;
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-caption;
-                    color: Theme.text-tertiary;
-                    vertical-alignment: center;
+    if root.path-menu-open || root.sort-menu-open: TouchArea {
+        clicked => {
+            root.path-menu-open = false;
+            root.sort-menu-open = false;
+        }
+    }
+    if root.path-menu-open: path-menu := Rectangle {
+        x: path.absolute-position.x - root.absolute-position.x;
+        y: path.absolute-position.y - root.absolute-position.y + path.height;
+        width: Math.min(360px, path.width);
+        height: Math.min(320px, 32px * root.crumbs.length) + 12px;
+        background: Theme.flyout-bg;
+        border-width: 1px;
+        border-color: Theme.stroke;
+        border-radius: Theme.radius-flyout;
+        drop-shadow-color: Theme.shadow;
+        drop-shadow-blur: Theme.shadow-blur;
+        drop-shadow-offset-y: Theme.shadow-offset-y;
+        FocusScope {
+            focus-on-click: false;
+            init => { self.focus(); }
+            KeyBinding {
+                keys: @keys(Escape);
+                activated => { root.path-menu-open = false; }
+            }
+            ListView {
+                x: 6px;
+                y: 6px;
+                width: parent.width - 12px;
+                height: parent.height - 12px;
+                for crumb[idx] in root.crumbs : FluentMenuItem {
+                    icon: idx == 0 ? IconName.cloud : IconName.folder;
+                    label: crumb.name;
+                    modal: true;
+                    enabled: idx < root.crumbs.length - 1;
+                    triggered => {
+                        root.path-menu-open = false;
+                        root.navigate-crumb(idx);
+                    }
                 }
             }
         }

@@ -18,12 +18,12 @@ use self::dnd::MovedFile;
 /// 只服务 `ui_tests`：断言"选中态更新必须就地改模型、不能整表换"这条不变量
 /// （换模型会重建 ListView 的行实例，双击判定随之失效）
 #[cfg(test)]
-pub(crate) use self::files::apply_entries;
+pub(crate) use self::files::FileListModel;
 use self::files::PendingConfirm;
 use self::mount::MountState;
 use self::session::{degrade_message, ConfigStore};
 use self::transfers::TransferSnapshot;
-use crate::app::{DirectLink, DragOutApi, FileEntry, MainWindow, Theme};
+use crate::app::{DirectLink, DragOutApi, MainWindow, Theme};
 use crate::backend::Backend;
 use crate::i18n::{t, tf};
 use slint::{ComponentHandle, SharedString, Weak};
@@ -149,9 +149,9 @@ pub struct Controller {
     /// 已进入的目录栈：(目录 id, 目录名)
     path_stack: Mutex<Vec<(String, String)>>,
     /// 当前目录内容（退出搜索时恢复）
-    dir_rows: Mutex<Vec<FileObject>>,
+    dir_rows: Mutex<Arc<Vec<FileObject>>>,
     /// 当前实际显示的行（目录内容或搜索结果），供选择/操作解析
-    visible_rows: Mutex<Vec<FileObject>>,
+    visible_rows: Mutex<Arc<Vec<FileObject>>>,
     /// 目录加载 / 搜索 / 空间切换的版本号
     dir_gen: AtomicU64,
     search_gen: AtomicU64,
@@ -159,11 +159,11 @@ pub struct Controller {
 
     // ---------------- 选择 ----------------
     /// 多选：当前选中的文件 id（唯一事实来源；UI 只读 FileEntry.selected）
-    selected_ids: Mutex<Vec<String>>,
+    selected_ids: Mutex<Arc<Vec<String>>>,
     /// Shift 范围选择的锚点 id
     selection_anchor: Mutex<String>,
-    /// 当前文件列表条目的缓存：选择变化时只更新 selected 标记，不重新构造文件对象
-    entry_cache: Mutex<Vec<FileEntry>>,
+    /// 预览文件按会话和云端文件版本复用，离开账号时回收。
+    previews: Mutex<files::PreviewCache>,
 
     // ---------------- 排序 ----------------
     /// 0 = 名称，1 = 大小，2 = 修改时间
@@ -189,6 +189,8 @@ pub struct Controller {
     transfer_permits: Arc<tokio::sync::Semaphore>,
     /// 上次推给 UI 的传输快照（增量刷新的判据）
     last_snapshot: Mutex<Vec<TransferSnapshot>>,
+    /// 上传完成后在下一次空闲刷新时合并同一目录的变更，避免打断编辑。
+    pending_upload_refresh: Mutex<Option<(u64, String)>>,
     /// 限速桶的缓存：同一个限速值在整个进程里只有一个桶
     ///
     /// 唯一写入点是 `run_transfer` 启动任务时的 `rate_limiter()`。**绝不能**让每个任务
@@ -228,6 +230,15 @@ impl Controller {
         // 配置目录不可写时降级启动（主目录 → 临时目录 → 内存态），绝不 panic：
         // 一个只读的 AppData 不应该让整个客户端起不来。
         let (store, degraded) = ConfigStore::open();
+        let c = Self::with_store(ui, backend, store);
+        // 降级提示需要在 initial_sync 完成后发出，避免被初始化清空。
+        if let Some(d) = degraded {
+            c.notice("warning", degrade_message(&d));
+        }
+        c
+    }
+
+    fn with_store(ui: Weak<MainWindow>, backend: Arc<Backend>, store: ConfigStore) -> Arc<Self> {
         // 内存态下不配持久化路径：既写不进去，也没必要留下半个任务文件
         let persist_path = if store.is_persistent() {
             Some(store.root().join("tasks.json"))
@@ -251,14 +262,14 @@ impl Controller {
             space: Mutex::new("personal".to_string()),
             folder_id: Mutex::new(ROOT_FOLDER_ID.to_string()),
             path_stack: Mutex::new(Vec::new()),
-            dir_rows: Mutex::new(Vec::new()),
-            visible_rows: Mutex::new(Vec::new()),
+            dir_rows: Mutex::default(),
+            visible_rows: Mutex::default(),
             dir_gen: AtomicU64::new(0),
             search_gen: AtomicU64::new(0),
             space_gen: AtomicU64::new(0),
-            selected_ids: Mutex::new(Vec::new()),
+            selected_ids: Mutex::default(),
             selection_anchor: Mutex::new(String::new()),
-            entry_cache: Mutex::new(Vec::new()),
+            previews: Mutex::default(),
             sort_key: Mutex::new(0),
             sort_asc: Mutex::new(true),
             pending_confirm: Mutex::new(None),
@@ -269,6 +280,7 @@ impl Controller {
             rate_samples: Arc::new(Mutex::new(HashMap::new())),
             transfer_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TRANSFERS)),
             last_snapshot: Mutex::new(Vec::new()),
+            pending_upload_refresh: Mutex::default(),
             speed_limit: Mutex::new(ratelimit::SpeedLimitCache::new()),
             // 首帧必须推一次：此时 last_snapshot 还是空的，但显式置 true 更稳
             force_publish: AtomicBool::new(true),
@@ -284,13 +296,6 @@ impl Controller {
         Self::bind_ui(Arc::clone(&c));
         c.refresh_saved_accounts();
         c.initial_sync();
-        // 挂载页：默认盘符 / 后端探测 / 1 秒刷新链。放在 initial_sync 之后是因为
-        // 它要先读回语言设置（initial_sync 里已经按当前语种推过一轮挂载页文案）。
-        c.init_mount();
-        // 降级必须让用户看见（放在 initial_sync 之后，避免被"空提示"覆盖）
-        if let Some(d) = degraded {
-            c.notice("warning", degrade_message(&d));
-        }
         c
     }
 
@@ -336,9 +341,12 @@ impl Controller {
         // 速度限制那一行的小字是 Rust 侧拼的（含真实速率），切语时 `@tr` 管不到它，
         // 必须由这里重推；分段索引也一并在里面回填。
         self.sync_speed_limit_to_ui();
+        self.force_publish.store(true, Ordering::SeqCst);
         self.refresh_transfers();
-        // 挂载页的文案与状态文字都是 Rust 侧查表拼出来的，切语言必须重推
-        self.push_mount_page();
+        // 首次打开前，导航项直接使用 Slint 本地化标题。
+        if self.mount_initialized() {
+            self.push_mount_page();
+        }
     }
 
     // ==================================================================
@@ -668,6 +676,14 @@ impl Controller {
             ui.on_toggle_transfer_panel(move || {
                 let c = c.clone();
                 c.toggle_transfer_panel();
+            });
+        });
+
+        let c = Arc::clone(&this);
+        this.ui_set(move |ui| {
+            ui.on_transfer_view_changed(move || {
+                c.force_publish.store(true, Ordering::SeqCst);
+                c.refresh_transfers();
             });
         });
 
@@ -1018,6 +1034,10 @@ impl Controller {
     /// 到期自动消失；同一文案在去重窗口内重复出现时累加为 `×N` 而不是重开一段；
     /// 计时器带代际，只有最新一代能清空，避免旧计时器把新提示吞掉。
     fn notice(&self, kind: &str, text: impl Into<String>) {
+        self.notice_with_action(kind, text, "");
+    }
+
+    fn notice_with_action(&self, kind: &str, text: impl Into<String>, action: &'static str) {
         let text: String = text.into();
         let kind = kind.to_string();
         if kind == "error" {
@@ -1030,6 +1050,7 @@ impl Controller {
             let (gen, count) = lock_or_recover(&slot).push(&text, now_millis());
             ui.set_notice_text(SharedString::from(text.as_str()));
             ui.set_notice_kind(SharedString::from(kind.as_str()));
+            ui.set_notice_action(action.into());
             ui.set_notice_count(count);
             let ttl = notice_ttl(kind.as_str());
             let slot = Arc::clone(&slot);
@@ -1107,6 +1128,7 @@ impl Controller {
 
         // 第 4 步：重推 Rust 侧文案（版本号 / 配置目录 / 字体 / 主题 / 传输列表）
         self.initial_sync();
+        self.refresh_file_labels();
         // 登录页的已保存账号列表也确实由 Rust 生成，initial_sync 不碰它
         self.refresh_saved_accounts();
 
@@ -1479,19 +1501,46 @@ mod tests {
             .map(|id| task(id, TaskDirection::Download, TaskStatus::Running))
             .collect();
         tasks.push(task(500, TaskDirection::Upload, TaskStatus::Failed));
-        let (rows, active, finished, matched) = transfers::select_rows(&tasks, 3);
+        let summary = transfers::TransferSummary::new(&tasks);
+        let (rows, matched) = transfers::select_rows(&tasks, 3, true, true);
         assert_eq!(
-            (active, finished, matched),
+            (summary.active(), summary.finished, matched),
             (MAX_TRANSFER_ROWS as i32 + 2, 1, 1)
         );
         assert_eq!(rows.len(), MAX_TRANSFER_ROWS + 1);
         assert_eq!(rows[0].0.id, 500);
         assert!(rows[0].1 && !rows[0].2);
         assert!(rows[1..].iter().all(|(_, list, panel)| !list && *panel));
-        let (rows, _, _, matched) = transfers::select_rows(&tasks, 1);
-        assert_eq!(matched, active);
+        let (rows, matched) = transfers::select_rows(&tasks, 1, true, true);
+        assert_eq!(matched, summary.active());
         assert_eq!(rows.len(), MAX_TRANSFER_ROWS);
         assert!(rows.iter().all(|(_, list, panel)| *list && *panel));
+    }
+
+    #[test]
+    fn transfer_summary_excludes_stale_rates_and_hidden_details() {
+        use TaskStatus::*;
+        let tasks: Vec<_> = [
+            Running, Pending, Paused, Running, Failed, Canceled, Completed,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, status)| {
+            let mut t = task(i as u64, TaskDirection::Download, status);
+            t.speed = 100 + i as u64;
+            t
+        })
+        .collect();
+        let s = transfers::TransferSummary::new(&tasks);
+        assert_eq!(
+            (s.running, s.pending, s.paused, s.finished, s.speed),
+            (2, 1, 1, 3, 203)
+        );
+        let (list, _) = transfers::select_rows(&tasks, 0, true, false);
+        assert!(list.iter().all(|(_, l, p)| *l && !*p));
+        let (panel, _) = transfers::select_rows(&tasks, 0, false, true);
+        assert_eq!(panel.len(), 4);
+        assert!(panel.iter().all(|(_, l, p)| !*l && *p));
     }
 
     #[test]
@@ -1545,20 +1594,22 @@ mod tests {
 
     #[test]
     fn clear_search_restores_directory_rows() {
-        let dir = vec![file("1", "a.txt", 1, false), file("2", "b", 0, true)];
-        let hits = vec![file("9", "hit.txt", 1, false)];
+        let dir = Arc::new(vec![file("1", "a.txt", 1, false), file("2", "b", 0, true)]);
+        let hits = Arc::new(vec![file("9", "hit.txt", 1, false)]);
 
         let searching = Controller::rows_for_display(&dir, Some(&hits));
+        assert!(Arc::ptr_eq(&searching, &hits));
         assert_eq!(searching.len(), 1);
         assert_eq!(searching[0].id, "9");
 
         // 清空搜索后必须回到当前目录内容（而不是空列表）
         let restored = Controller::rows_for_display(&dir, None);
+        assert!(Arc::ptr_eq(&restored, &dir));
         assert_eq!(restored.len(), 2);
         assert_eq!(restored[1].name, "b");
 
         // 空搜索结果也是合法状态
-        let empty: Vec<FileObject> = Vec::new();
+        let empty = Arc::new(Vec::new());
         assert!(Controller::rows_for_display(&dir, Some(&empty)).is_empty());
     }
 

@@ -44,7 +44,7 @@ const PAGE_PADDING: f32 = 16.0;
 
 /// 状态栏传输胶囊的内容宽度上界（px）：实际内容宽约 84px，这里给字体度量留余量，
 /// 同时与"被主轴 stretch 拉宽"后的量级（400px 以上）保持可区分的差距
-const CHIP_MAX_WIDTH: f32 = 120.0;
+const CHIP_MAX_WIDTH: f32 = 160.0;
 
 // 本线程是否已经装过测试后端
 //
@@ -75,7 +75,7 @@ fn ensure_backend() {
 }
 
 /// 初始化测试后端，并返回一个尺寸已设定、布局已落定的主窗口
-fn boot(size: (f32, f32)) -> crate::app::MainWindow {
+pub(crate) fn boot(size: (f32, f32)) -> crate::app::MainWindow {
     ensure_backend();
     let ui = crate::app::MainWindow::new().expect("主窗口构造失败");
     // 打包了语言包之后，Slint 会在首个组件创建时按系统 locale 自动选包（匹配策略是
@@ -120,7 +120,7 @@ fn ui_geometry_regression() {
 ///     参见 `check_drawer_reveal` 里"小步推进 + 每步读一次几何"的采样写法。
 ///  2. 状态类过渡（hover / 选中 / 折叠）本来就是先有值再变化，settle() 一次就够，
 ///     现有几何断言全部属于这一类。
-fn settle() {
+pub(crate) fn settle() {
     slint::platform::update_timers_and_animations();
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
     slint::platform::update_timers_and_animations();
@@ -267,7 +267,7 @@ fn check_task_chip(failures: &mut Vec<String>) {
         expect(failures, (chip_right - expected_right).abs() <= 2.0, || {
             format!("B {width}x{height}: 传输胶囊右边缘 {chip_right:.1} 偏离 {expected_right:.1}")
         });
-        // 内容宽度的绝对上界：实际内容宽约 84px，120px 给字体度量留足余量，
+        // 空闲时限制按钮宽度，给不同平台的字体度量留足余量，
         // 但与"被主轴拉伸"（约 426px）差一个量级。
         expect(failures, chip_size.width <= CHIP_MAX_WIDTH, || {
             format!(
@@ -356,86 +356,94 @@ fn check_context_menu(failures: &mut Vec<String>) {
     }
 }
 
-/// M. 传输抽屉展开动效必须真的"在跑"，并且必须落在 260px。
-///
-/// 守两件事：
-///  1. **动效存在**：抽屉高度是 `260px * reveal`，`reveal` 由 1ms 单次 Timer 在"下一帧"
-///     抬到 1（配方 A，见 `ui/theme/tokens.slint`）。若有人改回"在 init 里直接抬值"，
-///     Slint 的属性首次求值发生在 init 之后，值一上来就是终值，没有"变化"可言，
-///     animate 根本不启动——表现是高度一步跳到 260、看不出过渡。所以这里要求采样里
-///     出现过 `0 < h < 260` 的中间值。
-///  2. **动效收敛**：最终必须正好 260px，且把页面容器整体顶下去同样距离。
-///
-/// 采样方式是"小步推进 mock 时间 + 每一步都读一次几何"：Slint 的绑定是惰性的，
-/// 动画属性只有在被读到时才会注册/推进，只推进时间而不读是推不动的。
+/// M. 下载只更新底部摘要，点开详情时不改变文件列表的可见范围。
 fn check_drawer_reveal(failures: &mut Vec<String>) {
-    const DRAWER_HEIGHT: f32 = 260.0;
-    const STEP_MS: u64 = 40;
-    const MAX_STEPS: usize = 12;
-
     for (width, height) in SIZES {
         let ui = boot((width, height));
         ui.set_logged_in(true);
+        ui.set_file_list(two_row_model(None));
+        let weak = ui.as_weak();
+        ui.on_toggle_transfer_panel(move || {
+            let window = weak.unwrap();
+            window.set_transfer_panel_open(!window.get_transfer_panel_open());
+        });
+        let views = Rc::new(Cell::new(0));
+        let counter = views.clone();
+        ui.on_transfer_view_changed(move || counter.set(counter.get() + 1));
         settle();
 
-        // 关闭态：抽屉不存在，页面容器应该顶在内容区最上方
-        let page_top_closed = by_id(&ui, "MainWindow::page-host").absolute_position().y;
+        let list = by_id(&ui, "CloudPage::list-body");
+        let initial_y = list.absolute_position().y;
+        let initial_height = list.size().height;
+        let label = "Downloading 3 · 12 MB/s · Paused 1 · Waiting 12";
+        ui.set_active_transfers(16);
+        ui.set_transfer_summary(label.into());
+        settle();
+        let chip = by_id(&ui, "CloudPage::task-chip");
+        expect(
+            failures,
+            label_of(&chip) == label && chip.accessible_role() == Some(AccessibleRole::Button),
+            || format!("{width}px 传输摘要应以按钮显示完整可读名称"),
+        );
+        expect(
+            failures,
+            chip.size().width < width * 0.7 && right(&chip) < width,
+            || format!("{width}px 传输摘要挤占了整行状态栏"),
+        );
+        expect(
+            failures,
+            maybe_by_id(&ui, "MainWindow::drawer").is_none(),
+            || "仅有进度变化时不应弹出详情".to_owned(),
+        );
 
-        ui.set_transfer_panel_open(true);
-
-        // 起点：创建后先读一次，把动画属性定在起始值（0）
-        let mut samples = vec![by_id(&ui, "MainWindow::drawer").size().height];
-        for _ in 0..MAX_STEPS {
-            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(STEP_MS));
-            slint::platform::update_timers_and_animations();
-            let h = by_id(&ui, "MainWindow::drawer").size().height;
-            samples.push(h);
-            if (h - DRAWER_HEIGHT).abs() <= 1.0 {
-                break;
-            }
-        }
-
+        chip.mock_single_click(PointerEventButton::Left);
         let drawer = by_id(&ui, "MainWindow::drawer");
-        let drawer_size = drawer.size();
-        let drawer_pos = drawer.absolute_position();
-        let page_top_open = by_id(&ui, "MainWindow::page-host").absolute_position().y;
-        let has_intermediate = samples.iter().any(|h| *h > 1.0 && *h < DRAWER_HEIGHT - 1.0);
-
-        println!(
-            "M {width}x{height}: drawer=({:.1},{:.1}) {:.1}x{:.1} \
-             page_top closed={page_top_closed:.1} open={page_top_open:.1} samples={samples:?}",
-            drawer_pos.x, drawer_pos.y, drawer_size.width, drawer_size.height,
-        );
-
-        expect(failures, page_top_closed.abs() <= 1.0, || {
-            format!("M {width}x{height}: 关闭态页面容器顶端 {page_top_closed:.1} 不在内容区顶部")
-        });
-        expect(failures, has_intermediate, || {
-            format!(
-                "M {width}x{height}: 抽屉展开过程中没有中间高度（采样 {samples:?}）\
-                 —— 入场动效可能被写成了硬切"
-            )
-        });
+        let start = drawer.absolute_position().y;
+        let mut positions = Vec::new();
+        for _ in 0..10 {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+            slint::platform::update_timers_and_animations();
+            positions.push(drawer.absolute_position().y);
+        }
+        let y = drawer.absolute_position().y;
         expect(
             failures,
-            (drawer_size.height - DRAWER_HEIGHT).abs() <= 1.0,
-            || {
-                format!(
-                    "M {width}x{height}: 展开后抽屉高度 {:.1} 不等于 {DRAWER_HEIGHT:.1}\
-                     （展开动效没有落定？）",
-                    drawer_size.height,
-                )
-            },
+            positions.iter().any(|&p| p > y + 0.1 && p < start - 0.1),
+            || format!("{width}px 任务详情缺少上滑过渡，起点 {start}，采样 {positions:?}"),
         );
         expect(
             failures,
-            (page_top_open - DRAWER_HEIGHT).abs() <= 1.0,
-            || {
-                format!(
-                    "M {width}x{height}: 展开后页面容器顶端 {page_top_open:.1} 未被抽屉推到 \
-                     {DRAWER_HEIGHT:.1}"
-                )
-            },
+            y >= 0.0 && bottom(&drawer) <= chip.absolute_position().y && right(&drawer) <= width,
+            || format!("{width}px 任务详情超出窗口或遮挡底栏"),
+        );
+        expect(
+            failures,
+            (list.absolute_position().y - initial_y).abs() < 0.5
+                && (list.size().height - initial_height).abs() < 0.5,
+            || format!("{width}px 任务详情改变了文件列表位置或高度"),
+        );
+        expect(
+            failures,
+            ui.global::<crate::app::ModalsApi>().get_blocking(),
+            || "展开任务详情时背景控件仍接受 Tab".to_owned(),
+        );
+
+        press_key(&ui, '\u{1b}');
+        expect(
+            failures,
+            !ui.get_transfer_panel_open() && !ui.global::<crate::app::ModalsApi>().get_blocking(),
+            || "Esc 未关闭任务详情并解除背景阻塞".to_owned(),
+        );
+        press_key(&ui, ' ');
+        expect(failures, ui.get_transfer_panel_open(), || {
+            "关闭任务详情后不能直接按空格重新打开".to_owned()
+        });
+        ui.set_current_page(2);
+        settle();
+        expect(
+            failures,
+            !ui.get_transfer_panel_open() && views.get() >= 4,
+            || "切页时详情未收起或没有通知控制器更新视图".to_owned(),
         );
     }
 }
@@ -529,19 +537,12 @@ fn content_width(ui: &crate::app::MainWindow, window_width: f32) -> f32 {
         }
 }
 
-/// E. 次要列分级：断点必须量「内容区宽度」，不是整窗宽度。
-///
-/// 根因：`ui/main.slint` 曾用 `root.width < 980px ? 0 : …` 分档，而 `root.width` 是整窗
-/// 宽度 —— 默认 1180px 窗口的内容区只有 932px，却被判成 2 档（多出"修改时间"列）。
-/// 修法：断点改吃 `root.width - 导航栏宽度`。
-///
-/// 断言方式是"条件元素不存在就不在元素树里"：`if root.detail-level >= n` 分档渲染的三
-/// 个列头，在元素查询里找不到就说明该档没开。测试后端不能发键盘事件，但读元素树足够。
+/// E. 默认窗口应能看到修改时间。最窄档隐藏时间，宽档显示类型。
 fn check_detail_level_columns(failures: &mut Vec<String>) {
     // (窗口宽, 高, 期望 size / time / kind 三列头是否在元素树里)
     let cases: [(f32, f32, bool, bool, bool); 3] = [
         (NARROW.0, NARROW.1, true, false, false),
-        (WIDE.0, WIDE.1, true, false, false),
+        (WIDE.0, WIDE.1, true, true, false),
         (EXTRA_WIDE.0, EXTRA_WIDE.1, true, true, true),
     ];
 
@@ -946,9 +947,8 @@ fn check_pointer_routing(failures: &mut Vec<String>) {
 
 /// G3. 双击打开：**选中态更新不能重建行实例**，否则双击判定永远凑不齐。
 ///
-/// 这里刻意走控制器真正用的那条路径（`apply_entries` 就地更新），而不是直接
-/// 换模型：正是"每次点击都换一个新 VecModel"让第一下点击之后行实例被重建，
-/// 第二下落在新实例上，Slint 的点击计数被清零，`double-clicked` 永远不触发。
+/// 用实际目录模型，在两次点击之间执行相同的选择更新。若换模型导致第一行被
+/// 重建，Slint 会清空点击计数，第二下就无法触发 `double-clicked`。
 fn check_row_open_gestures(failures: &mut Vec<String>) {
     let ui = boot(WIDE);
     ui.set_logged_in(true);
@@ -958,26 +958,31 @@ fn check_row_open_gestures(failures: &mut Vec<String>) {
     let o = opened.clone();
     ui.on_open_item(move |id, _, _| o.borrow_mut().push(id.to_string()));
 
-    ui.set_file_list(two_row_model(None));
+    let rows =
+        [("1", "文件夹A"), ("2", "文件夹B")].map(|(id, name)| tianyi_core::models::FileObject {
+            id: id.into(),
+            name: name.into(),
+            is_dir: true,
+            ..Default::default()
+        });
+    let model = Rc::new(crate::controller::FileListModel::new(std::sync::Arc::new(
+        Vec::from(rows),
+    )));
+    ui.set_file_list(model.clone().into());
     settle();
-
-    // 模拟控制器 handle_select_item -> set_selection 的那一步：选中态就地更新
-    let entries = vec![
-        file_row_data("1", "文件夹A", true, true),
-        file_row_data("2", "文件夹B", true, false),
-    ];
     let before = first_row(&ui);
-    crate::controller::apply_entries(&ui, entries, 1);
+    before.mock_single_click(PointerEventButton::Left);
+    ui.set_selection_index(model.update_selection(&["1".into()], "1"));
+    ui.set_selected_count(1);
     settle();
+    assert!(model.row_data(0).unwrap().selected);
     expect(failures, before.is_valid(), || {
         "G3: 选中态更新之后原来的 FileRow 实例失效了 —— 说明走了整表换模型，\
          双击的两下会落在不同实例上"
             .to_string()
     });
 
-    // 两下点击（mock 时间相隔 50ms，在 500ms 的双击窗口内）
-    first_row(&ui).mock_single_click(PointerEventButton::Left);
-    settle();
+    // 第二次点击仍在双击窗口内。
     first_row(&ui).mock_single_click(PointerEventButton::Left);
     settle();
     let opened_rows = hit_list(&opened);
@@ -2108,6 +2113,14 @@ fn check_sort_menu_reachable_at_all_widths() {
         expect(&mut failures, !blocking_before, || {
             format!("T9 {width}x{height}: 还没开浮层时 ModalsApi.blocking 就是 true 了")
         });
+        press_key(&ui, ' ');
+        expect(&mut failures, ui.get_sort_menu_open(), || {
+            format!("{width}px 选择排序后焦点没有回到排序按钮")
+        });
+        press_key(&ui, '\u{1b}');
+        expect(&mut failures, !ui.get_sort_menu_open(), || {
+            format!("{width}px 不能按 Esc 收起排序菜单")
+        });
     }
 
     assert!(
@@ -2475,6 +2488,82 @@ fn check_tooltip_clears_on_model_change() {
     );
 }
 
+/// 省略的路径应支持原始目录下标，切换工具页也不应重新请求所在云空间。
+#[test]
+fn deep_path_keeps_leaf_and_returns_to_same_directory() {
+    for size in SIZES {
+        let ui = boot(size);
+        ui.set_logged_in(true);
+        let crumbs = (0..8)
+            .map(|i| crate::app::CrumbEntry {
+                id: i.to_string().into(),
+                name: format!("第 {i} 层目录的较长名称").into(),
+            })
+            .collect::<Vec<_>>();
+        ui.set_crumbs(ModelRc::new(VecModel::from(crumbs)));
+        let destination = Rc::new(Cell::new(-1));
+        let result = destination.clone();
+        ui.on_navigate_crumb(move |index| result.set(index));
+        let switch_count = Rc::new(Cell::new(0));
+        let switches = switch_count.clone();
+        ui.on_switch_space(move |_| switches.set(switches.get() + 1));
+        settle();
+
+        let leaf = by_id(&ui, "CloudPage::current-folder");
+        let search = by_id(&ui, "CloudPage::search");
+        assert!(leaf.size().width >= 80.0 && right(&leaf) <= search.absolute_position().x);
+        let ancestors = labelled(&ui, "FluentIconButton", "上级目录").unwrap();
+        ancestors.mock_single_click(PointerEventButton::Left);
+        settle();
+        assert!(ui.get_path_menu_open());
+        let menu = by_id(&ui, "CloudPage::path-menu");
+        assert!(right(&menu) < size.0 && bottom(&menu) < size.1);
+        labelled(&ui, "FluentMenuItem", "第 3 层目录的较长名称")
+            .unwrap()
+            .invoke_accessible_default_action();
+        settle();
+        assert_eq!(destination.get(), 3);
+        assert!(!ui.get_path_menu_open());
+        let refreshed = Rc::new(Cell::new(false));
+        let hit = refreshed.clone();
+        ui.on_refresh_files(move || hit.set(true));
+        press_key(&ui, '\u{f708}');
+        assert!(refreshed.get(), "离开路径菜单后文件列表应继续响应 F5");
+
+        ui.set_search_keyword("合同".into());
+        ui.set_current_page(2);
+        settle();
+        let old = by_type(&ui, "TransfersPage");
+        ui.set_current_page(4);
+        settle();
+        assert!(!old.is_valid(), "已离开的工具页仍驻留在组件树");
+        labelled(&ui, "FluentNavItem", "个人云")
+            .unwrap()
+            .mock_single_click(PointerEventButton::Left);
+        settle();
+        assert_eq!(ui.get_current_page(), 0);
+        assert_eq!(ui.get_search_keyword().as_str(), "合同");
+        assert_eq!(switch_count.get(), 0);
+        labelled(&ui, "FluentNavItem", "家庭云")
+            .unwrap()
+            .mock_single_click(PointerEventButton::Left);
+        settle();
+        assert_eq!(ui.get_current_page(), 1);
+        assert_eq!(switch_count.get(), 1);
+
+        ui.set_search_keyword("家庭相册".into());
+        ui.set_current_page(3);
+        settle();
+        labelled(&ui, "FluentButton", "返回云盘")
+            .unwrap()
+            .mock_single_click(PointerEventButton::Left);
+        settle();
+        assert_eq!(ui.get_current_page(), 1);
+        assert_eq!(ui.get_search_keyword().as_str(), "家庭相册");
+        assert_eq!(switch_count.get(), 1, "从直链返回时不应重新加载云空间");
+    }
+}
+
 /// T13（守 D-16）账号菜单必须能用键盘闭合与触发。
 ///
 /// 缺陷：账号菜单只有一层"点外部关闭"的透明遮罩，没有键盘层——Esc 关不掉、↑↓ 不移动，
@@ -2562,7 +2651,7 @@ fn check_account_menu_keyboard_closure() {
     );
 }
 
-/// T14（守 D-17）窗口失焦必须收掉全部四个浮层。
+/// T14（守 D-17）窗口失焦必须收掉所有浮层。
 ///
 /// 缺陷：`install_window_events`（原名 `install_drag_drop`）只处理拖放与修饰键/按键，
 /// 没有 `Focused(false)` 分支。切到别的程序再回来，Tooltip / 账号菜单 / 右键菜单 /
@@ -2608,6 +2697,16 @@ fn close_overlays_on_focus_loss_clears_every_overlay() {
         ui.get_context_open(),
         ui.get_sort_menu_open(),
     );
+    for panel in [true, false] {
+        ui.set_transfer_panel_open(panel);
+        ui.set_path_menu_open(!panel);
+        settle();
+        assert!(ui.global::<crate::app::ModalsApi>().get_blocking());
+        crate::close_overlays_on_focus_loss(&ui);
+        settle();
+        assert!(!ui.get_transfer_panel_open() && !ui.get_path_menu_open());
+        assert!(!ui.global::<crate::app::ModalsApi>().get_blocking());
+    }
     println!("T14 失焦前={before:?} 失焦后={after:?}（期望全 true → 全 false）");
     assert_eq!(
         after,
@@ -2738,31 +2837,26 @@ fn slint_sources() -> Vec<(String, String)> {
     out
 }
 
-/// 从 slint 生成的代码里收集所有 `<id>_shadow_<行号>` 字段名（去重）
-///
-/// 为什么不是数 `sp::BoxShadow`：生成代码把它写成 `sp :: r#BoxShadow`（带空格与
-/// raw identifier），按 `sp::BoxShadow` 去数恒为 0——实测过。真正一格一投影的证据是
-/// 字段名本身：`drop-shadow-*` 由 `passes/lower_shadows.rs` 落成一个原生项，item 树里
-/// 就多一个 `<id>_shadow_<行号>`。每个浮层恰好一个，所以"字段个数"就是"浮层投影个数"。
-fn shadow_fields(code: &str) -> std::collections::BTreeSet<String> {
-    let mut out = std::collections::BTreeSet::new();
-    let mut idx = 0;
-    while let Some(pos) = code[idx..].find("_shadow_") {
-        let at = idx + pos;
-        let start = code[..at]
-            .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let mut end = at + "_shadow_".len();
-        while code.as_bytes().get(end).is_some_and(u8::is_ascii_digit) {
-            end += 1;
-        }
-        if end > at + "_shadow_".len() {
-            out.insert(code[start..end].to_string());
-        }
-        idx = at + "_shadow_".len();
-    }
-    out
+/// 只认 `<id>_shadow_<序号>: sp::BoxShadow` 字段声明，不计同名引用或临时变量。
+/// Slint 生成的 Rust 代码可能含空格及 `r#` 原始标识符。
+fn shadow_fields(code: &str) -> Vec<&str> {
+    code.match_indices("_shadow_")
+        .filter_map(|(at, marker)| {
+            let tail = &code[at + marker.len()..];
+            let decl = tail.trim_start_matches(|c: char| c.is_ascii_digit());
+            if decl.len() == tail.len() {
+                return None;
+            }
+            let (ty, _) = decl.trim_start().strip_prefix(':')?.split_once(',')?;
+            let ty = ty.split_whitespace().collect::<String>();
+            if !matches!(ty.as_str(), "sp::r#BoxShadow" | "sp::BoxShadow") {
+                return None;
+            }
+            code[..at]
+                .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()
+        })
+        .collect()
 }
 
 /// J1（守 D-19）云盘页的工作区列必须限宽、居中，且默认窗口零变化。
@@ -2963,7 +3057,7 @@ fn check_detail_level_uses_capped_width() {
     );
 }
 
-/// J3（守 D-18）六处浮层必须声明投影、几何全部引令牌，且**新增浮层漏投影必须能被抓到**。
+/// J3（守 D-18）浮层必须声明投影、几何全部引令牌，且**新增浮层漏投影必须能被抓到**。
 ///
 /// 缺陷（D-18）：`Theme.shadow` 零引用——对话框卡片、账号菜单、右键菜单、Toast、Tooltip
 /// 全都没有投影，`screenshots/after/16-dialog.png` 里对话框就是贴在浅色遮罩上的一块纯白，
@@ -2975,14 +3069,14 @@ fn check_detail_level_uses_capped_width() {
 /// 几何与可访问性，读不到 `drop-shadow-*` 的取值；`BoxShadow` 又是**原生项而不是元素**，
 /// `ElementQuery` 根本看不见它（实测 `match_inherits("BoxShadow")` 恒为 0 个）。所以这条
 /// 断言拆成三截：
-///  1. **源码结构（闭集）**：六处浮层块里各有一整套投影声明，取值全部引 `Theme`，没有字面量；
+///  1. **源码结构（闭集）**：九个面板各有一整套投影声明，取值全部引 `Theme`，没有字面量；
 ///  2. **源码规则（规模无关）**：凡引用 `Theme.flyout-bg` 的文件，`Theme.shadow-blur`
-///     的出现次数不得少于它，且全仓差额恰为 1（唯一例外 Tooltip）。这一截是这次补的，
+///     的出现次数不得少于它，且全仓差额恰为 2（Tooltip 和登录卡片）。这一截是这次补的，
 ///     它把断言从"枚举已知浮层"升级成"约束所有浮层"，代价见 `strip_line_comments` 与
 ///     规则块里的注释（文本计数、非解析；不走 flyout-bg 的新浮层靠差额那一条兜）；
 ///  3. **编译产物**：`<id>_shadow_<行号>` 这个 `BoxShadow` 字段必须真的出现在 slint 生成的
 ///     代码里（`drop-shadow-*` 是语法糖，由编译器 `passes/lower_shadows.rs` 落成原生项，
-///     插在那个元素下面的 item 树里），且这样的字段总数 ≥ 6。源码能证明"写了"，
+///     插在那个元素下面的 item 树里），且这样的字段总数 ≥ 9。源码能证明"写了"，
 ///     产物能证明"真的进了 item 树"。
 ///
 /// **像素级判别在这条渲染路径上不存在**：`ui_preview` 走的软件渲染器把 `draw_box_shadow`
@@ -3010,6 +3104,17 @@ fn check_flyout_has_elevation() {
 
     for (source, tag, anchor) in [
         (MAIN_SLINT, "Toast", "toast := Rectangle {"),
+        (
+            include_str!("../ui/pages/login.slint"),
+            "登录卡片",
+            "card := Rectangle {",
+        ),
+        (MAIN_SLINT, "任务详情", "drawer := Rectangle {"),
+        (
+            include_str!("../ui/pages/cloud.slint"),
+            "上级目录",
+            "path-menu := Rectangle {",
+        ),
         (MAIN_SLINT, "账号菜单", "menu := Rectangle {"),
         (MAIN_SLINT, "右键菜单", "ctx := Rectangle {"),
         (MAIN_SLINT, "Tooltip", "tooltip := Rectangle {"),
@@ -3023,14 +3128,14 @@ fn check_flyout_has_elevation() {
     //
     // 「逐个查已知浮层」抓不到第 6 个：`components/sort-menu.slint` 就是这么漏掉的
     // （排序浮层一直是 flyout-bg + 零投影，J3 一路绿）。升级成规则式要用一个事实：
-    // **每个浮层面板都以 `Theme.flyout-bg` 作底色**——唯一例外是 Tooltip，它用
+    // 除另有底色的 Tooltip 和登录卡片，其余浮层面板都用 `Theme.flyout-bg`。Tooltip 用
     // `Theme.tooltip-bg`（气泡要"深色底 + 白字"，本来就不是浮层那套色阶）。
     // 于是「某文件里引用 flyout-bg 的次数」是该文件里浮层个数的下界，
     // 「引用 shadow-blur 的次数」是投影个数的下界，前者不得超过后者。
     //
     // 代价（写清以免误判）：这是**文本计数**，不是解析。同一文件里写两处 flyout-bg
     // 却共用一个投影写法会被抓到（正确）；新增一个**不走 flyout-bg** 的浮层它帮不上忙，
-    // 那靠下面那条"全局差额"兜——差额一旦不是 1 就会红。
+    // 那靠下面那条"全局差额"兜——差额一旦不是 2 就会红。
     let sources = slint_sources();
     let mut total_bg = 0usize;
     let mut total_blur = 0usize;
@@ -3050,54 +3155,30 @@ fn check_flyout_has_elevation() {
             ));
         }
     }
-    // 全仓差额：`shadow-blur` 应恰比 `flyout-bg` 多 1（那个 1 是 Tooltip）。
-    // 差额变小 = 有浮层漏了投影；差额变大 = 有投影没走 flyout-bg（或 Tooltip 之外又多
-    // 了一个特例）——两种都该被人看一眼，所以在这里停下。
-    expect(&mut failures, total_blur == total_bg + 1, || {
-        format!(
-            "J3: D-18 回退 —— 全仓 `Theme.shadow-blur` {total_blur} 处 / `Theme.flyout-bg` \
-             {total_bg} 处，差额应为 1（唯一例外：Tooltip 的底色是 `Theme.tooltip-bg`）。\
-             差额变小通常是新增浮层漏了投影，变大通常是新增投影没走 flyout-bg"
-        )
+    // Tooltip 和登录卡片各自有独立底色，除此以外投影与浮层应当一一对应。
+    expect(&mut failures, total_blur == total_bg + 2, || {
+        format!("浮层底色共 {total_bg} 处，投影共 {total_blur} 处，应只多出 Tooltip 与登录卡片")
     });
 
-    // 第三截：编译产物里必须真的长出 `BoxShadow` 原生项。
-    // 读不到产物（例如有人只搬走了 target/）时打印一行跳过，不把它算成缺陷——
-    // 这一截的职责是"加固前两截"，不是成为新的脆弱点。
-    let generated = std::path::Path::new(env!("OUT_DIR")).join("main.rs");
-    match std::fs::read_to_string(&generated) {
-        Err(err) => println!(
-            "J3 跳过编译产物断言：读不到 {}（{err}）",
-            generated.display()
-        ),
-        Ok(code) => {
-            for id in ["toast", "menu", "ctx", "tooltip", "card", "flyout"] {
-                let field = format!("{id}_shadow_");
-                let hit = code.contains(&field);
-                println!(
-                    "J3 编译产物: `{field}<行号> : sp::BoxShadow` {}",
-                    if hit { "存在" } else { "缺失" }
-                );
-                expect(&mut failures, hit, || {
-                    format!(
-                        "J3: D-18 回退 —— slint 生成的代码里没有 `{field}<行号> : sp::BoxShadow`，\
-                         说明 `{id}` 那一处的 `drop-shadow-*` 没有被落成原生项（投影不会画出来）"
-                    )
-                });
-            }
-
-            // 规模无关的下界：投影字段个数不得少于 6（五个浮层 + 排序下拉）。
-            // 不写死等号：以后再加浮层只会更多，规则不该因此变红。
-            let fields = shadow_fields(&code);
-            println!("J3 编译产物: 投影字段 {} 个 {fields:?}", fields.len());
-            expect(&mut failures, fields.len() >= 6, || {
-                format!(
-                    "J3: D-18 回退 —— 编译产物里只有 {} 个 `<id>_shadow_<行号>` 字段（应 ≥ 6：\
-                     对话框 / 账号菜单 / 右键菜单 / Toast / Tooltip / 排序下拉）：{fields:?}",
-                    fields.len()
-                )
-            });
-        }
+    // 和 slint::include_modules! 在编译期读取同一份输入。运行测试时 Cargo 可能已
+    // 释放构建锁，另一个工作树重新生成 main.rs，运行时读文件会读到空文件或其他版本。
+    let fields = shadow_fields(include_str!(env!("SLINT_INCLUDE_GENERATED")));
+    for (id, expected) in [
+        ("toast", 1),
+        ("menu", 1),
+        ("ctx", 1),
+        ("tooltip", 1),
+        ("card", 2), // 登录卡片和确认对话框
+        ("flyout", 1),
+        ("drawer", 1),
+        ("path_menu", 1),
+    ] {
+        let count = fields.iter().filter(|&&name| name == id).count();
+        expect(&mut failures, count >= expected, || {
+            format!(
+                "J3: {id} 应有至少 {expected} 个 BoxShadow 字段，实测 {count}，全部字段 {fields:?}"
+            )
+        });
     }
 
     assert!(

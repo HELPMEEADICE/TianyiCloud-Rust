@@ -739,7 +739,13 @@ impl Controller {
                 self.push_mount_state();
             }
         }
-        self.push_mount_stats();
+        // 后台仍检查超时、断开和错误，仅省去不可见的格式化及 UI 写入。
+        if self
+            .upgrade_on_ui_thread()
+            .is_some_and(|ui| ui.get_current_page() == 5)
+        {
+            self.push_mount_stats();
+        }
     }
 
     // ==================================================================
@@ -770,9 +776,18 @@ impl Controller {
 
     /// 进入挂载页时重新探测后端（用户可能刚装完 WinFsp）
     pub(super) fn mount_page_opened(self: &Arc<Self>) {
+        if !self.mount_initialized() {
+            self.init_mount();
+            return;
+        }
         self.check_mount_backend();
         self.refresh_mount_targets();
         self.push_mount_state();
+        self.push_mount_stats();
+    }
+
+    pub(super) fn mount_initialized(&self) -> bool {
+        lock_or_recover(&self.mount).ticker_started
     }
 
     /// 在系统文件管理器里打开挂载点（仅挂载成功可用）

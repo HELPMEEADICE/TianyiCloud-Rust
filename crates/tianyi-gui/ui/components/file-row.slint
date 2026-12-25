@@ -18,9 +18,10 @@ export global FileColumns {
     out property <length> time: 156px;
     out property <length> kind: 88px;
     out property <length> gap: 12px;
+    out property <length> column-inset: 18px;
     out property <length> pad-left: 12px;
     out property <length> pad-right: 12px;
-    out property <length> header-height: 32px;
+    out property <length> header-height: 36px;
 }
 
 export component FileRow inherits Rectangle {
@@ -74,7 +75,7 @@ export component FileRow inherits Rectangle {
     property <bool> drag-armed: false;
     property <bool> drag-out-fired: false;
 
-    // 图标与着色（文件夹用强调色，文件用中性色，保持统一单色风格）
+    // 文件类型使用语义色，图标形状不依赖配色来区分。
     // 文件类型 → 官方 Fluent 图标（语义一一对应，禁止用形状近似的图标顶替）
     property <IconName> row-icon: entry.is_dir ? IconName.folder
         : entry.kind == "image" ? IconName.image
@@ -86,7 +87,12 @@ export component FileRow inherits Rectangle {
         : entry.kind == "text" ? IconName.text
         : IconName.file;
 
-    property <brush> row-tint: entry.is_dir ? Theme.accent : Theme.text-secondary;
+    property <brush> row-tint: entry.is_dir || entry.kind == "office" ? Theme.accent
+        : entry.kind == "image" ? Theme.file-picture
+        : entry.kind == "video" || entry.kind == "audio" ? Theme.file-media
+        : entry.kind == "archive" ? Theme.file-archive
+        : entry.kind == "pdf" ? Theme.danger
+        : Theme.text-secondary;
 
     height: Theme.row-height;
     border-radius: Theme.radius-control;
@@ -106,7 +112,7 @@ export component FileRow inherits Rectangle {
     Rectangle {
         x: 0;
         y: (root.height - 18px) / 2;
-        width: 2px;
+        width: 3px;
         height: 18px;
         border-radius: 1px;
         background: Theme.accent;
@@ -139,6 +145,7 @@ export component FileRow inherits Rectangle {
                     x: 0;
                     y: (parent.height - self.height) / 2;
                     name: root.row-icon;
+                    filled: entry.is_dir;
                     size: FileColumns.icon;
                     icon-color: entry.selected ? Theme.accent : root.row-tint;
                 }
@@ -196,18 +203,21 @@ export component FileRow inherits Rectangle {
                 text: root.entry.size_text;
                 font-family: Theme.font-family;
                 font-size: Theme.font-small;
-                color: Theme.text-tertiary;
+                color: Theme.text-secondary;
                 horizontal-alignment: right;
                 vertical-alignment: center;
                 overflow: elide;
             }
 
+            if root.detail-level >= 2: Rectangle {
+                width: FileColumns.column-inset;
+            }
             if root.detail-level >= 2: Text {
                 width: FileColumns.time;
                 text: root.entry.modified;
                 font-family: Theme.font-family;
                 font-size: Theme.font-small;
-                color: Theme.text-tertiary;
+                color: Theme.text-secondary;
                 vertical-alignment: center;
                 overflow: elide;
             }
@@ -217,7 +227,7 @@ export component FileRow inherits Rectangle {
                 text: root.entry.kind_text;
                 font-family: Theme.font-family;
                 font-size: Theme.font-small;
-                color: Theme.text-tertiary;
+                color: Theme.text-secondary;
                 vertical-alignment: center;
                 overflow: elide;
             }

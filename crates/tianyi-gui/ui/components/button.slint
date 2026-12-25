@@ -65,7 +65,7 @@ export component FluentButton inherits Rectangle {
     accessible-role: button;
     accessible-label: root.text != "" ? root.text : (root.tooltip != "" ? root.tooltip : @tr("按钮"));
     accessible-action-default => {
-        root.clicked();
+        if (root.enabled && !root.busy) { root.clicked(); }
     }
 
     height: Theme.control-height;
@@ -73,7 +73,9 @@ export component FluentButton inherits Rectangle {
     border-radius: Theme.radius-control;
     border-width: root.subtle || root.accent || root.danger ? 0px : 1px;
     border-color: root.enabled ? Theme.stroke-control : Theme.control-bg-disabled;
-    opacity: root.enabled ? 1.0 : 0.45;
+    // 统一禁用态，避免在深浅色主题下重复叠加透明度或让强调按钮变为白底白字。
+    private property <color> foreground: !root.enabled ? Theme.text-disabled
+        : root.accent ? Theme.text-on-accent : root.danger ? Theme.danger : Theme.text-primary;
 
     background: !root.enabled ? Theme.control-bg-disabled
         : root.accent ? (touch.pressed ? Theme.accent-pressed : touch.has-hover ? Theme.accent-hover : Theme.accent)
@@ -89,21 +91,21 @@ export component FluentButton inherits Rectangle {
     HorizontalLayout {
         padding-left: 12px;
         padding-right: 12px;
-        spacing: 8px;
+        spacing: root.text == "" ? 0px : 8px;
         alignment: center;
         cross-axis-alignment: center;
 
         if root.busy: FluentSpinner {
             size: 14px;
             stroke-width: 1.8px;
-            tint: root.accent ? Theme.text-on-accent : Theme.accent;
+            tint: !root.enabled ? Theme.text-disabled : root.accent ? Theme.text-on-accent : Theme.accent;
         }
 
         if !root.busy && root.icon != IconName.none: Icon {
             name: root.icon;
             size: Theme.icon-sm;
             disabled: !root.enabled;
-            icon-color: root.accent ? Theme.text-on-accent : (root.danger ? Theme.danger : Theme.text-primary);
+            icon-color: root.foreground;
         }
 
         Text {
@@ -111,7 +113,7 @@ export component FluentButton inherits Rectangle {
             font-family: Theme.font-family;
             font-size: Theme.font-body-large;
             font-weight: root.accent ? Theme.weight-medium : Theme.weight-regular;
-            color: root.accent ? Theme.text-on-accent : (root.danger ? Theme.danger : (root.enabled ? Theme.text-primary : Theme.text-disabled));
+            color: root.foreground;
             vertical-alignment: center;
             overflow: elide;
         }

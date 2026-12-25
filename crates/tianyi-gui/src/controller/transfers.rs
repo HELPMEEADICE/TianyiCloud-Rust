@@ -13,13 +13,9 @@ use tianyi_core::task::{Task, TaskDirection, TaskStatus, TransferControl};
 use tianyi_core::transfer;
 impl Controller {
     pub(super) fn toggle_transfer_panel(self: &Arc<Self>) {
-        let ui = self.ui.clone();
-        if let Some(win) = ui.upgrade() {
-            let open = !win.get_transfer_panel_open();
-            win.set_transfer_panel_open(open);
-            if open {
-                self.refresh_transfers();
-            }
+        if let Some(win) = self.ui.upgrade() {
+            // 详情的加载与释放统一由 transfer-view-changed 触发，包含 Esc 与失焦。
+            win.set_transfer_panel_open(!win.get_transfer_panel_open());
         }
     }
 
@@ -122,7 +118,6 @@ impl Controller {
             }
             self.spawn_transfer(task_id);
         }
-        self.set_ui_state(|ui| ui.set_transfer_panel_open(true));
         self.refresh_transfers();
         self.notice("info", tf("toast.uploads_added", &[("count", &count)]));
     }
@@ -207,7 +202,7 @@ impl Controller {
                     Some(TaskStatus::Pending) | Some(TaskStatus::Running)
                 )
             {
-                if status == Some(TaskStatus::Paused) {
+                if !control.is_canceled() && status == Some(TaskStatus::Paused) {
                     // 排队期间被暂停：摘掉控制句柄，用户点"继续"会走"会话已丢失"的分支
                     // 重新排队，而不是对着一个从未启动的任务假 Running
                     lock_or_recover(&this.controls).remove(&task_id);
@@ -226,6 +221,7 @@ impl Controller {
 
     pub(super) async fn run_transfer(self: &Arc<Self>, task: Task, control: TransferControl) {
         let task_id = task.id;
+        let space = self.space_gen.load(Ordering::SeqCst);
         let Some(client) = self.client() else {
             self.finish_task(
                 task_id,
@@ -292,8 +288,12 @@ impl Controller {
                         &[("label", &label), ("name", &task.file_name)],
                     ),
                 );
-                if task.direction == TaskDirection::Upload {
-                    self.refresh_files();
+                if task.direction == TaskDirection::Upload
+                    && self.space_gen.load(Ordering::SeqCst) == space
+                    && *lock_or_recover(&self.folder_id) == task.remote_folder_id
+                {
+                    *lock_or_recover(&self.pending_upload_refresh) =
+                        Some((space, task.remote_folder_id));
                 }
             }
             Outcome::Paused => {
@@ -336,9 +336,10 @@ impl Controller {
                 .get(task_id)
                 .map(|t| t.file_name)
                 .unwrap_or_default();
-            self.notice(
+            self.notice_with_action(
                 "error",
                 tf("toast.transfer_failed", &[("name", &name), ("e", &e)]),
+                "failed",
             );
         }
     }
@@ -518,6 +519,31 @@ impl Controller {
         if self.dirty.swap(false, Ordering::SeqCst) {
             self.refresh_transfers();
         }
+        let mut pending = lock_or_recover(&self.pending_upload_refresh);
+        let Some((space, folder)) = pending.as_ref() else {
+            return;
+        };
+        if *space != self.space_gen.load(Ordering::SeqCst)
+            || *folder != *lock_or_recover(&self.folder_id)
+        {
+            *pending = None;
+            return;
+        }
+        let Some(ui) = self.upgrade_on_ui_thread() else {
+            return;
+        };
+        if !ui.get_logged_in()
+            || ui.get_current_page() >= 2
+            || ui.get_searching()
+            || !ui.get_search_keyword().is_empty()
+            || !ui.get_renaming_id().is_empty()
+            || matches!(ui.get_list_state().as_str(), "loading" | "refreshing")
+        {
+            return;
+        }
+        *pending = None;
+        drop(pending);
+        self.refresh_files();
     }
 
     /// 推送传输列表（增量）
@@ -531,17 +557,36 @@ impl Controller {
         self.set_ui_state(move |ui| {
             let filter = ui.get_transfer_filter();
             let force = this.force_publish.swap(false, Ordering::SeqCst);
-            let next = this.tasks.inspect(|tasks| {
+            let list = ui.get_logged_in() && ui.get_current_page() == 2;
+            let panel = ui.get_logged_in() && ui.get_transfer_panel_open();
+            if !list && ui.get_transfer_list().row_count() > 0 {
+                ui.set_transfer_list(slint::ModelRc::default());
+            }
+            if !panel && ui.get_active_transfer_list().row_count() > 0 {
+                ui.set_active_transfer_list(slint::ModelRc::default());
+            }
+            let (summary, next) = this.tasks.inspect(|tasks| {
+                let summary = TransferSummary::new(tasks);
+                // 浏览文件时不为隐藏的两个视图排序、复制任务或保留进度快照。
+                if !list && !panel {
+                    if force {
+                        *lock_or_recover(&this.last_snapshot) = Vec::new();
+                    }
+                    return (summary, None);
+                }
                 let snapshot = transfer_snapshot(tasks);
                 let mut prev = lock_or_recover(&this.last_snapshot);
                 if !force && !needs_publish(&prev, &snapshot) {
-                    return None;
+                    return (summary, None);
                 }
                 *prev = snapshot;
                 drop(prev);
-                Some(select_rows(tasks, filter))
+                (summary, Some(select_rows(tasks, filter, list, panel)))
             });
-            let Some((selected, active_count, finished, matched)) = next else {
+            ui.set_active_transfers(summary.active());
+            ui.set_finished_transfers(summary.finished);
+            ui.set_transfer_summary(summary.label().into());
+            let Some((selected, matched)) = next else {
                 return;
             };
             let mut rows = Vec::new();
@@ -555,13 +600,15 @@ impl Controller {
                     rows.push(entry);
                 }
             }
-            update_rows(ui.get_transfer_list(), rows, |m| ui.set_transfer_list(m));
-            update_rows(ui.get_active_transfer_list(), active, |m| {
-                ui.set_active_transfer_list(m)
-            });
+            if list {
+                update_rows(ui.get_transfer_list(), rows, |m| ui.set_transfer_list(m));
+            }
+            if panel {
+                update_rows(ui.get_active_transfer_list(), active, |m| {
+                    ui.set_active_transfer_list(m)
+                });
+            }
             ui.set_matched_transfers(matched);
-            ui.set_active_transfers(active_count);
-            ui.set_finished_transfers(finished);
         });
     }
 
@@ -699,10 +746,64 @@ pub(super) fn to_transfer_entry(t: &Task) -> TransferEntry {
     }
 }
 
-// 先排序引用，只复制两个列表实际需要的任务。总数不受显示上限影响。
-type SelectedRows = (Vec<(Task, bool, bool)>, i32, i32, i32);
+/// 统计与显示行上限无关，暂停或等待任务的历史速度不能计入实时总速。
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) struct TransferSummary {
+    pub(super) running: i32,
+    pub(super) pending: i32,
+    pub(super) paused: i32,
+    pub(super) finished: i32,
+    pub(super) speed: u64,
+}
 
-pub(super) fn select_rows(tasks: &[Task], filter: i32) -> SelectedRows {
+impl TransferSummary {
+    pub(super) fn new(tasks: &[Task]) -> Self {
+        let mut s = Self::default();
+        for task in tasks {
+            match task.status {
+                TaskStatus::Running => {
+                    s.running += 1;
+                    s.speed = s.speed.saturating_add(task.speed);
+                }
+                TaskStatus::Paused => s.paused += 1,
+                TaskStatus::Pending => s.pending += 1,
+                _ => s.finished += 1,
+            }
+        }
+        s
+    }
+
+    pub(super) fn active(&self) -> i32 {
+        self.running + self.pending + self.paused
+    }
+
+    fn label(&self) -> String {
+        use std::fmt::Write;
+        let mut text = String::new();
+        for (status, count) in [
+            (TaskStatus::Running, self.running),
+            (TaskStatus::Pending, self.pending),
+            (TaskStatus::Paused, self.paused),
+        ] {
+            if count == 0 {
+                continue;
+            }
+            if !text.is_empty() {
+                text.push_str(" · ");
+            }
+            let _ = write!(text, "{} {count}", crate::i18n::label_status(status));
+            if status == TaskStatus::Running {
+                let _ = write!(text, " · {}", file::format_speed(self.speed));
+            }
+        }
+        text
+    }
+}
+
+// 先排序引用，只复制可见列表实际需要的任务。总数不受显示上限影响。
+type SelectedRows = (Vec<(Task, bool, bool)>, i32);
+
+pub(super) fn select_rows(tasks: &[Task], filter: i32, list: bool, panel: bool) -> SelectedRows {
     let mut ordered: Vec<_> = tasks.iter().collect();
     ordered.sort_unstable_by_key(|t| std::cmp::Reverse((t.created_at, t.id)));
     let mut selected = Vec::new();
@@ -716,20 +817,15 @@ pub(super) fn select_rows(tasks: &[Task], filter: i32) -> SelectedRows {
             3 => matches!(task.status, TaskStatus::Failed | TaskStatus::Canceled),
             _ => true,
         };
-        let in_panel = ongoing && active < MAX_TRANSFER_ROWS;
-        let in_list = matches_filter && matched < MAX_TRANSFER_ROWS;
+        let in_panel = panel && ongoing && active < MAX_TRANSFER_ROWS;
+        let in_list = list && matches_filter && matched < MAX_TRANSFER_ROWS;
         active += usize::from(ongoing);
         matched += usize::from(matches_filter);
         if in_panel || in_list {
             selected.push((task.clone(), in_list, in_panel));
         }
     }
-    (
-        selected,
-        active as i32,
-        (tasks.len() - active) as i32,
-        matched as i32,
-    )
+    (selected, matched as i32)
 }
 
 // 同一批任务只通知变化行，保留滚动位置、焦点和悬停提示。

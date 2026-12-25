@@ -8,12 +8,13 @@
 // 保留系统原生标题栏：不自绘标题栏，确保窗口拖动、贴边、双击最大化、DPI 缩放
 // 与系统快捷键完全由操作系统负责，避免自绘窗控带来的不可靠行为。
 //
-// 页面常驻 + visible 切换：切换页面不重建组件，滚动位置、搜索框输入、列表状态都不丢失。
+// 文件页保留浏览和编辑状态。工具页按需创建，滚动位置保存在窗口，任务与挂载独立运行。
 
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme/tokens.slint";
 import { Icon, IconName } from "theme/icons.slint";
-import { FileEntry, TransferEntry, CrumbEntry, ModalsApi, TooltipState, LayoutMetrics } from "types.slint";
+import { FileEntry, TransferEntry, CrumbEntry, ModalsApi, TooltipState, InputMode, LayoutMetrics } from "types.slint";
+import { ActivateScope } from "components/activate-scope.slint";
 import { FluentButton } from "components/button.slint";
 import { FluentIconButton } from "components/icon-button.slint";
 import { FluentNavItem } from "components/nav-item.slint";
@@ -36,6 +37,32 @@ import { DriveRow, MountPage, MountTexts } from "pages/mount.slint";
 export { Theme } from "theme/tokens.slint";
 export { DragOutApi, InputMode, LayoutMetrics, ModalsApi, ModifiersApi, TooltipState } from "types.slint";
 
+component NavGroupLabel inherits Rectangle {
+    in property <string> label;
+    in property <bool> compact;
+    height: root.compact ? 20px : 36px;
+    if root.compact: Rectangle {
+        x: 6px;
+        y: parent.height / 2;
+        width: parent.width - 12px;
+        height: 1px;
+        background: Theme.stroke;
+    }
+    if !root.compact: Text {
+        x: Theme.space-3;
+        y: Theme.space-2;
+        height: 24px;
+        width: parent.width - 24px;
+        text: root.label;
+        font-family: Theme.font-family;
+        font-size: Theme.font-small;
+        font-weight: Theme.weight-semibold;
+        color: Theme.text-tertiary;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
 export component MainWindow inherits Window {
     title: @tr("天翼云盘");
     preferred-width: 1180px;
@@ -44,10 +71,10 @@ export component MainWindow inherits Window {
     min-height: 620px;
     background: Theme.window-bg;
 
-    // 模态浮层的派生状态：对话框 / 账号菜单 / 右键菜单 / 排序浮层任意一个在场即为真。
-    // 四个分支写在一起而不是嵌进各自的 `changed`：任何一处漏掉复位，
+    // 所有模态浮层共用一个阻塞状态。各自写入时若有一处漏掉复位，
     // 背景控件就会永久退出 Tab 序列。
-    property <bool> modals-blocking: root.dialog-open || root.account-menu-open || root.context-open || root.sort-menu-open;
+    property <bool> modals-blocking: root.dialog-open || root.account-menu-open || root.context-open || root.sort-menu-open
+        || root.path-menu-open || root.transfer-panel-open;
 
     // 写入 `ModalsApi.blocking` 的**唯一赋值点**（消费方只有 ActivateScope，
     // 见 components/activate-scope.slint）。
@@ -65,6 +92,32 @@ export component MainWindow inherits Window {
     in property <string> account-initial: "?";
     in property <string> status-text: "";
     in-out property <int> current-page: 0;
+    in-out property <bool> path-menu-open: false;
+    private property <length> transfers-y;
+    private property <length> links-y;
+    private property <length> settings-y;
+    private property <length> mount-y;
+    private property <int> last-space-page: 0;
+
+    // 离开云盘再回来，恢复之前的目录与文件列表。在云盘内再次点当前空间仍回根目录。
+    function open-space(page: int) {
+        if (root.current-page < 2 || root.last-space-page != page) {
+            root.switch_space(page == 1 ? "family" : "personal");
+        }
+        root.current-page = page;
+    }
+
+    changed logged-in => {
+        if (!root.logged-in) {
+            root.last-space-page = 0;
+            root.transfers-y = 0px;
+            root.links-y = 0px;
+            root.settings-y = 0px;
+            root.mount-y = 0px;
+            root.path-menu-open = false;
+            root.transfer-panel-open = false;
+        }
+    }
     in property <string> version-text: "";
 
     // ==================== 登录 ====================
@@ -106,6 +159,9 @@ export component MainWindow inherits Window {
     in property <[TransferEntry]> transfer-list: [];
     in property <[TransferEntry]> active-transfer-list: [];
     in property <int> active-transfers: 0;
+    /// 底栏独立更新。任务明细只在用户展开或进入任务页时需要。
+    in property <string> transfer-summary: "";
+    callback transfer-view-changed();
     in property <int> matched-transfers: 0;
     in property <int> finished-transfers: 0;
     in-out property <int> transfer-filter: 0;
@@ -174,6 +230,7 @@ export component MainWindow inherits Window {
     // ==================== 提示与拖拽 ====================
     in property <string> notice-text: "";
     in property <string> notice-kind: "info";
+    in property <string> notice-action: "";
     /// 去重计数：同一段提示在 3 s 内重复出现时由控制器累加，Toast 用 " ×N" 呈现
     in property <int> notice-count: 1;
     in property <bool> drop-active: false;
@@ -628,7 +685,22 @@ export component MainWindow inherits Window {
         }
     }
 
+    changed transfer-panel-open => {
+        TooltipState.visible = false;
+        root.transfer-view-changed();
+    }
+
     changed current-page => {
+        if (root.current-page < 2) {
+            root.last-space-page = root.current-page;
+        }
+        root.path-menu-open = false;
+        root.sort-menu-open = false;
+        if (root.transfer-panel-open) {
+            root.transfer-panel-open = false;
+        } else {
+            root.transfer-view-changed();
+        }
         root.page-shown = false;
         // 进挂载页时重新探测平台后端（用户可能刚装完 WinFsp）与可用盘符。
         // 5 = 云盘挂载页，与导航项的 selected 判断同源。
@@ -673,9 +745,14 @@ export component MainWindow inherits Window {
             // 无障碍：把导航栏标成一个导航区域，辅助技术可以整体跳过或整体进入
             accessible-role: navigation;
             accessible-label: @tr("主导航");
-            background: Theme.layer-bg;
-            border-width: 1px;
-            border-color: Theme.divider;
+            background: Theme.navigation-bg;
+            clip: true;
+
+            Rectangle {
+                x: parent.width - 1px;
+                width: 1px;
+                background: Theme.stroke;
+            }
 
             animate width {
                 duration: Theme.motion-normal;
@@ -683,43 +760,40 @@ export component MainWindow inherits Window {
             }
 
             VerticalLayout {
-                padding-left: root.nav-compact ? Theme.space-1 : Theme.space-2;
-                padding-right: root.nav-compact ? Theme.space-1 : Theme.space-2;
-                padding-top: Theme.space-3;
-                padding-bottom: Theme.space-2;
-                spacing: Theme.space-05;
+                padding-left: root.nav-compact ? Theme.space-2 : Theme.space-3;
+                padding-right: root.nav-compact ? Theme.space-2 : Theme.space-3;
+                padding-top: Theme.space-4;
+                padding-bottom: Theme.space-3;
+                spacing: Theme.space-1;
 
                 // 品牌
                 brand-row := Rectangle {
-                    height: 40px;
-                    border-radius: Theme.radius-control;
-                    background: transparent;
-
+                    height: 46px;
                     Rectangle {
-                        x: root.nav-compact ? (parent.width - self.width) / 2 : 4px;
+                        x: root.nav-compact ? (parent.width - self.width) / 2 : 8px;
                         y: (parent.height - self.height) / 2;
-                        width: 28px;
-                        height: 28px;
-                        border-radius: 8px;
+                        width: 32px;
+                        height: 32px;
+                        border-radius: Theme.radius-card;
                         background: Theme.accent;
 
                         Icon {
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
                             name: IconName.cloud;
-                            size: Theme.icon-sm;
+                            filled: true;
+                            size: 22px;
                             icon-color: Theme.text-on-accent;
                         }
                     }
 
                     if !root.nav-compact: Text {
-                        x: 40px;
-                        y: 0;
-                        width: parent.width - 48px;
+                        x: 52px;
+                        width: parent.width - 56px;
                         height: parent.height;
                         text: @tr("天翼云盘");
                         font-family: Theme.font-family;
-                        font-size: Theme.font-subtitle;
+                        font-size: 18px;
                         font-weight: Theme.weight-semibold;
                         color: Theme.text-primary;
                         vertical-alignment: center;
@@ -727,10 +801,9 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                Rectangle {
-                    height: Theme.space-2;
-                    width: 1px;
-                    background: transparent;
+                NavGroupLabel {
+                    compact: root.nav-compact;
+                    label: @tr("云空间");
                 }
 
                 FluentNavItem {
@@ -739,8 +812,7 @@ export component MainWindow inherits Window {
                     compact: root.nav-compact;
                     selected: root.current-page == 0;
                     clicked => {
-                        root.current-page = 0;
-                        root.switch_space("personal");
+                        root.open-space(0);
                     }
                 }
 
@@ -750,9 +822,13 @@ export component MainWindow inherits Window {
                     compact: root.nav-compact;
                     selected: root.current-page == 1;
                     clicked => {
-                        root.current-page = 1;
-                        root.switch_space("family");
+                        root.open-space(1);
                     }
+                }
+
+                NavGroupLabel {
+                    compact: root.nav-compact;
+                    label: @tr("工具");
                 }
 
                 FluentNavItem {
@@ -781,22 +857,14 @@ export component MainWindow inherits Window {
                 // 序号只由 current-page 这一处事实来源决定，改序号会同时改掉控制器与测试里的判断
                 FluentNavItem {
                     icon: IconName.storage;
-                    label: root.mount-texts.title;
+                    label: root.mount-texts.title == "" ? @tr("云盘挂载") : root.mount-texts.title;
                     compact: root.nav-compact;
                     selected: root.current-page == 5;
                     clicked => {
+                        if (root.current-page == 5) {
+                            root.mount_page_opened();
+                        }
                         root.current-page = 5;
-                        root.mount_page_opened();
-                    }
-                }
-
-                FluentNavItem {
-                    icon: IconName.settings;
-                    label: @tr("设置");
-                    compact: root.nav-compact;
-                    selected: root.current-page == 4;
-                    clicked => {
-                        root.current-page = 4;
                     }
                 }
 
@@ -808,18 +876,18 @@ export component MainWindow inherits Window {
 
                 // 存储：紧凑信息块（已用 / 总量 / 进度），不再占用大量垂直空间
                 if !root.nav-compact: storage-card := Rectangle {
-                    height: 62px;
+                    height: 78px;
                     border-radius: Theme.radius-card;
                     background: Theme.card-bg;
                     border-width: 1px;
                     border-color: Theme.stroke;
 
                     VerticalLayout {
-                        padding-left: Theme.space-2;
-                        padding-right: Theme.space-2;
-                        padding-top: Theme.space-1;
+                        padding-left: Theme.space-3;
+                        padding-right: Theme.space-3;
+                        padding-top: Theme.space-2;
                         padding-bottom: Theme.space-2;
-                        spacing: Theme.space-1;
+                        spacing: 7px;
                         alignment: center;
 
                         HorizontalLayout {
@@ -835,8 +903,9 @@ export component MainWindow inherits Window {
                             Text {
                                 text: @tr("存储");
                                 font-family: Theme.font-family;
-                                font-size: Theme.font-caption;
-                                color: Theme.text-tertiary;
+                                font-size: Theme.font-body;
+                                font-weight: Theme.weight-medium;
+                                color: Theme.text-primary;
                                 vertical-alignment: center;
                                 horizontal-stretch: 1;
                             }
@@ -853,7 +922,7 @@ export component MainWindow inherits Window {
 
                         FluentProgressBar {
                             value: root.capacity-ratio * 100.0;
-                            bar-height: 3px;
+                            bar-height: 4px;
                             bar-color: root.capacity-ratio > 0.9 ? Theme.danger : Theme.accent;
                         }
 
@@ -899,9 +968,34 @@ export component MainWindow inherits Window {
                     }
                 }
 
+                Rectangle {
+                    height: Theme.space-2;
+                    Rectangle {
+                        y: parent.height / 2;
+                        height: 1px;
+                        background: Theme.stroke;
+                    }
+                }
+
+                FluentNavItem {
+                    icon: IconName.settings;
+                    label: @tr("设置");
+                    compact: root.nav-compact;
+                    selected: root.current-page == 4;
+                    clicked => {
+                        root.current-page = 4;
+                    }
+                }
+
                 // 账号行
                 account-row := Rectangle {
-                    height: 44px;
+                    height: 48px;
+                    accessible-role: button;
+                    accessible-label: @tr("账号菜单");
+                    accessible-description: root.account-name;
+                    accessible-action-default => { root.account-menu-open = true; }
+                    border-width: account-keys.has-focus && InputMode.keyboard ? Theme.focus-width : 0px;
+                    border-color: Theme.focus-ring;
                     border-radius: Theme.radius-control;
                     background: account-ta.has-hover || root.account-menu-open ? Theme.hover-bg : transparent;
 
@@ -911,7 +1005,7 @@ export component MainWindow inherits Window {
                         width: 28px;
                         height: 28px;
                         border-radius: 14px;
-                        background: Theme.accent-soft;
+                        background: Theme.navigation-active;
 
                         Text {
                             text: root.account-initial;
@@ -946,6 +1040,9 @@ export component MainWindow inherits Window {
                         icon-color: Theme.text-tertiary;
                     }
 
+                    account-keys := ActivateScope {
+                        activated => { root.account-menu-open = true; }
+                    }
                     account-ta := TouchArea {
                         mouse-cursor: pointer;
                         clicked => {
@@ -961,145 +1058,7 @@ export component MainWindow inherits Window {
             horizontal-stretch: 1;
             spacing: 0px;
 
-            // 传输抽屉
-            // 展开动效（配方 A）：高度从 0 拉到 260px，视觉上是"拉帘"把内容区往下推。
-            // 起点落在"下一帧"（1ms 单次 Timer）：属性的首次求值在 init 之后，init 里直接
-            // 抬值等于没有变化，animate 不会启动（实测硬切）。
-            // clip 必须开——动画途中内容比容器高，不裁会盖到下面的页面上。
-            // 收起仍立即消失：元素由 `if` 销毁，退场动画需要 Rust 侧延迟销毁，本轮不做。
-            if root.transfer-panel-open: drawer := Rectangle {
-                property <float> reveal: 0.0;
-
-                drawer-timer := Timer {
-                    interval: 1ms;
-                    running: drawer.reveal < 1.0;
-                    triggered => {
-                        drawer.reveal = 1.0;
-                    }
-                }
-
-                height: 260px * (Theme.reduce-motion ? 1.0 : self.reveal);
-                clip: true;
-                background: Theme.layer-bg;
-                border-width: 1px;
-                border-color: Theme.divider;
-
-                animate height {
-                    duration: Theme.motion-slow;
-                    easing: ease-out;
-                }
-
-                VerticalLayout {
-                    padding-left: Theme.space-4;
-                    padding-right: Theme.space-4;
-                    padding-top: Theme.space-2;
-                    padding-bottom: Theme.space-2;
-                    spacing: Theme.space-2;
-
-                    HorizontalLayout {
-                        height: 28px;
-                        spacing: Theme.space-2;
-                        cross-axis-alignment: center;
-
-                        Icon {
-                            name: IconName.transfer;
-                            size: Theme.icon-sm;
-                            icon-color: Theme.accent;
-                        }
-
-                        Text {
-                            text: @tr("进行中的传输 {0}", root.active-transfers);
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-body;
-                            font-weight: Theme.weight-semibold;
-                            color: Theme.text-primary;
-                            vertical-alignment: center;
-                        }
-
-                        Rectangle {
-                            horizontal-stretch: 1;
-                            height: 1px;
-                            background: transparent;
-                        }
-
-                        FluentButton {
-                            text: @tr("全部任务");
-                            subtle: true;
-                            clicked => {
-                                root.current-page = 2;
-                                root.transfer-panel-open = false;
-                            }
-                        }
-
-                        FluentIconButton {
-                            icon: IconName.chevron-down;
-                            tooltip: @tr("收起传输面板");
-                            clicked => {
-                                root.transfer-panel-open = false;
-                            }
-                        }
-                    }
-
-                    Rectangle {
-                        vertical-stretch: 1;
-                        background: transparent;
-
-                        if root.active-transfer-list.length > 0: ListView {
-                            x: 0;
-                            y: 0;
-                            width: parent.width;
-                            height: parent.height;
-
-                            // 滚动即收起 Tooltip：行被 ListView 回收时行内按钮不会收到
-                            // has-hover=false，气泡会挂在旧位置指着已回收的行。
-                            // 滚轮/拖动滚动条/触摸板滑动都会改 viewport-y，因此不必另加
-                            // 全窗命中层去截 MouseWheel（那会吞掉点击）。
-                            changed viewport-y => {
-                                TooltipState.visible = false;
-                            }
-
-                            for task in root.active-transfer-list : TransferRow {
-                                entry: task;
-                                pause-clicked => {
-                                    root.pause_task(task.id);
-                                }
-                                resume-clicked => {
-                                    root.resume_task(task.id);
-                                }
-                                cancel-clicked => {
-                                    root.cancel_task(task.id);
-                                }
-                                retry-clicked => {
-                                    root.retry_task(task.id);
-                                }
-                                remove-clicked => {
-                                    root.remove_task(task.id);
-                                }
-                                reveal-clicked => {
-                                    root.reveal_task(task.id);
-                                }
-                            }
-                        }
-
-                        if root.active-transfer-list.length == 0: Text {
-                            x: 0;
-                            y: (parent.height - self.height) / 2;
-                            width: parent.width;
-                            text: @tr("当前没有进行中的传输任务");
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-small;
-                            color: Theme.text-tertiary;
-                            horizontal-alignment: center;
-                        }
-                    }
-                }
-            }
-
-            // 页面容器：所有页面常驻，按 current-page 显示，避免切换时丢失滚动位置与输入状态
-            //
-            // 切页转场（配方 B，见 theme/tokens.slint）：只动 opacity，不动几何——
-            // 页面是常驻元素，无法靠 `if` 重建来重播入场动画，只能由 current-page 的变化驱动。
-            // 同一帧里把 opacity 目标改两次不会产生动画，所以用 1ms 单次 Timer 跨到下一帧。
+            // 文件页常驻以保留编辑、滚动和选择。其他页面只在进入时创建。
             page-host := Rectangle {
                 vertical-stretch: 1;
                 background: Theme.window-bg;
@@ -1130,6 +1089,7 @@ export component MainWindow inherits Window {
                     status-text: root.status-text;
                     capacity-text: root.capacity-text;
                     active-transfers: root.active-transfers;
+                    transfer-summary: root.transfer-summary;
                     error-text: root.file-error;
                     drop-active: root.drop-active;
                     drop-target-name: root.drop-target-name;
@@ -1138,6 +1098,8 @@ export component MainWindow inherits Window {
                     // 排序浮层状态双向绑定到窗口根部：`modals-blocking` 在窗口作用域里
                     // 读它，浮层本身在 CloudPage 里渲染。写法与 `search-text` 一致。
                     sort-menu-open <=> root.sort-menu-open;
+                    path-menu-open <=> root.path-menu-open;
+                    transfer-panel-open: root.transfer-panel-open;
 
                     select-item(id, ctrl, shift) => {
                         root.select_item(id, ctrl, shift);
@@ -1228,12 +1190,13 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                TransfersPage {
+                if root.current-page == 2: TransfersPage {
                     x: 0;
                     y: 0;
                     width: parent.width;
                     height: parent.height;
-                    visible: root.current-page == 2;
+                    scroll-y <=> root.transfers-y;
+                    status-text: root.transfer-summary;
                     rows: root.transfer-list;
                     filter <=> root.transfer-filter;
                     active-count: root.active-transfers;
@@ -1269,21 +1232,24 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                LinksPage {
+                if root.current-page == 3: LinksPage {
                     x: 0;
                     y: 0;
                     width: parent.width;
                     height: parent.height;
-                    visible: root.current-page == 3;
+                    scroll-y <=> root.links-y;
                     links: root.links;
                     status-text: root.status-text;
 
                     copy-link(url) => {
                         root.copy_link(url);
                     }
+                    go-back => {
+                        // 直接恢复文件页，保留原空间、路径、搜索词和滚动位置。
+                        root.current-page = root.last-space-page;
+                    }
                     go-personal => {
-                        root.current-page = 0;
-                        root.switch_space("personal");
+                        root.open-space(0);
                     }
                     clear-links => {
                         root.clear_links();
@@ -1296,12 +1262,12 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                SettingsPage {
+                if root.current-page == 4: SettingsPage {
                     x: 0;
                     y: 0;
                     width: parent.width;
                     height: parent.height;
-                    visible: root.current-page == 4;
+                    scroll-y <=> root.settings-y;
                     account-name: root.account-name;
                     theme-index: root.theme-index;
                     language-index: root.language-index;
@@ -1349,12 +1315,12 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                MountPage {
+                if root.current-page == 5: MountPage {
                     x: 0;
                     y: 0;
                     width: parent.width;
                     height: parent.height;
-                    visible: root.current-page == 5;
+                    scroll-y <=> root.mount-y;
                     texts: root.mount-texts;
                     mount-point-desc: root.mount-point-desc;
                     mount-point-placeholder: root.mount-point-placeholder;
@@ -1406,6 +1372,112 @@ export component MainWindow inherits Window {
         }
     }
 
+    // 任务详情浮在底栏上方，收起时销毁明细控件。外部点击和 Esc 都能返回文件页。
+    if root.logged-in && root.transfer-panel-open: TouchArea {
+        clicked => { root.transfer-panel-open = false; }
+    }
+
+    if root.logged-in && root.transfer-panel-open: drawer := Rectangle {
+        property <float> reveal: 0.0;
+        Timer {
+            interval: 1ms;
+            running: drawer.reveal < 1.0;
+            triggered => { drawer.reveal = 1.0; }
+        }
+        width: Math.min(540px, root.workspace-width - 32px);
+        height: root.active-transfer-list.length == 0 ? 156px
+            : 68px + 72px * Math.min(3.5, root.active-transfer-list.length);
+        x: root.width - (root.content-width - root.workspace-width) / 2 - self.width - Theme.space-4;
+        y: root.height - self.height - Theme.statusbar-height - Theme.space-4
+            + (Theme.reduce-motion ? 0px : (1 - self.reveal) * 8px);
+        opacity: Theme.reduce-motion ? 1.0 : self.reveal;
+        border-radius: Theme.radius-flyout;
+        background: Theme.flyout-bg;
+        border-width: 1px;
+        border-color: Theme.stroke;
+        drop-shadow-color: Theme.shadow;
+        drop-shadow-blur: Theme.shadow-blur;
+        drop-shadow-offset-y: Theme.shadow-offset-y;
+        animate y { duration: Theme.motion-normal; easing: ease-out; }
+        animate opacity { duration: Theme.motion-normal; easing: ease-out; }
+        TouchArea { }
+
+        FocusScope {
+            focus-on-click: false;
+            init => { all-tasks.take-focus(); }
+            KeyBinding {
+                keys: @keys(Escape);
+                activated => { root.transfer-panel-open = false; }
+            }
+
+            VerticalLayout {
+                padding: Theme.space-3;
+                spacing: Theme.space-2;
+                HorizontalLayout {
+                    height: Theme.control-height-large;
+                    spacing: Theme.space-2;
+                    cross-axis-alignment: center;
+
+                    Icon {
+                        name: IconName.transfer;
+                        size: Theme.icon-md;
+                        icon-color: Theme.accent;
+                    }
+                    Text {
+                        text: @tr("进行中的传输 {0}", root.active-transfers);
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-subtitle;
+                        font-weight: Theme.weight-semibold;
+                        color: Theme.text-primary;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    all-tasks := FluentButton {
+                        text: @tr("全部任务");
+                        subtle: true;
+                        modal: true;
+                        clicked => {
+                            root.current-page = 2;
+                            root.transfer-panel-open = false;
+                        }
+                    }
+                    FluentIconButton {
+                        icon: IconName.chevron-down;
+                        tooltip: @tr("收起传输面板");
+                        modal: true;
+                        clicked => { root.transfer-panel-open = false; }
+                    }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+
+                    if root.active-transfer-list.length > 0: ListView {
+                        changed viewport-y => { TooltipState.visible = false; }
+                        for task in root.active-transfer-list : TransferRow {
+                            entry: task;
+                            modal: true;
+                            pause-clicked => { root.pause_task(task.id); }
+                            resume-clicked => { root.resume_task(task.id); }
+                            cancel-clicked => { root.cancel_task(task.id); }
+                            retry-clicked => { root.retry_task(task.id); }
+                            remove-clicked => { root.remove_task(task.id); }
+                            reveal-clicked => { root.reveal_task(task.id); }
+                        }
+                    }
+                    if root.active-transfer-list.length == 0: Text {
+                        text: @tr("当前没有进行中的传输任务");
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-body;
+                        color: Theme.text-secondary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
     // ==================== Toast（不参与布局，避免页面跳动） ====================
     if root.notice-text != "": toast := Rectangle {
         // 入场动效（配方 A）：淡入 + 8px 上滑。Toast 不参与布局，也没有几何断言，
@@ -1427,9 +1499,9 @@ export component MainWindow inherits Window {
         // 底部让开状态栏：状态栏右下角是可点的传输胶囊（cloud.slint 的 task-chip，
         // 点开传输抽屉），Toast 原来恰好盖在它上面 3–8 秒，用户点不到。
         // 未登录页没有状态栏，保持原来的 16px；入场动效的 8px 上滑仍然叠加在最后。
-        y: root.height - self.height - 16px
+        y: root.transfer-panel-open ? Theme.space-3 : root.height - self.height - 16px
             - (root.logged-in ? Theme.statusbar-height + Theme.space-2 : 0px)
-            + (1 - self.enter-fade) * 8px;
+            + (Theme.reduce-motion ? 0px : (1 - self.enter-fade) * 8px);
         opacity: Theme.reduce-motion ? 1.0 : self.enter-fade;
         border-radius: Theme.radius-card;
         background: Theme.flyout-bg;
@@ -1483,6 +1555,20 @@ export component MainWindow inherits Window {
                 wrap: word-wrap;
             }
 
+            if root.logged-in && root.notice-action != "": notice-link := FluentButton {
+                text: root.notice-action == "links" ? @tr("下载直链") : @tr("传输任务");
+                subtle: true;
+                clicked => {
+                    if (root.notice-action == "links") {
+                        root.current-page = 3;
+                    } else {
+                        root.transfer-filter = 3;
+                        root.current-page = 2;
+                        root.transfer_filter_changed(3);
+                    }
+                    root.notice_closed();
+                }
+            }
             FluentIconButton {
                 icon: IconName.close;
                 tooltip: @tr("关闭提示");

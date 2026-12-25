@@ -22,18 +22,26 @@ export global Theme {
 
     // ---------------------------------------------------------------- 表面
     /// 窗口底色（Mica 不可用时的回退）
-    out property <color> window-bg: dark ? #202020 : #F3F3F3;
+    out property <color> window-bg: dark ? #1D2026 : #F7F9FC;
+    /// 导航底色和选中状态在两套主题中保持独立于文件列表的层次。
+    out property <brush> navigation-bg: dark
+        ? @linear-gradient(165deg, #1C2531 0%, #1C1F26 68%, #20232B 100%)
+        : @linear-gradient(165deg, #E6EFFB 0%, #F1F5FB 65%, #EAF0F8 100%);
+    out property <color> navigation-active: dark ? #31465D : #D1E5FC;
+    out property <color> file-picture: dark ? #CCB3FC : #7C4DC7;
+    out property <color> file-media: dark ? #F6A3CD : #AD3E78;
+    out property <color> file-archive: dark ? #F5C87E : #96610B;
     /// 次级层（导航栏、面板、表头）
-    out property <color> layer-bg: dark ? #272727 : #F7F7F7;
+    out property <color> layer-bg: dark ? #242830 : #EEF3F9;
     /// 卡片 / 列表行容器
-    out property <color> card-bg: dark ? #2B2B2B : #FFFFFF;
+    out property <color> card-bg: dark ? #262A31 : #FFFFFF;
     /// 卡片内的次级块（嵌套信息块）
-    out property <color> card-bg-alt: dark ? #232323 : #FAFAFA;
+    out property <color> card-bg-alt: dark ? #22252C : #F5F8FC;
     /// 浮层（菜单、对话框、Tooltip）
-    out property <color> flyout-bg: dark ? #2C2C2C : #FBFBFB;
+    out property <color> flyout-bg: dark ? #2B3039 : #FFFFFF;
     /// 输入框、次级控件底
-    out property <color> control-bg: dark ? #323232 : #FBFBFB;
-    out property <color> control-bg-hover: dark ? #3A3A3A : #F0F0F0;
+    out property <color> control-bg: dark ? #313640 : #FFFFFF;
+    out property <color> control-bg-hover: dark ? #39414C : #EAF0F7;
     out property <color> control-bg-pressed: dark ? #2E2E2E : #E6E6E6;
     out property <color> control-bg-disabled: dark ? #262626 : #F5F5F5;
     /// 进度条轨道（未填充部分）
@@ -47,11 +55,11 @@ export global Theme {
     /// 与 tooltip-text 同理，这是设计意图，不是漏改用令牌。
     out property <color> qr-surface: #FFFFFF;
     /// 悬停高亮（列表行 / 导航项）
-    out property <color> hover-bg: dark ? #333333 : #EDEDED;
+    out property <color> hover-bg: dark ? #303844 : #EAF1FB;
     /// 按下态（比 hover 更深一档）
     out property <color> pressed-bg: dark ? #2A2A2A : #E3E3E3;
     /// 选中态
-    out property <color> selected-bg: dark ? #1F3A4D : #E8F1FB;
+    out property <color> selected-bg: dark ? #243E56 : #E4F0FF;
     out property <color> selected-bg-hover: dark ? #24475E : #DCEAF9;
 
     // ---------------------------------------------------------------- 状态视图
@@ -61,18 +69,18 @@ export global Theme {
     out property <color> state-icon-bg-busy: dark ? #2A3A44 : #EAF3FB;
 
     // ---------------------------------------------------------------- 描边
-    out property <color> stroke: dark ? #3D3D3D : #E1E1E1;
+    out property <color> stroke: dark ? #393F48 : #DAE1EB;
     out property <color> stroke-strong: dark ? #4A4A4A : #D0D0D0;
     /// 输入类控件的描边（Fluent 控制描边比普通分隔线深）
     out property <color> stroke-control: dark ? #5A5A5A : #B8B8B8;
-    out property <color> divider: dark ? #303030 : #EDEDED;
+    out property <color> divider: dark ? #363C47 : #E8EDF4;
     out property <color> focus-ring: dark ? #60CDFF : #0F6CBD;
 
     // ---------------------------------------------------------------- 文本
-    out property <color> text-primary: dark ? #FFFFFF : #1A1A1A;
-    out property <color> text-secondary: dark ? #C8C8C8 : #5C5C5C;
-    out property <color> text-tertiary: dark ? #999999 : #8A8A8A;
-    out property <color> text-disabled: dark ? #6A6A6A : #B4B4B4;
+    out property <color> text-primary: dark ? #F2F5FB : #192334;
+    out property <color> text-secondary: dark ? #C6CFDB : #49586B;
+    out property <color> text-tertiary: dark ? #A5B1C2 : #637187;
+    out property <color> text-disabled: dark ? #959EAB : #758396;
     out property <color> text-on-accent: dark ? #0A0A0A : #FFFFFF;
 
     // ---------------------------------------------------------------- 强调
@@ -94,7 +102,7 @@ export global Theme {
     out property <color> warning: dark ? #FCE100 : #9D5D00;
     out property <color> warning-soft: dark ? #433B10 : #FFF4CE;
     /// 遮罩 / 阴影
-    out property <color> shadow: dark ? #00000066 : #0000001F;
+    out property <color> shadow: dark ? #00000066 : #102B5426;
     out property <color> overlay-scrim: dark ? #00000073 : #00000033;
     /// 拖入上传遮罩的底色：强调色的极淡填充（带 alpha），压在文件列表之上仍然看得见内容
     out property <color> drag-tint: dark ? #2E6E9E33 : #0F6CBD22;
@@ -165,11 +173,11 @@ export global Theme {
     /// 列表行高（表头 / 文件行 / 设置行共享节奏）
     out property <length> row-height: 40px;
     out property <length> header-height: 44px;
-    out property <length> statusbar-height: 28px;
+    out property <length> statusbar-height: 36px;
     /// 导航栏宽度（WinUI NavigationView 展开态；紧凑态 56px）
     out property <length> nav-width: 248px;
     out property <length> nav-width-compact: 56px;
-    out property <length> nav-item-height: 36px;
+    out property <length> nav-item-height: 40px;
     /// 内容区最大宽度（超宽窗口下避免行被拉成一条线）
     out property <length> content-max-width: 1040px;
     /// 工作区（云盘页那条「命令栏 → 操作栏 → 提示条 → 列表 → 状态栏」的列）最大宽度。

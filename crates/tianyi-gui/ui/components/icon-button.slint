@@ -19,7 +19,12 @@ export component FluentIconButton inherits Rectangle {
     in property <length> icon-size: 16px;
     in property <length> size: 32px;
 
+    in property <bool> modal: false;
     callback clicked();
+
+    public function take-focus() {
+        fs.focus();
+    }
 
     // Tooltip 归属键：文案 + 本实例的绝对位置。
     //
@@ -37,7 +42,7 @@ export component FluentIconButton inherits Rectangle {
     accessible-role: button;
     accessible-label: root.tooltip != "" ? root.tooltip : @tr("按钮");
     accessible-action-default => {
-        root.clicked();
+        if (root.enabled) { root.clicked(); }
     }
 
     width: root.size;
@@ -45,7 +50,6 @@ export component FluentIconButton inherits Rectangle {
     horizontal-stretch: 0;
     vertical-stretch: 0;
     border-radius: Theme.radius-control;
-    opacity: root.enabled ? 1.0 : 0.4;
 
     background: !root.enabled ? transparent
         : touch.pressed ? Theme.pressed-bg
@@ -107,6 +111,7 @@ export component FluentIconButton inherits Rectangle {
         width: root.width;
         height: root.height;
         active: root.enabled;
+        modal: root.modal;
         activated => {
             root.clicked();
         }

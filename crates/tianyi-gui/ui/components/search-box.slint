@@ -25,6 +25,11 @@ export component FluentSearchBox inherits Rectangle {
         field.focus-input();
     }
 
+    // 切换目录时控制器会直接清空文本，放弃前一个目录的延迟查询。
+    changed text => {
+        if (root.text == "") { timer.running = false; }
+    }
+
     timer := Timer {
         interval: root.debounce;
         running: false;
@@ -45,7 +50,11 @@ export component FluentSearchBox inherits Rectangle {
         edited => {
             // 重新计时：赋值 false/true 会让 Timer 重新开始
             timer.running = false;
-            timer.running = true;
+            if (field.text == "") {
+                root.cleared();
+            } else {
+                timer.running = true;
+            }
         }
         accepted => {
             timer.running = false;

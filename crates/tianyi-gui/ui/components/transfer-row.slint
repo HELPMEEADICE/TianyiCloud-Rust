@@ -12,6 +12,7 @@ import { TransferEntry } from "../types.slint";
 
 export component TransferRow inherits Rectangle {
     in property <TransferEntry> entry;
+    in property <bool> modal: false;
 
     callback pause-clicked();
     callback resume-clicked();
@@ -41,27 +42,29 @@ export component TransferRow inherits Rectangle {
         : root.done ? Theme.success-soft
         : Theme.control-bg;
 
+    private property <bool> compact: root.width < 620px;
     height: 72px;
-    border-radius: Theme.radius-card;
-    // 整行不可点击（行内操作按钮才是点击面），因此不给悬停高亮与手型光标：
-    // 有反馈却无行为等于假 affordance
-    background: Theme.card-bg;
-    border-width: 1px;
-    border-color: Theme.divider;
-
+    // 列表与弹层共用行组件，单一容器内以细分隔线维持浏览节奏。
+    Rectangle {
+        x: Theme.space-4;
+        y: parent.height - 1px;
+        width: parent.width - Theme.space-7;
+        height: 1px;
+        background: Theme.divider;
+    }
     HorizontalLayout {
-        padding-left: Theme.space-3;
+        padding-left: root.compact ? Theme.space-3 : Theme.space-4;
         padding-right: Theme.space-2;
-        spacing: Theme.space-3;
+        spacing: root.compact ? Theme.space-2 : Theme.space-4;
         cross-axis-alignment: center;
 
-        // 方向图标
         Rectangle {
-            width: 34px;
-            height: 34px;
-            horizontal-stretch: 0;
+            width: root.compact ? 32px : 36px;
+            height: self.width;
             border-radius: Theme.radius-card;
             background: root.uploading ? Theme.success-soft : Theme.accent-soft;
+            accessible-role: image;
+            accessible-label: root.uploading ? @tr("上传") : @tr("下载");
 
             Icon {
                 x: (parent.width - self.width) / 2;
@@ -72,7 +75,6 @@ export component TransferRow inherits Rectangle {
             }
         }
 
-        // 名称 / 状态 / 进度 / 明细
         VerticalLayout {
             horizontal-stretch: 1;
             spacing: Theme.space-1;
@@ -85,72 +87,64 @@ export component TransferRow inherits Rectangle {
                 Text {
                     text: root.entry.name;
                     font-family: Theme.font-family;
-                    font-size: Theme.font-body;
+                    font-size: root.compact ? Theme.font-body : Theme.font-body-large;
                     font-weight: Theme.weight-semibold;
                     color: Theme.text-primary;
                     horizontal-stretch: 1;
                     overflow: elide;
-                    vertical-alignment: center;
                 }
-
                 if (root.paused || root.entry.status == "running") && root.entry.progress > 0: Text {
                     text: Math.floor(root.entry.progress) + "%";
                     font-family: Theme.font-family;
-                    font-size: Theme.font-caption;
+                    font-size: Theme.font-small;
                     font-weight: Theme.weight-semibold;
                     color: root.status-color;
-                    vertical-alignment: center;
-                }
-
-                // 状态徽章
-                Rectangle {
-                    height: 20px;
-                    horizontal-stretch: 0;
-                    border-radius: 10px;
-                    background: root.status-bg;
-
-                    HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
-                        cross-axis-alignment: center;
-
-                        Text {
-                            text: root.entry.status_text;
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-caption;
-                            font-weight: Theme.weight-semibold;
-                            color: root.status-color;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-
-                if root.entry.speed != "" && root.running: Text {
-                    text: root.entry.speed;
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-caption;
-                    color: Theme.text-secondary;
-                    vertical-alignment: center;
                 }
             }
 
-            // 进度条只在进行中/已暂停时才有意义：失败、取消、完成的任务显示进度条
-            // 只会让用户误以为还在传输
             if root.running || root.paused: FluentProgressBar {
                 value: root.entry.progress;
                 indeterminate: root.entry.status == "pending" || (root.running && root.entry.progress <= 0.0);
-                bar-color: root.paused ? Theme.warning : Theme.accent;
-                bar-height: 3px;
+                bar-color: root.status-color;
+                bar-height: 4px;
             }
 
+            HorizontalLayout {
+                spacing: Theme.space-2;
+                cross-axis-alignment: center;
+                Text {
+                    text: root.entry.error != "" ? root.entry.error : root.entry.detail;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-small;
+                    color: root.failed ? Theme.danger : Theme.text-secondary;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                if root.entry.speed != "" && root.entry.status == "running": Text {
+                    text: root.entry.speed;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-small;
+                    color: Theme.text-secondary;
+                }
+            }
+        }
+
+        // 每种状态占据同一列。暂停、失败或完成时的操作位置保持不变。
+        Rectangle {
+            width: root.compact ? 84px : 104px;
+            height: 24px;
+            border-radius: Theme.radius-pill;
+            background: root.status-bg;
+
             Text {
-                text: root.entry.error != "" ? root.entry.error : root.entry.detail;
+                text: root.entry.status_text;
                 font-family: Theme.font-family;
-                font-size: Theme.font-caption;
-                color: root.failed ? Theme.danger : Theme.text-tertiary;
-                overflow: elide;
+                font-size: Theme.font-small;
+                font-weight: Theme.weight-semibold;
+                color: root.status-color;
+                horizontal-alignment: center;
                 vertical-alignment: center;
+                overflow: elide;
             }
         }
 
@@ -162,6 +156,7 @@ export component TransferRow inherits Rectangle {
             horizontal-stretch: 0;
 
             if root.running: FluentIconButton {
+                modal: root.modal;
                 icon: IconName.pause;
                 tooltip: @tr("暂停任务");
                 clicked => {
@@ -170,6 +165,7 @@ export component TransferRow inherits Rectangle {
             }
 
             if root.paused: FluentIconButton {
+                modal: root.modal;
                 icon: IconName.play;
                 filled: true;
                 accent: true;
@@ -180,6 +176,7 @@ export component TransferRow inherits Rectangle {
             }
 
             if root.failed || root.canceled: FluentIconButton {
+                modal: root.modal;
                 icon: IconName.retry;
                 tooltip: @tr("重试任务");
                 clicked => {
@@ -188,6 +185,7 @@ export component TransferRow inherits Rectangle {
             }
 
             if root.done: FluentIconButton {
+                modal: root.modal;
                 icon: IconName.folder-open;
                 tooltip: @tr("打开所在文件夹");
                 clicked => {
@@ -196,6 +194,7 @@ export component TransferRow inherits Rectangle {
             }
 
             if root.running || root.paused: FluentIconButton {
+                modal: root.modal;
                 icon: IconName.cancel;
                 danger: true;
                 tooltip: @tr("取消任务");
@@ -205,6 +204,7 @@ export component TransferRow inherits Rectangle {
             }
 
             if root.failed || root.canceled || root.done: FluentIconButton {
+                modal: root.modal;
                 icon: IconName.delete;
                 tooltip: @tr("从列表中移除");
                 clicked => {

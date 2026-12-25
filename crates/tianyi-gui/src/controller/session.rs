@@ -12,6 +12,28 @@ use tianyi_core::client::TianyiClient;
 use tianyi_core::config::{AppConfig, ThemeMode};
 use tianyi_core::file;
 use tianyi_core::models::{AccountConfig, TokenInfo};
+use tianyi_core::task::TaskStatus;
+
+/// 不论用户是否勾选保存，本次会话始终使用刚登录取得的凭据。
+fn signed_in_account(
+    seed: Option<AccountConfig>,
+    username: String,
+    token: TokenInfo,
+) -> AccountConfig {
+    AccountConfig {
+        username,
+        token,
+        login_type: "password".into(),
+        ..seed.unwrap_or_default()
+    }
+}
+
+/// 只允许当前尝试在 UI 线程提交一次，同时使排队中的二维码和验证码回调失效。
+fn accept_login(live: &AtomicU64, gen: u64) -> bool {
+    live.compare_exchange(gen, gen + 1, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
 /// 登录通知器（向 UI 推送验证码 / 二维码状态）
 ///
 /// 携带 generation：切换登录方式或刷新二维码后，旧会话的回调不会再写入 UI。
@@ -27,13 +49,26 @@ impl AppNotifier {
     fn is_current(&self) -> bool {
         self.live.load(Ordering::SeqCst) == self.gen
     }
+
+    /// 回调排队期间也可能已切换到另一种登录方式。
+    fn publish(&self, apply: impl FnOnce(&MainWindow) + Send + 'static) {
+        let live = self.live.clone();
+        let gen = self.gen;
+        invoke_ui(&self.ui, move |win| {
+            if live.load(Ordering::SeqCst) == gen {
+                apply(win);
+            }
+        });
+    }
 }
 
 impl LoginNotifier for AppNotifier {
     fn need_captcha(&self, image_base64: &str) {
+        if !self.is_current() {
+            return;
+        }
         let rgba = decode_png_to_rgba(image_base64);
-        let ui = self.ui.clone();
-        invoke_ui(&ui, move |win| {
+        self.publish(move |win| {
             win.set_show_captcha(true);
             win.set_captcha_image(rgba_to_slint_image(rgba));
         });
@@ -44,9 +79,8 @@ impl LoginNotifier for AppNotifier {
             return;
         }
         let rgba = render_qr_rgba(uuid);
-        let ui = self.ui.clone();
         let text = text.to_string();
-        invoke_ui(&ui, move |win| {
+        self.publish(move |win| {
             win.set_qr_image(rgba_to_slint_image(rgba));
             win.set_qr_status(SharedString::from(text));
             win.set_qr_state(SharedString::from("waiting"));
@@ -58,10 +92,9 @@ impl LoginNotifier for AppNotifier {
         if !self.is_current() {
             return;
         }
-        let ui = self.ui.clone();
         let status = status.to_string();
         let state = qr_state_of(&status);
-        invoke_ui(&ui, move |win| {
+        self.publish(move |win| {
             win.set_qr_status(SharedString::from(status));
             win.set_qr_state(SharedString::from(state));
         });
@@ -341,13 +374,15 @@ impl Controller {
         self.set_ui_state(move |ui| {
             ui.set_qr_mode(qr);
             ui.set_login_error(SharedString::default());
+            ui.set_qr_image(slint::Image::default());
+            ui.set_captcha_image(slint::Image::default());
+            ui.set_show_captcha(false);
             if qr {
                 ui.set_qr_status(SharedString::from(t("status.qr_fetching")));
                 ui.set_qr_state(SharedString::from("loading"));
                 ui.set_login_loading(true);
             } else {
                 ui.set_login_loading(false);
-                ui.set_show_captcha(false);
             }
         });
         if qr {
@@ -358,6 +393,7 @@ impl Controller {
     pub(super) fn handle_qr_login(self: &Arc<Self>) {
         let gen = self.login_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.set_ui_state(|ui| {
+            ui.set_qr_image(slint::Image::default());
             ui.set_login_error(SharedString::default());
             ui.set_qr_status(SharedString::from(t("status.qr_fetching")));
             ui.set_qr_state(SharedString::from("loading"));
@@ -389,7 +425,7 @@ impl Controller {
                         }
                         let token = api::token_from_session(&session);
                         let username = session.login_name.clone();
-                        this.on_login_success(username, token, true);
+                        this.on_login_success(gen, username, token, true);
                     }
                     Err(e) => this.login_failed(gen, e.to_string()),
                 },
@@ -417,24 +453,30 @@ impl Controller {
             });
             return;
         }
-        self.login_gen.fetch_add(1, Ordering::SeqCst);
+        let gen = self.login_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.set_ui_state(|ui| {
             ui.set_login_loading(true);
             ui.set_login_error(SharedString::default());
         });
         let this = Arc::clone(self);
         let backend = self.backend.clone();
-        let username = username.to_string();
         backend.spawn(move || async move {
             let client = Arc::new(TianyiClient::new(
                 this.store.load_config().unwrap_or_default(),
                 acc,
             ));
-            *lock_or_recover(&this.client) = Some(client.clone());
-            if let Err(e) = client.refresh_session().await {
-                log::warn!("quick login refresh session: {e}");
+            // 刷新结果保存在客户端的会话缓存中。先保留局部客户端，避免旧请求
+            // 提前替换当前账号，也避免从磁盘重建客户端时丢弃已刷新的凭据。
+            if !client.token().access_token.is_empty() {
+                if let Err(e) = client.refresh_session().await {
+                    if e.is_session_invalid() || client.token().session_key.is_empty() {
+                        this.login_failed(gen, t("error.no_valid_session").to_string());
+                        return;
+                    }
+                    log::warn!("快速登录刷新失败，继续尝试已保存的会话");
+                }
             }
-            this.on_login_success(username, TokenInfo::default(), false);
+            this.queue_login(gen, client, false);
         });
     }
 
@@ -478,7 +520,11 @@ impl Controller {
         } else {
             msg
         };
+        let live = self.login_gen.clone();
         self.set_ui_state(move |ui| {
+            if live.load(Ordering::SeqCst) != gen {
+                return;
+            }
             ui.set_login_loading(false);
             ui.set_login_error(SharedString::from(friendly.clone()));
             if ui.get_qr_mode() {
@@ -501,7 +547,6 @@ impl Controller {
             });
             return;
         }
-        self.login_gen.fetch_add(1, Ordering::SeqCst);
         let gen = self.login_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.set_ui_state(|ui| {
             ui.set_login_loading(true);
@@ -547,78 +592,92 @@ impl Controller {
                     } else {
                         session.login_name
                     };
-                    this.on_login_success(uname, token, save);
+                    this.on_login_success(gen, uname, token, save);
                 }
                 Err(e) => this.login_failed(gen, e.to_string()),
             }
         });
     }
 
-    /// 登录成功后的统一收尾
-    fn on_login_success(self: &Arc<Self>, username: String, token: TokenInfo, persist: bool) {
-        // 从已保存账号出发（快速登录直接复用它，密码登录则在其上覆盖 token）
+    fn on_login_success(
+        self: &Arc<Self>,
+        gen: u64,
+        username: String,
+        token: TokenInfo,
+        persist: bool,
+    ) {
         let seed = self
             .store
             .load_accounts()
             .ok()
-            .and_then(|accounts| accounts.find(&username).cloned())
-            .unwrap_or_else(|| AccountConfig {
-                username: username.clone(),
-                ..Default::default()
-            });
-        let acc = if persist {
-            let mut fresh = seed.clone();
-            if !token.access_token.is_empty() || !token.session_key.is_empty() {
-                fresh.token = token;
-                fresh.login_type = "password".to_string();
-            }
-            // 账号表与 last_account 都走读-改-写：命令行进程可能正在同一个目录里
-            // 刷新另一个账号的 token，整份覆盖会把它的成果抹掉。
-            if let Err(e) = self.store.update_accounts(|accounts| {
-                accounts.upsert(fresh.clone());
-            }) {
-                log::warn!("save accounts: {e}");
-            }
-            let _ = self
-                .store
-                .update_config(|cfg| cfg.last_account = username.clone());
-            fresh
-        } else {
-            seed
-        };
-
-        *lock_or_recover(&self.current_user) = username.clone();
-        *lock_or_recover(&self.space) = "personal".to_string();
-        *lock_or_recover(&self.folder_id) = ROOT_FOLDER_ID.to_string();
-        lock_or_recover(&self.path_stack).clear();
-        lock_or_recover(&self.dir_rows).clear();
-        lock_or_recover(&self.visible_rows).clear();
-
+            .and_then(|accounts| accounts.find(&username).cloned());
         let client = Arc::new(TianyiClient::new(
             self.store.load_config().unwrap_or_default(),
-            acc,
+            signed_in_account(seed, username, token),
         ));
-        *lock_or_recover(&self.client) = Some(client);
+        self.queue_login(gen, client, persist);
+    }
 
-        // 已登录：把仍在进行中的其它登录尝试全部作废
-        self.login_gen.fetch_add(1, Ordering::SeqCst);
-
-        self.refresh_saved_accounts();
-        let initial = account_initial(&username);
+    /// 密码、扫码和快速登录都在 UI 线程核验代际后才更新账号和目录。
+    fn queue_login(self: &Arc<Self>, gen: u64, client: Arc<TianyiClient>, persist: bool) {
         let this = Arc::clone(self);
         self.set_ui_state(move |ui| {
+            if !accept_login(&this.login_gen, gen) {
+                return;
+            }
+            let account = client.account();
+            let username = account.username.clone();
+            if persist {
+                this.save_login(gen + 1, account);
+            }
+
+            this.space_gen.fetch_add(1, Ordering::SeqCst);
+            *lock_or_recover(&this.current_user) = username.clone();
+            *lock_or_recover(&this.space) = "personal".to_string();
+            *lock_or_recover(&this.folder_id) = ROOT_FOLDER_ID.to_string();
+            lock_or_recover(&this.path_stack).clear();
+            this.clear_entries();
+            client.set_account(|a| a.space_type = "personal".into());
+            *lock_or_recover(&this.client) = Some(client);
+
+            let initial = account_initial(&username);
             ui.set_login_loading(false);
             ui.set_logged_in(true);
-            ui.set_account_name(SharedString::from(username.clone()));
+            ui.set_qr_image(slint::Image::default());
+            ui.set_captcha_image(slint::Image::default());
+            ui.set_show_captcha(false);
+            ui.set_account_name(SharedString::from(username));
             ui.set_account_initial(SharedString::from(initial));
             ui.set_login_error(SharedString::default());
             ui.set_current_page(0);
             ui.set_search_keyword(SharedString::default());
             ui.set_notice_text(SharedString::default());
+            this.load_dir(false);
+            this.load_capacity();
+            this.refresh_transfers();
         });
-        this.load_dir(false);
-        this.load_capacity();
-        this.refresh_transfers();
+    }
+
+    /// 跨进程文件锁可能阻塞，写入留在后台。持锁再核代际，避免退出后恢复 last_account。
+    fn save_login(self: &Arc<Self>, gen: u64, account: AccountConfig) {
+        let this = Arc::clone(self);
+        self.backend.spawn(move || async move {
+            let username = account.username.clone();
+            if let Err(e) = this.store.update_accounts(|accounts| {
+                if this.login_gen.load(Ordering::SeqCst) == gen {
+                    accounts.upsert(account);
+                }
+            }) {
+                log::warn!("save accounts: {e}");
+                return;
+            }
+            let _ = this.store.update_config(|cfg| {
+                if this.login_gen.load(Ordering::SeqCst) == gen {
+                    cfg.last_account = username;
+                }
+            });
+            this.refresh_saved_accounts();
+        });
     }
 
     pub(super) fn logout(self: &Arc<Self>) {
@@ -627,27 +686,45 @@ impl Controller {
         self.dir_gen.fetch_add(1, Ordering::SeqCst);
         self.search_gen.fetch_add(1, Ordering::SeqCst);
         self.space_gen.fetch_add(1, Ordering::SeqCst);
-        {
-            let controls = lock_or_recover(&self.controls);
-            for ctl in controls.values() {
-                ctl.cancel();
-            }
+        // 排队任务还没进入 run_transfer，取消控制句柄后不会自行更新状态。
+        // 释放旧句柄，避免下次继续时唤醒一个已取消的等待者。
+        let controls = std::mem::take(&mut *lock_or_recover(&self.controls));
+        for ctl in controls.values() {
+            ctl.cancel();
         }
+        let waiting = self.tasks.inspect(|tasks| {
+            tasks
+                .iter()
+                .filter(|t| t.status == TaskStatus::Pending && controls.contains_key(&t.id))
+                .map(|t| t.id)
+                .collect::<Vec<_>>()
+        });
+        for id in waiting {
+            self.tasks.transition(id, TaskStatus::Paused);
+        }
+        lock_or_recover(&self.rate_samples).clear();
         *lock_or_recover(&self.client) = None;
         *lock_or_recover(&self.current_user) = String::new();
         *lock_or_recover(&self.space) = "personal".to_string();
         *lock_or_recover(&self.folder_id) = ROOT_FOLDER_ID.to_string();
         lock_or_recover(&self.path_stack).clear();
-        lock_or_recover(&self.dir_rows).clear();
-        lock_or_recover(&self.visible_rows).clear();
+        self.clear_entries();
+        *lock_or_recover(&self.links) = Vec::new();
+        *lock_or_recover(&self.pending_upload_refresh) = None;
+        *lock_or_recover(&self.last_snapshot) = Vec::new();
+        self.force_publish.store(true, Ordering::SeqCst);
         let _ = self.store.update_config(|cfg| cfg.last_account.clear());
         self.refresh_saved_accounts();
         self.set_ui_state(|ui| {
             ui.set_logged_in(false);
+            ui.set_links(slint::ModelRc::default());
+            ui.set_transfer_list(slint::ModelRc::default());
+            ui.set_active_transfer_list(slint::ModelRc::default());
+            ui.set_transfer_summary(SharedString::default());
+            ui.set_captcha_image(slint::Image::default());
             ui.set_current_page(0);
             ui.set_account_name(SharedString::default());
             ui.set_account_initial(SharedString::from("?"));
-            ui.set_file_list(slint::ModelRc::default());
             ui.set_crumbs(slint::ModelRc::default());
             ui.set_searching(false);
             ui.set_search_keyword(SharedString::default());
@@ -657,6 +734,8 @@ impl Controller {
             ui.set_used_space(SharedString::default());
             ui.set_capacity_ratio(0.0);
             ui.set_login_error(SharedString::default());
+            // 退出时没有新的轮询任务，不能让空二维码停留在“正在获取”。
+            ui.set_qr_mode(false);
             ui.set_qr_status(SharedString::default());
             ui.set_qr_state(SharedString::from("loading"));
             ui.set_qr_image(slint::Image::default());
@@ -713,5 +792,45 @@ pub(super) fn degrade_message(d: &StoreDegrade) -> String {
     match d {
         StoreDegrade::Fallback(dir) => tf("state.config_fallback", &[("dir", &dir.display())]),
         StoreDegrade::Memory => t("state.config_memory").to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_login_cannot_override_a_new_attempt_or_logout() {
+        let live = AtomicU64::new(10);
+        let quick = live.load(Ordering::SeqCst);
+        let qr = live.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(!accept_login(&live, quick));
+        assert!(accept_login(&live, qr));
+        assert!(!accept_login(&live, qr));
+        let password = live.fetch_add(1, Ordering::SeqCst) + 1;
+        live.fetch_add(1, Ordering::SeqCst); // 已退出
+        assert!(!accept_login(&live, password));
+    }
+
+    #[test]
+    fn in_memory_login_uses_new_session_with_or_without_a_saved_account() {
+        let saved = AccountConfig {
+            family_id: "family".into(),
+            token: TokenInfo {
+                session_key: "old".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for seed in [None, Some(saved)] {
+            let token = TokenInfo {
+                session_key: "fresh".into(),
+                ..Default::default()
+            };
+            let account = signed_in_account(seed.clone(), "test".into(), token);
+            assert_eq!(account.username, "test");
+            assert_eq!(account.token.session_key, "fresh");
+            assert_eq!(account.family_id, seed.unwrap_or_default().family_id);
+        }
     }
 }

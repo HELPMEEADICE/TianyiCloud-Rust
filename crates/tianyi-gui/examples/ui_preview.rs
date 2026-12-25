@@ -4,7 +4,7 @@
 //! 因此可以在 CI / 无桌面环境里核对布局：
 //!
 //! ```text
-//! cargo run -p tianyi-app --example ui_preview -- <输出目录>
+//! cargo run -p tianyi-gui --example ui_preview -- <输出目录>
 //! ```
 //!
 //! 渲染的是 `ui/` 下的真实界面与真实组件，只是数据来自本文件里的演示数据。
@@ -12,8 +12,14 @@
 
 #[path = "../src/app.rs"]
 mod app;
+#[allow(dead_code)]
+#[path = "../src/i18n.rs"]
+mod i18n;
 
-use app::{CrumbEntry, DirectLink, FileEntry, MainWindow, Theme, TransferEntry};
+use app::{
+    CrumbEntry, DirectLink, DriveRow, FileEntry, MainWindow, MountTexts, Theme, TransferEntry,
+};
+use i18n::{t, tf, Lang};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter};
 use slint::{ComponentHandle, ModelRc, PhysicalSize, Rgb8Pixel, SharedString, VecModel};
@@ -40,15 +46,15 @@ impl Platform for PreviewPlatform {
 /// 只给"数据源里真实存在"的字段：大小文案和类型文案与正式实现一样由 size/kind 推导，
 /// 避免演示数据和真实渲染路径不一致。
 fn entry(id: &str, name: &str, size: i64, is_dir: bool, modified: &str, kind: &str) -> FileEntry {
-    let kind_text = match kind {
-        "folder" => "文件夹",
-        "office" => "文档",
-        "image" => "图片",
-        "video" => "视频",
-        "archive" => "压缩包",
-        "text" => "文本",
-        _ => "其他",
-    };
+    let kind_text = t(match kind {
+        "folder" => "kind.folder",
+        "office" => "kind.office",
+        "image" => "kind.image",
+        "video" => "kind.video",
+        "archive" => "kind.archive",
+        "text" => "kind.text",
+        _ => "kind.other",
+    });
     let size_text = if is_dir {
         "—".to_string()
     } else if size >= 1024 * 1024 {
@@ -126,9 +132,9 @@ fn demo_transfers() -> Vec<TransferEntry> {
             size_text: "128.4 MB".into(),
             progress: 42.0,
             status: "running".into(),
-            status_text: "传输中".into(),
+            status_text: t("task.running").into(),
             speed: "3.42 MB/s".into(),
-            detail: "54.2 MB / 128.4 MB · 剩余 22 秒".into(),
+            detail: format!("54.2 MB / 128.4 MB · {}", tf("eta.seconds", &[("n", &22)])).into(),
             error: SharedString::default(),
         },
         TransferEntry {
@@ -138,7 +144,7 @@ fn demo_transfers() -> Vec<TransferEntry> {
             size_text: "18.6 MB".into(),
             progress: 100.0,
             status: "completed".into(),
-            status_text: "已完成".into(),
+            status_text: t("task.completed").into(),
             speed: SharedString::default(),
             detail: "18.6 MB / 18.6 MB".into(),
             error: SharedString::default(),
@@ -150,7 +156,7 @@ fn demo_transfers() -> Vec<TransferEntry> {
             size_text: "36.2 KB".into(),
             progress: 61.0,
             status: "paused".into(),
-            status_text: "已暂停".into(),
+            status_text: t("task.paused").into(),
             speed: SharedString::default(),
             detail: "22.1 KB / 36.2 KB".into(),
             error: SharedString::default(),
@@ -162,7 +168,7 @@ fn demo_transfers() -> Vec<TransferEntry> {
             size_text: "1.21 GB".into(),
             progress: 12.0,
             status: "failed".into(),
-            status_text: "失败".into(),
+            status_text: t("task.failed").into(),
             speed: SharedString::default(),
             detail: "148 MB / 1.21 GB".into(),
             error: "网络中断：连接被对端重置".into(),
@@ -283,6 +289,67 @@ fn render_frame(window: &MinimalSoftwareWindow, width: u32, height: u32) {
     slint::platform::update_timers_and_animations();
 }
 
+/// 使用与正式界面相同的本地化文案。这里的盘符和统计值全是测试数据。
+fn demo_mount(ui: &MainWindow) {
+    macro_rules! strings {
+        ($($key:ident),* $(,)?) => {
+            MountTexts { $($key: t(concat!("mount.", stringify!($key))).into(),)* }
+        };
+    }
+    ui.set_mount_texts(strings!(
+        title,
+        section_target,
+        space,
+        space_personal,
+        space_family,
+        mount_point,
+        free_letters,
+        refresh_targets,
+        no_free_letters,
+        section_state,
+        status,
+        read_only,
+        read_only_desc,
+        zero_cache,
+        zero_cache_desc,
+        backend,
+        mount,
+        unmount,
+        open_explorer,
+        section_stats,
+        speed,
+        traffic,
+        requests,
+        errors,
+        cached_dirs,
+        unc,
+        clear_error,
+        winfsp_hint,
+    ));
+    let letters: Vec<SharedString> = ('M'..='Z')
+        .map(|letter| format!("{letter}:").into())
+        .collect();
+    let rows = letters
+        .chunks(6)
+        .map(|chunk| DriveRow {
+            cells: ModelRc::new(VecModel::from(chunk.to_vec())),
+        })
+        .collect::<Vec<_>>();
+    ui.set_mount_letter_rows(ModelRc::new(VecModel::from(rows)));
+    ui.set_mount_point("X:".into());
+    ui.set_mount_point_desc(t("mount.point_desc_win").into());
+    ui.set_mount_point_placeholder(t("mount.point_ph_win").into());
+    ui.set_mount_backend_text(t("mount.backend_ready").into());
+    ui.set_mount_backend_detail("WinFsp".into());
+    ui.set_mount_state_text(t("mount.status_idle").into());
+    ui.set_mount_speed_text("0 B/s".into());
+    ui.set_mount_traffic_text("0 B".into());
+    ui.set_mount_requests_text("0".into());
+    ui.set_mount_errors_text("0".into());
+    ui.set_mount_cached_dirs_text("0".into());
+    ui.set_mount_unc_text(t("mount.value_none").into());
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = std::env::args()
         .nth(1)
@@ -297,21 +364,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }))?;
 
     let ui = MainWindow::new()?;
-    // 打包了语言包之后，Slint 会在首个组件创建时按系统 locale 自动选包（本机 zh-CN 的
-    // 主标签 zh 会命中 zh-Hant），预览图会莫名其妙变成繁体。这里显式钉回索引 0（空串
-    // = 简中原文）。example 是独立 crate，拿不到 `crate::i18n`，只能直接调 slint 的接口。
-    let _ = slint::select_bundled_translation("");
-    // 允许采其它语种的截图：TIANYI_PREVIEW_LANG=en|zh-Hant|ja（有值就覆盖上面的简中）
-    if let Ok(lang) = std::env::var("TIANYI_PREVIEW_LANG") {
-        let _ = slint::select_bundled_translation(&lang);
-    }
+    // 首个组件创建后统一切换 Slint 与 Rust 两端，避免系统语言干扰基线。
+    let lang = match std::env::var("TIANYI_PREVIEW_LANG").as_deref() {
+        Ok("en") => Lang::En,
+        Ok("ja") => Lang::Ja,
+        Ok("zh-Hant") => Lang::ZhHant,
+        _ => Lang::ZhHans,
+    };
+    i18n::apply(lang);
+    demo_mount(&ui);
     ui.show()?;
 
     // ---------------- 静态数据 ----------------
     ui.set_logged_in(true);
     ui.set_account_name(SharedString::from("10000000000@189.cn"));
     ui.set_account_initial(SharedString::from("1"));
-    ui.set_version_text(SharedString::from("0.1.0"));
+    ui.set_version_text(env!("CARGO_PKG_VERSION").into());
+    ui.set_log_dir(r"C:\Users\Administrator\AppData\Local\tianyi-cloud\logs".into());
     ui.set_config_dir(SharedString::from(
         r"C:\Users\Administrator\AppData\Roaming\tianyi-cloud\config",
     ));
@@ -322,24 +391,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_used_space(SharedString::from("1.62 TB"));
     ui.set_capacity_ratio(0.405);
     ui.set_crumbs(ModelRc::new(VecModel::from(vec![
-        crumb("-11", "个人云"),
+        crumb("-11", t("space.personal")),
         crumb("d9", "工作文档"),
         crumb("d1", "2024 年度"),
     ])));
-    ui.set_status_text(SharedString::from("8 个项目"));
+    ui.set_status_text(tf("status.item_count", &[("count", &8)]).into());
     ui.set_sort_key(0);
     ui.set_sort_asc(true);
-    // 传输任务的三处计数与两张列表，全部由 `demo_transfers()` 推导。
-    //
-    // 演示数据也必须自洽，否则基线图上的矛盾数字会被当成真 bug：这里曾经写死
-    // `active_transfers = 3` / `finished_transfers = 1`，「进行中的传输」抽屉却装的是
-    // **全部四条**任务（含已完成与失败），而场景 9 的状态栏文案又另写死一句
-    // 「1 个任务进行中」——同一批基线图上并排出现三个互相矛盾的数字，复查的人只能
-    // 靠记忆区分"哪个是假的"。
-    //
-    // 口径与控制器保持一致（`controller/transfers.rs`：`active_count` = Pending |
-    // Running | Paused，finished = Completed，Failed 既不算进行中也不算已结束）。
-    // 现在改演示数据只需要改 `demo_transfers()` 一处。
+    // 与控制器保持一致，已结束包括完成、取消和失败。
     let is_active = |s: &str| matches!(s, "pending" | "running" | "paused");
     let demo_rows = demo_transfers();
     let active_rows: Vec<TransferEntry> = demo_rows
@@ -348,14 +407,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .cloned()
         .collect();
     let active_count = active_rows.len() as i32;
-    let finished_count = demo_rows
+    let total = demo_rows.len() as i32;
+    let summary = active_rows
         .iter()
-        .filter(|t| t.status.as_str() == "completed")
-        .count() as i32;
+        .map(|row| {
+            format!("{} {}", row.status_text, row.speed)
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    ui.set_transfer_summary(summary.into());
+    ui.set_matched_transfers(total);
     ui.set_transfer_list(ModelRc::new(VecModel::from(demo_rows)));
     ui.set_active_transfer_list(ModelRc::new(VecModel::from(active_rows)));
     ui.set_active_transfers(active_count);
-    ui.set_finished_transfers(finished_count);
+    ui.set_finished_transfers(total - active_count);
 
     // ---------------- 1. 个人云（浅色，含数据） ----------------
     ui.set_current_page(0);
@@ -382,7 +449,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_file_list(ModelRc::new(VecModel::from(Vec::<FileEntry>::new())));
     ui.set_selected_count(0);
     ui.set_list_state(SharedString::from("empty"));
-    ui.set_status_text(SharedString::from("0 个项目"));
+    ui.set_status_text(tf("status.item_count", &[("count", &0)]).into());
     shoot(&ui, &window, &out, "04-cloud-empty", 1180, 760)?;
 
     // ---------------- 5. 空目录（最窄窗口） ----------------
@@ -390,7 +457,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ---------------- 6. 加载态 ----------------
     ui.set_list_state(SharedString::from("loading"));
-    ui.set_status_text(SharedString::from("正在加载目录…"));
+    ui.set_status_text(t("status.loading_dir").into());
     shoot(&ui, &window, &out, "06-cloud-loading", 1180, 760)?;
 
     // ---------------- 7. 错误态 ----------------
@@ -410,6 +477,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ---------------- 9. 传输任务 ----------------
     ui.set_searching(false);
+    ui.set_search_keyword(SharedString::default());
     ui.set_current_page(2);
     // 文案跟随计数（`active_count` 由演示数据算出来）：写死一句文案就会与导航徽章、
     // 页面页脚「进行中 N」各说一套，而那三处本来就该是同一个数。
@@ -423,6 +491,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ---------------- 11. 下载直链（空） ----------------
     ui.set_current_page(3);
+    ui.set_status_text(SharedString::default());
     shoot(&ui, &window, &out, "11-links-empty", 1180, 760)?;
 
     // ---------------- 12. 下载直链（有数据） ----------------
@@ -456,18 +525,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_current_page(0);
     ui.set_list_state(SharedString::from("ready"));
     ui.set_file_list(ModelRc::new(VecModel::from(demo_files())));
-    ui.set_dialog_title(SharedString::from("确认删除 3 个项目"));
-    ui.set_dialog_message(SharedString::from(
-        "确定要删除选中的 3 个项目吗？此操作无法恢复。",
-    ));
-    ui.set_dialog_confirm_text(SharedString::from("删除"));
+    ui.set_dialog_title(tf("dialog.confirm_delete_items_title", &[("count", &3)]).into());
+    ui.set_dialog_message(tf("dialog.delete_items_message", &[("count", &3)]).into());
+    ui.set_dialog_confirm_text(t("dialog.delete_action").into());
     ui.set_dialog_danger(true);
     ui.set_dialog_open(true);
     shoot(&ui, &window, &out, "16-dialog", 1180, 760)?;
     ui.set_dialog_open(false);
 
     // ---------------- 17. Toast 提示 ----------------
-    ui.set_notice_text(SharedString::from("已删除 3 项"));
+    ui.set_notice_text(tf("toast.deleted", &[("count", &3)]).into());
     ui.set_notice_kind(SharedString::from("success"));
     shoot(&ui, &window, &out, "17-toast", 1180, 760)?;
     ui.set_notice_text(SharedString::default());
@@ -498,6 +565,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_login_error(SharedString::default());
     ui.set_show_captcha(false);
     ui.set_qr_mode(true);
+    // 仅编码普通文本，不绑定账号，也无法用于登录。
+    let code = qrcode::QrCode::new("TianyiCloud UI preview")?
+        .render::<image::Rgb<u8>>()
+        .min_dimensions(184, 184)
+        .build();
+    ui.set_qr_image(slint::Image::from_rgb8(
+        slint::SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
+            code.as_raw(),
+            code.width(),
+            code.height(),
+        ),
+    ));
     ui.set_qr_state(SharedString::from("waiting"));
     ui.set_qr_status(SharedString::from("等待扫码…"));
     shoot(&ui, &window, &out, "21-login-qr", 1180, 760)?;
@@ -510,7 +589,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_current_page(0);
     ui.set_list_state(SharedString::from("ready"));
     ui.set_file_list(ModelRc::new(VecModel::from(demo_files())));
-    ui.set_status_text(SharedString::from("8 个项目"));
+    ui.set_status_text(tf("status.item_count", &[("count", &8)]).into());
     ui.set_context_item_id(SharedString::from("f1"));
     ui.set_context_item_name(SharedString::from(
         "2024年度产品规划与季度目标拆解_v3_final.docx",
@@ -595,7 +674,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 按时间排序的入口只有命令栏这个下拉。这张图把它采下来：按钮在搜索框右侧，
     // 浮层贴按钮下方左对齐，三条（名称 / 大小 / 修改时间）右侧显示当前列的方向箭头。
     ui.set_selected_count(0);
-    ui.set_status_text(SharedString::from("8 个项目"));
+    ui.set_status_text(tf("status.item_count", &[("count", &8)]).into());
     ui.set_file_list(ModelRc::new(VecModel::from(demo_files())));
     ui.set_sort_menu_open(true);
     shoot(&ui, &window, &out, "27-cloud-sort-menu", 1180, 760)?;
@@ -607,7 +686,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 156px；同时 `min(1672, 1360) = 1360 ≥ 1300`，四列（名称 / 大小 / 修改时间 / 类型）
     // 全开——这张图同时是"限宽生效"与"限宽没把类型列吃掉"的证据。
     ui.set_selected_count(0);
-    ui.set_status_text(SharedString::from("8 个项目"));
+    ui.set_status_text(tf("status.item_count", &[("count", &8)]).into());
     ui.set_file_list(ModelRc::new(VecModel::from(demo_files())));
     shoot(&ui, &window, &out, "28-cloud-wide-1920", 1920, 1080)?;
 
@@ -618,6 +697,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_account_menu_open(true);
     shoot(&ui, &window, &out, "29-account-menu", 1180, 760)?;
     ui.set_account_menu_open(false);
+
+    // ---------------- 30. 家庭云 ----------------
+    ui.set_current_page(1);
+    ui.set_crumbs(ModelRc::new(VecModel::from(vec![crumb(
+        "family",
+        t("space.family"),
+    )])));
+    let family = vec![
+        entry("d3", "旅行相册", 0, true, "2024/05/02 12:11", "folder"),
+        entry("d4", "共享文档", 0, true, "2024/04/24 10:12", "folder"),
+        entry(
+            "f7",
+            "春日合影.jpg",
+            2_774_122,
+            false,
+            "2024/04/09 13:30",
+            "image",
+        ),
+    ];
+    ui.set_status_text(tf("status.item_count", &[("count", &family.len())]).into());
+    ui.set_file_list(ModelRc::new(VecModel::from(family)));
+    shoot(&ui, &window, &out, "30-family", 1180, 760)?;
+
+    // ---------------- 31–33. 云盘挂载，空闲、后端缺失和已挂载 ----------------
+    ui.set_current_page(5);
+    ui.set_status_text(SharedString::default());
+    shoot(&ui, &window, &out, "31-mount-idle", 1180, 760)?;
+    ui.set_mount_backend_ok(false);
+    ui.set_mount_backend_text(t("mount.backend_missing").into());
+    shoot(&ui, &window, &out, "32-mount-missing", 900, 620)?;
+    ui.set_mount_backend_ok(true);
+    ui.set_mount_backend_text(t("mount.backend_ready").into());
+    ui.set_mount_active(true);
+    ui.set_mount_state_text(tf("mount.status_mounted", &[("point", &"X:")]).into());
+    ui.set_mount_speed_text("12.4 MB/s".into());
+    ui.set_mount_traffic_text("645.2 MB".into());
+    ui.set_mount_requests_text("184".into());
+    ui.set_mount_cached_dirs_text("12".into());
+    ui.set_mount_unc_text(r"\\TianyiCloud\Personal".into());
+    ui.global::<Theme>().set_dark(true);
+    shoot(&ui, &window, &out, "33-mount-active-dark", 1920, 1080)?;
+
+    // ---------------- 34–35. 深色窄窗，登录与有数据的直链页 ----------------
+    ui.set_current_page(3);
+    shoot(&ui, &window, &out, "34-links-dark", 900, 620)?;
+    ui.set_logged_in(false);
+    shoot(&ui, &window, &out, "35-login-dark", 900, 620)?;
 
     Ok(())
 }

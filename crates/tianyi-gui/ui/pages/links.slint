@@ -8,7 +8,7 @@ import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme/tokens.slint";
 import { Icon, IconName } from "../theme/icons.slint";
 import { FluentButton } from "../components/button.slint";
-import { FluentIconButton } from "../components/icon-button.slint";
+import { PageHeader } from "../components/settings-section.slint";
 import { FluentEmptyState } from "../components/state-view.slint";
 import { TooltipState } from "../types.slint";
 
@@ -18,6 +18,7 @@ export struct DirectLink {
 }
 
 export component LinksPage inherits Rectangle {
+    in-out property <length> scroll-y: 0px;
     in property <[DirectLink]> links: [];
     in property <string> status-text: "";
 
@@ -26,68 +27,41 @@ export component LinksPage inherits Rectangle {
     callback open-link(string);
     /// 把列表里的全部直链按行拼起来复制到剪贴板
     callback copy-all-links();
+    callback go-back();
     callback go-personal();
     callback clear-links();
 
+    private property <length> margin: Math.max(Theme.space-5, (root.width - Theme.content-max-width) / 2);
     background: Theme.window-bg;
 
     VerticalLayout {
-        padding-left: Theme.space-4;
-        padding-right: Theme.space-4;
-        padding-top: Theme.space-3;
+        padding-left: root.margin;
+        padding-right: root.margin;
+        padding-top: Theme.space-4;
         padding-bottom: Theme.space-2;
-        spacing: Theme.space-2;
+        spacing: Theme.space-3;
 
-        HorizontalLayout {
-            height: Theme.header-height;
-            spacing: Theme.space-3;
-            cross-axis-alignment: center;
-
-            Text {
-                text: @tr("下载直链");
-                font-family: Theme.font-family;
-                font-size: Theme.font-subtitle;
-                font-weight: Theme.weight-semibold;
-                color: Theme.text-primary;
-                vertical-alignment: center;
-            }
-
-            Text {
-                text: @tr("从云盘文件解析出的下载直链，可复制到浏览器或下载工具使用");
-                font-family: Theme.font-family;
-                font-size: Theme.font-caption;
-                color: Theme.text-tertiary;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-                overflow: elide;
-            }
-
-            FluentButton {
-                text: @tr("复制全部");
-                icon: IconName.copy;
-                subtle: true;
-                enabled: root.links.length > 0;
-                clicked => {
-                    root.copy-all-links();
-                }
-            }
-
-            FluentButton {
-                text: @tr("清理列表");
-                subtle: true;
-                enabled: root.links.length > 0;
-                clicked => {
-                    root.clear-links();
-                }
-            }
+        PageHeader {
+            title: @tr("下载直链");
+            summary: @tr("从云盘文件解析出的下载直链，可复制到浏览器或下载工具使用");
 
             FluentButton {
                 text: @tr("返回云盘");
                 icon: IconName.back;
                 subtle: true;
-                clicked => {
-                    root.go-personal();
-                }
+                clicked => { root.go-back(); }
+            }
+            if root.links.length > 0: FluentButton {
+                text: @tr("清理列表");
+                icon: IconName.delete;
+                subtle: true;
+                clicked => { root.clear-links(); }
+            }
+            if root.links.length > 0: FluentButton {
+                text: @tr("复制全部");
+                icon: IconName.copy;
+                accent: true;
+                clicked => { root.copy-all-links(); }
             }
         }
 
@@ -96,7 +70,7 @@ export component LinksPage inherits Rectangle {
             alignment: center;
 
             Rectangle {
-                width: Math.min(parent.width, Theme.content-max-width);
+                width: parent.width;
                 vertical-stretch: 1;
                 border-radius: Theme.radius-card;
                 background: Theme.card-bg;
@@ -105,6 +79,7 @@ export component LinksPage inherits Rectangle {
                 clip: true;
 
                 ListView {
+                    viewport-y <=> root.scroll-y;
                     x: 0;
                     y: 0;
                     width: parent.width;
@@ -118,8 +93,16 @@ export component LinksPage inherits Rectangle {
                     }
 
                     for item in root.links : Rectangle {
-                        height: 56px;
+                        height: 72px;
                         background: link-ta.has-hover ? Theme.hover-bg : transparent;
+
+                        Rectangle {
+                            x: Theme.space-4;
+                            y: parent.height - 1px;
+                            width: parent.width - Theme.space-7;
+                            height: 1px;
+                            background: Theme.divider;
+                        }
 
                         link-ta := TouchArea {
                             mouse-cursor: pointer;
@@ -132,36 +115,36 @@ export component LinksPage inherits Rectangle {
                             }
 
                             HorizontalLayout {
-                                padding-left: Theme.space-3;
-                                padding-right: Theme.space-2;
+                                padding-left: Theme.space-4;
+                                padding-right: Theme.space-4;
                                 spacing: Theme.space-3;
                                 cross-axis-alignment: center;
 
                                 Rectangle {
-                                    width: 28px;
-                                    height: 28px;
+                                    width: 36px;
+                                    height: 36px;
                                     horizontal-stretch: 0;
-                                    border-radius: 8px;
+                                    border-radius: Theme.radius-card;
                                     background: Theme.accent-soft;
 
                                     Icon {
                                         x: (parent.width - self.width) / 2;
                                         y: (parent.height - self.height) / 2;
                                         name: IconName.link;
-                                        size: Theme.icon-sm;
+                                        size: Theme.icon-md;
                                         icon-color: Theme.accent;
                                     }
                                 }
 
                                 VerticalLayout {
                                     horizontal-stretch: 1;
-                                    spacing: 2px;
+                                    spacing: Theme.space-1;
                                     alignment: center;
 
                                     Text {
                                         text: item.name;
                                         font-family: Theme.font-family;
-                                        font-size: Theme.font-body;
+                                        font-size: Theme.font-body-large;
                                         font-weight: Theme.weight-semibold;
                                         color: Theme.text-primary;
                                         overflow: elide;
@@ -170,15 +153,20 @@ export component LinksPage inherits Rectangle {
                                     Text {
                                         text: item.url;
                                         font-family: Theme.mono-font-family;
-                                        font-size: Theme.font-caption;
-                                        color: Theme.text-tertiary;
+                                        font-size: Theme.font-small;
+                                        color: Theme.text-secondary;
                                         overflow: elide;
                                     }
                                 }
 
-                                FluentIconButton {
+                                FluentButton {
+                                    text: @tr("打开");
+                                    subtle: true;
+                                    clicked => { root.open-link(item.url); }
+                                }
+                                FluentButton {
                                     icon: IconName.copy;
-                                    tooltip: @tr("复制直链");
+                                    text: @tr("复制直链");
                                     clicked => {
                                         root.copy-link(item.url);
                                     }
@@ -211,11 +199,18 @@ export component LinksPage inherits Rectangle {
             Text {
                 text: root.status-text;
                 font-family: Theme.font-family;
-                font-size: Theme.font-caption;
-                color: Theme.text-tertiary;
+                font-size: Theme.font-small;
+                color: Theme.text-secondary;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
                 overflow: elide;
+            }
+            if root.links.length > 0: Text {
+                text: @tr("共 {0} 个项目", root.links.length);
+                font-family: Theme.font-family;
+                font-size: Theme.font-small;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
             }
         }
     }

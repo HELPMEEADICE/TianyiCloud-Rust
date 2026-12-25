@@ -17,7 +17,7 @@ import { FluentButton } from "../components/button.slint";
 import { FluentSegmented } from "../components/segmented.slint";
 import { FluentSwitch } from "../components/switch.slint";
 import { FluentTextField } from "../components/text-field.slint";
-import { SettingsDivider, SettingsRow, SettingsSection } from "../components/settings-section.slint";
+import { PageHeader, SettingsDivider, SettingsRow, SettingsSection } from "../components/settings-section.slint";
 
 /// 盘符栅格的一行：每行最多 6 个盘符（列数由控制器的 letter_rows 决定）。
 ///
@@ -87,7 +87,34 @@ component ValueRow inherits SettingsRow {
     }
 }
 
+/// 每秒更新的值在固定网格内变化，避免宽度跳动推挤相邻指标。
+component MountMetric inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+
+    spacing: Theme.space-1;
+    padding-top: Theme.space-2;
+    padding-bottom: Theme.space-2;
+    horizontal-stretch: 1;
+    Text {
+        text: root.label;
+        font-family: Theme.font-family;
+        font-size: Theme.font-small;
+        color: Theme.text-secondary;
+        overflow: elide;
+    }
+    Text {
+        text: root.value;
+        font-family: Theme.mono-font-family;
+        font-size: Theme.font-body-large;
+        font-weight: Theme.weight-semibold;
+        color: Theme.text-primary;
+        overflow: elide;
+    }
+}
+
 export component MountPage inherits Rectangle {
+    in-out property <length> scroll-y: 0px;
     // ==================== 文案（控制器按语种填充） ====================
     in property <MountTexts> texts;
     /// 挂载点的说明与占位：两平台文案不同（盘符 / 绝对目录），由控制器挑好推来
@@ -147,22 +174,38 @@ export component MountPage inherits Rectangle {
         padding-bottom: Theme.space-2;
         spacing: Theme.space-2;
 
-        // ---------------- 页面标题 ----------------
+        // 对齐设置列，避免宽屏时页眉脱离内容。
         HorizontalLayout {
-            height: Theme.header-height;
-            cross-axis-alignment: center;
+            alignment: center;
+            PageHeader {
+                width: Math.min(root.width - Theme.space-8, Theme.settings-max-width);
+                title: root.texts.title;
 
-            Text {
-                text: root.texts.title;
-                font-family: Theme.font-family;
-                font-size: Theme.font-subtitle;
-                font-weight: Theme.weight-semibold;
-                color: Theme.text-primary;
-                vertical-alignment: center;
+                if root.state-text != "": HorizontalLayout {
+                    horizontal-stretch: 0;
+                    alignment: end;
+                    spacing: Theme.space-2;
+                    cross-axis-alignment: center;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: root.busy ? Theme.accent : root.active ? Theme.success : Theme.text-tertiary;
+                    }
+                    Text {
+                        text: root.texts.status + " · " + root.state-text;
+                        color: root.active && !root.busy ? Theme.success : Theme.text-secondary;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-body;
+                        max-width: 320px;
+                        overflow: elide;
+                    }
+                }
             }
         }
 
         ScrollView {
+            viewport-y <=> root.scroll-y;
             vertical-stretch: 1;
 
             HorizontalLayout {
@@ -181,6 +224,7 @@ export component MountPage inherits Rectangle {
                     // ---- 挂载位置 ----
                     target-card := SettingsSection {
                         title: root.texts.section_target;
+                        icon: IconName.folder-open;
 
                         SettingsRow {
                             label: root.texts.space;
@@ -265,16 +309,17 @@ export component MountPage inherits Rectangle {
                             }
 
                             letter-grid := VerticalLayout {
-                                spacing: Theme.space-1;
+                                spacing: Theme.space-2;
+                                padding-bottom: Theme.space-1;
 
                                 for row in root.letter-rows : HorizontalLayout {
-                                    spacing: Theme.space-1;
+                                    spacing: Theme.space-2;
+                                    alignment: start;
 
                                     for cell in row.cells : FluentButton {
                                         text: cell;
-                                        min-w: 56px;
+                                        width: 68px;
                                         accent: root.mount-point == cell;
-                                        subtle: root.mount-point != cell;
                                         enabled: !root.busy && !root.active;
                                         clicked => {
                                             root.mount-point = cell;
@@ -335,38 +380,52 @@ export component MountPage inherits Rectangle {
                     // ---- 挂载状态 ----
                     state-card := SettingsSection {
                         title: root.texts.section_state;
+                        icon: IconName.storage;
 
-                        SettingsRow {
-                            label: root.texts.status;
+                        mount-actions := HorizontalLayout {
+                            padding-top: Theme.space-2;
+                            padding-bottom: Theme.space-2;
+                            spacing: Theme.space-2;
+                            alignment: start;
+                            cross-axis-alignment: center;
 
-                            HorizontalLayout {
-                                spacing: Theme.space-1;
-                                cross-axis-alignment: center;
-
-                                // 状态灯：绿 = 已挂载、强调色 = 在途、灰 = 未挂载
-                                Rectangle {
-                                    width: 8px;
-                                    height: 8px;
-                                    border-radius: 4px;
-                                    background: root.active ? Theme.success
-                                        : root.busy ? Theme.accent
-                                        : Theme.text-tertiary;
+                            FluentButton {
+                                text: root.texts.mount;
+                                icon: IconName.cloud;
+                                accent: !root.active;
+                                min-w: 96px;
+                                busy: root.mounting;
+                                // 后端缺失时挂载按钮禁用（旁边就是安装指引）
+                                enabled: !root.busy && !root.active && root.backend-ok && root.mount-point != "";
+                                clicked => {
+                                    root.mount-requested();
                                 }
+                            }
 
-                                Text {
-                                    text: root.state-text;
-                                    font-family: Theme.font-family;
-                                    font-size: Theme.font-small;
-                                    color: Theme.text-secondary;
-                                    vertical-alignment: center;
-                                    max-width: 320px;
-                                    overflow: elide;
+                            FluentButton {
+                                text: root.texts.unmount;
+                                icon: IconName.cloud-off;
+                                danger: true;
+                                busy: root.unmounting;
+                                enabled: root.active && !root.busy;
+                                clicked => {
+                                    root.unmount-requested();
+                                }
+                            }
+
+                            FluentButton {
+                                text: root.texts.open_explorer;
+                                icon: IconName.folder-open;
+                                accent: root.active;
+                                // 只有挂载成功之后才可用：未挂载时点它只会打开一个不存在的盘
+                                enabled: root.active && !root.busy;
+                                clicked => {
+                                    root.open-mount-point();
                                 }
                             }
                         }
 
-                        SettingsDivider {
-                        }
+                        SettingsDivider {}
 
                         // 只读与零缓存都是**关不掉的**状态：用禁用的开关显示真实值，
                         // 比写一行"只读：是"更难说谎 —— 开关的 checked 绑的是真正的布尔量。
@@ -410,49 +469,6 @@ export component MountPage inherits Rectangle {
                             }
                         }
 
-                        SettingsDivider {
-                        }
-
-                        mount-actions := HorizontalLayout {
-                            padding-top: Theme.space-1;
-                            spacing: Theme.space-2;
-                            alignment: start;
-                            cross-axis-alignment: center;
-
-                            FluentButton {
-                                text: root.texts.mount;
-                                icon: IconName.cloud;
-                                accent: true;
-                                min-w: 96px;
-                                busy: root.mounting;
-                                // 后端缺失时挂载按钮禁用（旁边就是安装指引）
-                                enabled: !root.busy && !root.active && root.backend-ok && root.mount-point != "";
-                                clicked => {
-                                    root.mount-requested();
-                                }
-                            }
-
-                            FluentButton {
-                                text: root.texts.unmount;
-                                icon: IconName.cloud-off;
-                                danger: true;
-                                busy: root.unmounting;
-                                enabled: root.active && !root.busy;
-                                clicked => {
-                                    root.unmount-requested();
-                                }
-                            }
-
-                            FluentButton {
-                                text: root.texts.open_explorer;
-                                icon: IconName.folder-open;
-                                // 只有挂载成功之后才可用：未挂载时点它只会打开一个不存在的盘
-                                enabled: root.active && !root.busy;
-                                clicked => {
-                                    root.open-mount-point();
-                                }
-                            }
-                        }
                     }
 
                     // ---- 错误：挂载/卸载失败、挂载期 last_error ----
@@ -501,47 +517,36 @@ export component MountPage inherits Rectangle {
                     // ---- 运行信息 ----
                     SettingsSection {
                         title: root.texts.section_stats;
+                        icon: IconName.transfer;
 
-                        ValueRow {
-                            label: root.texts.speed;
-                            value: root.speed-text;
+                        HorizontalLayout {
+                            spacing: Theme.space-4;
+                            MountMetric {
+                                label: root.texts.speed;
+                                value: root.speed-text;
+                            }
+                            MountMetric {
+                                label: root.texts.traffic;
+                                value: root.traffic-text;
+                            }
                         }
-
-                        SettingsDivider {
+                        SettingsDivider {}
+                        HorizontalLayout {
+                            spacing: Theme.space-4;
+                            MountMetric {
+                                label: root.texts.requests;
+                                value: root.requests-text;
+                            }
+                            MountMetric {
+                                label: root.texts.errors;
+                                value: root.errors-text;
+                            }
+                            MountMetric {
+                                label: root.texts.cached_dirs;
+                                value: root.cached-dirs-text;
+                            }
                         }
-
-                        ValueRow {
-                            label: root.texts.traffic;
-                            value: root.traffic-text;
-                        }
-
-                        SettingsDivider {
-                        }
-
-                        ValueRow {
-                            label: root.texts.requests;
-                            value: root.requests-text;
-                        }
-
-                        SettingsDivider {
-                        }
-
-                        ValueRow {
-                            label: root.texts.errors;
-                            value: root.errors-text;
-                        }
-
-                        SettingsDivider {
-                        }
-
-                        ValueRow {
-                            label: root.texts.cached_dirs;
-                            value: root.cached-dirs-text;
-                        }
-
-                        SettingsDivider {
-                        }
-
+                        SettingsDivider {}
                         ValueRow {
                             label: root.texts.unc;
                             value: root.unc-text;

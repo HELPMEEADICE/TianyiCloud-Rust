@@ -20,7 +20,7 @@ import { FluentButton } from "../components/button.slint";
 import { FluentIconButton } from "../components/icon-button.slint";
 import { FluentSegmented } from "../components/segmented.slint";
 import { FluentSwitch } from "../components/switch.slint";
-import { SettingsSection, SettingsRow, SettingsDivider } from "../components/settings-section.slint";
+import { PageHeader, SettingsSection, SettingsRow, SettingsDivider } from "../components/settings-section.slint";
 
 // 只读路径行：等宽字体 + 省略 + 悬停显示完整路径 + 复制按钮 + 可选的同行操作按钮
 //
@@ -57,18 +57,20 @@ component PathRow inherits HorizontalLayout {
         // 形成绑定环（width → layoutinfo-h → width）。
         path-box := Rectangle {
             height: 24px;
+            preferred-width: 500px;
             max-width: 520px;
-            background: transparent;
+            background: Theme.layer-bg;
+            border-radius: Theme.radius-control;
 
             Text {
-                x: 0;
+                x: Theme.space-2;
                 y: 0;
-                width: parent.width;
+                width: parent.width - Theme.space-4;
                 height: parent.height;
                 text: root.value;
                 font-family: Theme.mono-font-family;
                 font-size: Theme.font-caption;
-                color: Theme.text-tertiary;
+                color: Theme.text-secondary;
                 vertical-alignment: center;
                 overflow: elide;
             }
@@ -143,7 +145,7 @@ component ThreadStepper inherits HorizontalLayout {
 
     FluentButton {
         text: "−";
-        subtle: true;
+        min-w: Theme.control-height;
         enabled: root.count > 1;
         clicked => {
             root.step(-1);
@@ -152,7 +154,8 @@ component ThreadStepper inherits HorizontalLayout {
 
     Text {
         text: root.value;
-        min-width: 16px;
+        min-width: 20px;
+        font-weight: Theme.weight-semibold;
         horizontal-alignment: center;
         font-family: Theme.font-family;
         font-size: Theme.font-small;
@@ -162,7 +165,7 @@ component ThreadStepper inherits HorizontalLayout {
 
     FluentButton {
         text: "+";
-        subtle: true;
+        min-w: Theme.control-height;
         enabled: root.count < 8;
         clicked => {
             root.step(1);
@@ -171,6 +174,7 @@ component ThreadStepper inherits HorizontalLayout {
 }
 
 export component SettingsPage inherits Rectangle {
+    in-out property <length> scroll-y: 0px;
     in property <string> account-name: "";
     /// 0 = 跟随系统，1 = 浅色，2 = 深色
     in-out property <int> theme-index: 0;
@@ -217,23 +221,18 @@ export component SettingsPage inherits Rectangle {
         padding-bottom: Theme.space-2;
         spacing: Theme.space-2;
 
-        // ---------------- 页面标题 ----------------
+        // 对齐设置列，避免宽屏时页眉脱离内容。
         HorizontalLayout {
-            height: Theme.header-height;
-            cross-axis-alignment: center;
-
-            Text {
-                text: @tr("设置");
-                font-family: Theme.font-family;
-                font-size: Theme.font-subtitle;
-                font-weight: Theme.weight-semibold;
-                color: Theme.text-primary;
-                vertical-alignment: center;
+            alignment: center;
+            PageHeader {
+                width: Math.min(root.width - Theme.space-8, Theme.settings-max-width);
+                title: @tr("设置");
             }
         }
 
-        // ---------------- 内容（单列居中，最大宽度 880px） ----------------
         ScrollView {
+            viewport-y <=> root.scroll-y;
+            changed viewport-y => { TooltipState.visible = false; }
             vertical-stretch: 1;
 
             HorizontalLayout {
@@ -269,6 +268,7 @@ export component SettingsPage inherits Rectangle {
                     // ---- 外观 ----
                     SettingsSection {
                         title: @tr("外观");
+                        icon: Theme.dark ? IconName.dark : IconName.light;
                         description: @tr("“跟随系统”会读取操作系统的浅色/深色偏好，系统切换时自动同步");
 
                         SettingsRow {
@@ -333,6 +333,7 @@ export component SettingsPage inherits Rectangle {
                     // ---- 传输 ----
                     SettingsSection {
                         title: @tr("传输");
+                        icon: IconName.transfer;
                         description: @tr("下载目录与并发设置来源于本地配置文件");
 
                         PathRow {
@@ -433,6 +434,7 @@ export component SettingsPage inherits Rectangle {
                     // ---- 账号 ----
                     SettingsSection {
                         title: @tr("账号");
+                        icon: IconName.account;
 
                         SettingsRow {
                             label: @tr("当前账号");
@@ -468,6 +470,7 @@ export component SettingsPage inherits Rectangle {
                     // ---- 关于 ----
                     SettingsSection {
                         title: @tr("关于");
+                        icon: IconName.info;
 
                         SettingsRow {
                             label: @tr("版本");

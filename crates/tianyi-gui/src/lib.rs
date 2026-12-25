@@ -101,6 +101,8 @@ fn close_overlays_on_focus_loss(ui: &MainWindow) {
     ui.set_account_menu_open(false);
     ui.set_context_open(false);
     ui.set_sort_menu_open(false);
+    ui.set_path_menu_open(false);
+    ui.set_transfer_panel_open(false);
 }
 
 /// 注册 winit 窗口事件钩子：系统拖拽文件进入（上传）、键盘/鼠标模式、失焦收浮层

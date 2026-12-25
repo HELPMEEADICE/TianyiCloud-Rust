@@ -1,16 +1,56 @@
-// 设置页版式原语
+// 辅助页共用的页眉、设置卡片与信息行
 //
 // SettingsSection：分组卡片（标题 + 说明 + 子项）
 // SettingsRow：一行设置项（左侧名称/说明，右侧控件），高度与分隔线节奏统一
 //
-// 这两个组件只在设置页使用，但抽出来是为了让“标题—说明—控件”的对齐规则
-// 只有一处实现：任何新增设置项都必须复用它们，不允许再手写一遍间距。
+// 设置和挂载页共用设置项与分组版式，其余辅助页只使用 PageHeader。
 
 import { Theme } from "../theme/tokens.slint";
+import { Icon, IconName } from "../theme/icons.slint";
+
+/// 操作区使用内容首选宽度。标题和摘要共用其余空间，窄屏不挤掉操作。
+export component PageHeader inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> summary: "";
+
+    height: root.summary == "" ? Theme.header-height : 56px;
+    spacing: Theme.space-2;
+    cross-axis-alignment: center;
+
+    VerticalLayout {
+        alignment: center;
+        spacing: Theme.space-05;
+        horizontal-stretch: 1;
+        Text {
+            text: root.title;
+            font-family: Theme.font-family;
+            font-size: Theme.font-title-large;
+            font-weight: Theme.weight-semibold;
+            color: Theme.text-primary;
+            overflow: elide;
+        }
+        if root.summary != "": Text {
+            text: root.summary;
+            font-family: Theme.font-family;
+            font-size: Theme.font-small;
+            color: Theme.text-secondary;
+            overflow: elide;
+        }
+    }
+
+    @children
+}
+
+/// 行间分隔线（与 SettingsRow 的高/边距配合）
+export component SettingsDivider inherits Rectangle {
+    height: 1px;
+    background: Theme.divider;
+}
 
 /// 分组卡片
 export component SettingsSection inherits Rectangle {
     in property <string> title: "";
+    in property <IconName> icon: IconName.none;
     in property <string> description: "";
 
     border-radius: Theme.radius-card;
@@ -19,31 +59,44 @@ export component SettingsSection inherits Rectangle {
     border-color: Theme.stroke;
 
     VerticalLayout {
-        padding: Theme.space-4;
+        padding-left: Theme.space-4;
+        padding-right: Theme.space-4;
+        padding-top: Theme.space-3;
+        padding-bottom: Theme.space-2;
         spacing: Theme.space-1;
 
-        Text {
-            text: root.title;
-            font-family: Theme.font-family;
-            font-size: Theme.font-body-large;
-            font-weight: Theme.weight-semibold;
-            color: Theme.text-primary;
+        HorizontalLayout {
+            spacing: Theme.space-3;
+            cross-axis-alignment: center;
+            padding-bottom: Theme.space-2;
+
+            Icon {
+                name: root.icon;
+                size: Theme.icon-md;
+                icon-color: Theme.accent;
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: Theme.space-05;
+                alignment: center;
+                Text {
+                    text: root.title;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-subtitle;
+                    font-weight: Theme.weight-semibold;
+                    color: Theme.text-primary;
+                }
+                if root.description != "": Text {
+                    text: root.description;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-small;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+            }
         }
 
-        if root.description != "": Text {
-            text: root.description;
-            font-family: Theme.font-family;
-            font-size: Theme.font-small;
-            color: Theme.text-tertiary;
-            wrap: word-wrap;
-        }
-
-        Rectangle {
-            height: Theme.space-2;
-            width: 1px;
-            background: transparent;
-        }
-
+        SettingsDivider {}
         @children
     }
 }
@@ -59,7 +112,7 @@ export component SettingsRow inherits HorizontalLayout {
 
     alignment: space-between;
     spacing: Theme.space-4;
-    min-height: 48px;
+    min-height: 46px;
     padding-top: Theme.space-1;
     padding-bottom: Theme.space-1;
     cross-axis-alignment: center;
@@ -82,16 +135,10 @@ export component SettingsRow inherits HorizontalLayout {
             text: root.description;
             font-family: Theme.font-family;
             font-size: Theme.font-small;
-            color: Theme.text-tertiary;
+            color: Theme.text-secondary;
             wrap: word-wrap;
         }
     }
 
     @children
-}
-
-/// 行间分隔线（与 SettingsRow 的高/边距配合）
-export component SettingsDivider inherits Rectangle {
-    height: 1px;
-    background: Theme.divider;
 }

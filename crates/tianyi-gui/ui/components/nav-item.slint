@@ -46,12 +46,12 @@ export component FluentNavItem inherits Rectangle {
     property <length> badge-w: root.badge-tier == 3 ? 34px : root.badge-tier == 2 ? 26px : 18px;
 
     height: Theme.nav-item-height;
-    border-radius: Theme.radius-control;
+    border-radius: 6px;
     opacity: root.enabled ? 1.0 : 0.4;
 
     background: touch.pressed ? Theme.pressed-bg
         : touch.has-hover && root.enabled ? Theme.hover-bg
-        : root.selected ? Theme.accent-soft
+        : root.selected ? Theme.navigation-active
         : transparent;
 
     animate background {
@@ -62,9 +62,9 @@ export component FluentNavItem inherits Rectangle {
     // 左侧选中指示条（Fluent 2 的 NavigationView 指示器，完整位于组件内）
     Rectangle {
         x: 0;
-        y: (root.height - 16px) / 2;
+        y: (root.height - 20px) / 2;
         width: 3px;
-        height: 16px;
+        height: 20px;
         border-radius: 1.5px;
         background: Theme.accent;
         opacity: root.selected ? 1.0 : 0.0;
@@ -83,7 +83,7 @@ export component FluentNavItem inherits Rectangle {
         name: root.icon;
         filled: root.selected;
         size: Theme.icon-md;
-        icon-color: root.selected ? Theme.accent : Theme.text-primary;
+        icon-color: root.selected ? Theme.accent : Theme.text-secondary;
         disabled: !root.enabled;
     }
 
@@ -127,7 +127,7 @@ export component FluentNavItem inherits Rectangle {
         width: root.badge-w;
         height: 18px;
         border-radius: 9px;
-        background: root.selected ? Theme.accent : Theme.control-bg-pressed;
+        background: root.selected ? Theme.accent : Theme.card-bg;
         opacity: Theme.reduce-motion ? 1.0 : self.enter-fade;
 
         animate opacity {

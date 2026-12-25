@@ -5,8 +5,8 @@
 
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme/tokens.slint";
-import { Icon, IconName } from "../theme/icons.slint";
-import { FluentIconButton } from "../components/icon-button.slint";
+import { IconName } from "../theme/icons.slint";
+import { PageHeader } from "../components/settings-section.slint";
 import { FluentButton } from "../components/button.slint";
 import { FluentSegmented } from "../components/segmented.slint";
 import { TransferRow } from "../components/transfer-row.slint";
@@ -14,11 +14,11 @@ import { FluentEmptyState } from "../components/state-view.slint";
 import { TransferEntry, TooltipState } from "../types.slint";
 
 export component TransfersPage inherits Rectangle {
+    in-out property <length> scroll-y: 0px;
     in property <[TransferEntry]> rows: [];
     in-out property <int> filter: 0;
     in property <string> status-text: "";
     in property <int> matched-count: 0;
-    private property <bool> compact: root.width < 980px;
     in property <int> active-count: 0;
     in property <int> finished-count: 0;
 
@@ -32,32 +32,39 @@ export component TransfersPage inherits Rectangle {
     callback clear-finished();
     callback open-download-dir();
 
+    private property <length> margin: Math.max(Theme.space-5, (root.width - Theme.content-max-width) / 2);
     background: Theme.window-bg;
 
     VerticalLayout {
-        padding-left: Theme.space-4;
-        padding-right: Theme.space-4;
-        padding-top: Theme.space-3;
+        padding-left: root.margin;
+        padding-right: root.margin;
+        padding-top: Theme.space-4;
         padding-bottom: Theme.space-2;
-        spacing: Theme.space-2;
+        spacing: Theme.space-3;
 
-        // ---------------- 标题栏 ----------------
+        PageHeader {
+            title: @tr("传输任务");
+            summary: @tr("进行中 {0} · 已结束 {1}", root.active-count, root.finished-count);
+
+            FluentButton {
+                text: @tr("清理已结束任务");
+                icon: IconName.delete;
+                subtle: true;
+                enabled: root.finished-count > 0;
+                clicked => { root.clear-finished(); }
+            }
+            FluentButton {
+                text: @tr("打开下载目录");
+                icon: IconName.folder-open;
+                clicked => { root.open-download-dir(); }
+            }
+        }
+
         HorizontalLayout {
-            height: Theme.header-height;
             spacing: Theme.space-3;
             cross-axis-alignment: center;
-
-            Text {
-                text: @tr("传输任务");
-                font-family: Theme.font-family;
-                font-size: Theme.font-subtitle;
-                font-weight: Theme.weight-semibold;
-                color: Theme.text-primary;
-                vertical-alignment: center;
-            }
-
             FluentSegmented {
-                width: 420px;
+                width: 480px;
                 items: [@tr("全部"), @tr("进行中"), @tr("已完成"), @tr("失败/取消")];
                 current: root.filter;
                 changed(idx) => {
@@ -65,42 +72,16 @@ export component TransfersPage inherits Rectangle {
                     root.filter-changed(idx);
                 }
             }
-
-            Rectangle {
+            Text {
+                text: root.matched-count > root.rows.length
+                    ? @tr("显示最近 {0} 条，共 {1} 条", root.rows.length, root.matched-count)
+                    : @tr("共 {0} 个项目", root.rows.length);
+                font-family: Theme.font-family;
+                font-size: Theme.font-small;
+                color: Theme.text-secondary;
                 horizontal-stretch: 1;
-                height: 1px;
-                background: transparent;
-            }
-
-            if !root.compact: FluentButton {
-                text: @tr("打开下载目录");
-                icon: IconName.folder-open;
-                subtle: true;
-                clicked => {
-                    root.open-download-dir();
-                }
-            }
-
-            if !root.compact: FluentButton {
-                text: @tr("清理已结束任务");
-                icon: IconName.delete;
-                subtle: true;
-                enabled: root.finished-count > 0;
-                clicked => {
-                    root.clear-finished();
-                }
-            }
-
-            if root.compact: FluentIconButton {
-                icon: IconName.folder-open;
-                tooltip: @tr("打开下载目录");
-                clicked => { root.open-download-dir(); }
-            }
-            if root.compact: FluentIconButton {
-                icon: IconName.delete;
-                tooltip: @tr("清理已结束任务");
-                enabled: root.finished-count > 0;
-                clicked => { root.clear-finished(); }
+                horizontal-alignment: right;
+                overflow: elide;
             }
         }
 
@@ -110,15 +91,16 @@ export component TransfersPage inherits Rectangle {
             alignment: center;
 
             Rectangle {
-                width: Math.min(parent.width, Theme.content-max-width);
+                width: parent.width;
                 vertical-stretch: 1;
                 border-radius: Theme.radius-card;
-                background: Theme.layer-bg;
+                background: Theme.card-bg;
                 border-width: 1px;
                 border-color: Theme.stroke;
                 clip: true;
 
                 ListView {
+                    viewport-y <=> root.scroll-y;
                     x: 0;
                     y: 0;
                     width: parent.width;
@@ -173,31 +155,14 @@ export component TransfersPage inherits Rectangle {
             }
         }
 
-        // ---------------- 状态栏 ----------------
-        HorizontalLayout {
+        if root.status-text != "": Text {
             height: Theme.statusbar-height;
-            spacing: Theme.space-3;
-            cross-axis-alignment: center;
-
-            Text {
-                text: root.matched-count > root.rows.length
-                    ? @tr("显示最近 {0} 条，共 {1} 条", root.rows.length, root.matched-count)
-                    : root.status-text;
-                font-family: Theme.font-family;
-                font-size: Theme.font-caption;
-                color: Theme.text-tertiary;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-                overflow: elide;
-            }
-
-            Text {
-                text: @tr("进行中 {0} · 已结束 {1}", root.active-count, root.finished-count);
-                font-family: Theme.font-family;
-                font-size: Theme.font-caption;
-                color: Theme.text-tertiary;
-                vertical-alignment: center;
-            }
+            text: root.status-text;
+            font-family: Theme.font-family;
+            font-size: Theme.font-small;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+            overflow: elide;
         }
     }
 }

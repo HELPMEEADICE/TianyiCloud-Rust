@@ -127,9 +127,6 @@ msgstr "このカテゴリにタスクはありません"
 msgid "个人云"
 msgstr "個人クラウド"
 
-msgid "根目录"
-msgstr "ルート"
-
 msgid "跟随系统"
 msgstr "システム設定"
 
@@ -444,3 +441,18 @@ msgstr "速度制限"
 
 msgid "限制上传与下载的总速率；更细的数值可直接编辑 config.json 的 speed_limit（字节/秒）"
 msgstr "アップロードとダウンロードの合計速度を制限します。より細かい値は config.json の speed_limit（バイト／秒）を直接編集してください"
+
+msgid "上级目录"
+msgstr "親フォルダー"
+
+msgid "云盘挂载"
+msgstr "クラウドドライブのマウント"
+
+msgid "云空间"
+msgstr "クラウド"
+
+msgid "工具"
+msgstr "ツール"
+
+msgid "账号菜单"
+msgstr "アカウント メニュー"

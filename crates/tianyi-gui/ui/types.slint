@@ -8,12 +8,12 @@ export global LayoutMetrics {
     /// 次要信息：0=仅名称 1=+大小 2=+修改时间 3=+类型。
     ///
     /// 断点必须量内容区宽度：导航栏展开时占 248px（`Theme.nav-width`），
-    /// 用整窗宽度当基准会把默认 1180px 窗口（内容区只有 932px）判成四列。
+    /// 默认 1180px 窗口可查看修改时间；更宽时另显示类型。
     /// 首个断点取 640px：最小窗口 900px（导航折叠，内容区 844px）仍显示"大小"列，
     /// 却不显示"修改时间"列。
     public pure function detail-level-of(content-width: length) -> int {
         content-width < 640px ? 0
-            : content-width < 1120px ? 1
+            : content-width < min-capability-width ? 1
             : content-width < 1300px ? 2
             : 3
     }

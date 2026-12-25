@@ -1,10 +1,6 @@
 // 排序入口：命令栏上的排序图标按钮 + 贴其下方的排序浮层
 //
-// 为什么要有这个入口（而不是只靠列头）：
-//   列头里只有「名称」「大小」是常驻的，「修改时间」那一列要 `detail-level >= 2`
-//   才渲染（内容区 ≥ 1120px，即整窗 ≥ 1368px 且导航展开）。默认 1180px 窗口的
-//   内容区只有 932px，用户**没有任何入口**按修改时间排序（D-12）。命令栏入口与
-//   窗口宽度无关，任何档位都在。
+// 窄窗口会隐藏时间列，保留排序菜单使任何尺寸都能按时间排序。
 //
 // 方向语义只由控制器负责：本组件只报「点了哪一列」（`sort-chosen(key)`），
 // 「同列再点就反向」由 `controller/files.rs` 的 `handle_sort_changed` 翻。
@@ -76,11 +72,11 @@ export component SortMenu inherits Rectangle {
             easing: ease-out;
         }
 
-        // 贴按钮下方、左对齐。用**按钮的绝对位置**反推它在本组件坐标系里的原点：
+        // 贴按钮下方、右对齐。用**按钮的绝对位置**反推它在本组件坐标系里的原点：
         // 组件根元素与按钮同原点（当前相减恒为 0），写成相减的形式是为了让
         // 「浮层永远跟着按钮走」这条不变量不依赖嵌套层级——将来按钮挪了位置，
         // 这里自动跟过去。
-        x: button.absolute-position.x - root.absolute-position.x;
+        x: button.width - self.width;
         y: button.absolute-position.y - root.absolute-position.y + button.height + 4px;
         width: root.flyout-width;
         height: root.flyout-height;
@@ -96,6 +92,13 @@ export component SortMenu inherits Rectangle {
         drop-shadow-blur: Theme.shadow-blur;
         drop-shadow-offset-y: Theme.shadow-offset-y;
 
+        FocusScope {
+            focus-on-click: false;
+            init => { self.focus(); }
+            KeyBinding {
+                keys: @keys(Escape);
+                activated => { root.open = false; }
+            }
         // 三条排序项，顺序与表头列序一致。
         // `modal: true`：浮层在场时背景控件已由 `ModalsApi.blocking` 挡在 Tab 序列外，
         // 菜单项自己必须照常可聚焦、可回车触发（与右键菜单项同一个开关）。
@@ -158,6 +161,11 @@ export component SortMenu inherits Rectangle {
             size: Theme.icon-sm;
             icon-color: Theme.accent;
         }
+        }
+    }
+
+    public function take-focus() {
+        button.take-focus();
     }
 
     /// 选中某一列：先收浮层，再把列 key 交给控制器（方向由控制器翻）
