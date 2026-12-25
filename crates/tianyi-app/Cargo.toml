@@ -28,6 +28,9 @@ cli = ["dep:tianyi-cli"]
 tianyi-gui = { path = "../tianyi-gui", optional = true }
 tianyi-cli = { path = "../tianyi-cli", optional = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 # 端到端测试用：临时配置目录 + 真实子进程
 serde_json.workspace = true

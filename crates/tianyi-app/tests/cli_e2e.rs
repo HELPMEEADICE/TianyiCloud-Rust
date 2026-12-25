@@ -18,6 +18,19 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_tianyi-app")
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_subsystem_matches_build_mode() {
+    let exe = std::fs::read(bin()).unwrap();
+    let pe = u32::from_le_bytes(exe[60..64].try_into().unwrap()) as usize;
+    let subsystem = pe + 24 + 68;
+    let gui = cfg!(all(feature = "gui", not(debug_assertions)));
+    assert_eq!(
+        u16::from_le_bytes(exe[subsystem..subsystem + 2].try_into().unwrap()),
+        if gui { 2 } else { 3 }
+    );
+}
+
 struct Sandbox {
     root: PathBuf,
 }

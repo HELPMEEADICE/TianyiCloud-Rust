@@ -1782,6 +1782,7 @@ fn open_url_in_browser(url: &str) -> Result<(), String> {
         // 加引号；`start` 又会把第一个带引号的参数当作窗口标题，因此先给一个空标题。
         let quoted = format!("\"{}\"", url.trim().replace('"', "%22"));
         let mut cmd = std::process::Command::new("cmd");
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         cmd.args(["/C", "start", ""]).raw_arg(quoted);
         cmd.spawn()
             .map(|_| ())

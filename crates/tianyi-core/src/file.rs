@@ -323,7 +323,9 @@ pub fn open_with_system(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let path = path.to_string_lossy().replace('/', "\\");
+        use std::os::windows::process::CommandExt;
         let cmd = std::process::Command::new("cmd")
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .args(["/C", "start", "", &path])
             .spawn();
         cmd.map(|_| ()).map_err(|e| format!("open file: {e}"))

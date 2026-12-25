@@ -10,6 +10,11 @@
 //! 3. 纯 CLI 构建（--no-default-features --features cli）在无参数启动时要给出明确的
 //!    「本构建没有图形界面」提示并以非零码退出，而不是崩溃或静默成功。
 
+#![cfg_attr(
+    all(windows, feature = "gui", not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
+
 use std::ffi::OsString;
 use std::process::ExitCode;
 
@@ -39,9 +44,30 @@ const CLI_GLOBAL_FLAGS: &[&str] = &[
 fn main() -> ExitCode {
     let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
     if wants_cli(&argv) {
+        #[cfg(all(windows, feature = "gui", not(debug_assertions), not(test)))]
+        attach_parent_console();
         return run_cli(argv);
     }
     run_gui()
+}
+
+/// GUI 子系统没有默认控制台。仅 CLI 附接父控制台，保留管道、文件和 NUL 重定向。
+#[cfg(all(windows, feature = "gui", not(debug_assertions), not(test)))]
+fn attach_parent_console() {
+    use windows_sys::Win32::{Storage::FileSystem::GetFileType, System::Console::*};
+    unsafe {
+        let saved = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|id| {
+            let handle = GetStdHandle(id);
+            (id, handle, GetFileType(handle) != 0)
+        });
+        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+            for (id, handle, valid) in saved {
+                if valid {
+                    SetStdHandle(id, handle);
+                }
+            }
+        }
+    }
 }
 
 /// 判断这次是否要走 CLI
