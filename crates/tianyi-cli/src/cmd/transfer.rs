@@ -529,7 +529,9 @@ fn task_pause(r: &mut Runner, id: u64) -> CliResult<Output> {
             format!("任务 {} 当前状态是 {}，无法暂停", id, t.status.as_key()),
         ));
     }
-    r.tasks.transition(id, TaskStatus::Paused);
+    r.tasks
+        .try_transition(id, TaskStatus::Paused)
+        .map_err(task_change_error)?;
     let after = get_task(r, id)?;
     Ok(Output::new(
         table::task_value(&after),
@@ -561,8 +563,8 @@ async fn task_resume(r: &mut Runner, id: u64, no_wait: bool) -> CliResult<Output
             "尚未登录，请先执行 login",
         ));
     }
-    if t.status == TaskStatus::Paused && !r.tasks.requeue(id) {
-        return Err(CliError::new(ErrorCode::Conflict, "任务无法重新排队"));
+    if t.status == TaskStatus::Paused {
+        r.tasks.try_requeue(id).map_err(task_change_error)?;
     }
     if no_wait {
         let after = get_task(r, id)?;
@@ -594,7 +596,9 @@ fn task_cancel(r: &mut Runner, id: u64) -> CliResult<Output> {
             ),
         ));
     }
-    r.tasks.transition(id, TaskStatus::Canceled);
+    r.tasks
+        .try_transition(id, TaskStatus::Canceled)
+        .map_err(task_change_error)?;
     let after = get_task(r, id)?;
     Ok(Output::new(
         table::task_value(&after),
@@ -610,8 +614,7 @@ fn task_remove(r: &mut Runner, id: u64) -> CliResult<Output> {
             format!("任务 {id} 还在进行中，请先 pause 或 cancel 再移除"),
         ));
     }
-    r.tasks.remove(id);
-    r.tasks.flush_progress();
+    r.tasks.try_remove(id).map_err(task_change_error)?;
     Ok(Output::new(
         json!({ "removed": id }),
         format!("任务 {id} 已从任务表移除\n"),
