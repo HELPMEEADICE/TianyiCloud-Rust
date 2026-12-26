@@ -1378,8 +1378,8 @@ mod tests {
     /// 动任何东西），那最后不到一秒的进度就只有这一步能救。
     ///
     /// 断言分两截，守的是两件不同的事：
-    ///  1. **行为**：造出「内存 900 字节 / 磁盘 0 字节」的真实状态（`add` 刚落过盘，紧接着
-    ///     的进度回调落在去抖窗口内），按 `begin_close` 的顺序调那两步之后磁盘必须是 900
+    ///  1. **行为**：固定后台写入尚未执行的状态（内存 900 字节 / 磁盘 0 字节），
+    ///     按 `begin_close` 的顺序调那两步之后磁盘必须是 900
     ///     —— 这一步证明 flush 不是装饰；
     ///  2. **结构**：`begin_close` 的源码里这两行必须**按顺序**出现。`Controller` 要真实
     ///     窗口 + tokio + 用户配置目录才造得出来（造出来还会污染真实配置），所以"删掉那
@@ -1397,8 +1397,24 @@ mod tests {
         tasks.add(task(1, TaskDirection::Download, TaskStatus::Pending));
         assert_eq!(disk_bytes_done(&path, 1), 0, "入队时磁盘上是 0 字节");
 
-        // 去抖窗口内的一次进度回调：内存变、磁盘不变（`add` 刚写过一次）
-        tasks.set_progress(1, 900, 1000, now_millis());
+        // 即使慢磁盘让 add 超出去抖窗口，后台写入也必须排在屏障后面。
+        // sender 比 runtime 先析构，断言失败时也会唤醒阻塞线程。
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (ready, started) = std::sync::mpsc::channel();
+        let worker = runtime.spawn_blocking(move || {
+            ready.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        started.recv().unwrap();
+        {
+            let _enter = runtime.enter();
+            tasks.set_progress(1, 900, 1000, now_millis());
+        }
+        assert_eq!(tasks.get(1).unwrap().bytes_done, 900);
         assert_eq!(
             disk_bytes_done(&path, 1),
             0,
@@ -1414,6 +1430,10 @@ mod tests {
             "关窗必须把去抖窗口里的进度落盘：少了 `flush_progress` 那一行，\
              用户关窗后重开就会看到进度倒退（最多倒退一个去抖间隔）"
         );
+
+        drop(release);
+        runtime.block_on(worker).unwrap();
+        drop(runtime);
 
         // ---- 结构截：源码里这两行必须按顺序出现 ----
         const TRANSFERS_RS: &str = include_str!("transfers.rs");
