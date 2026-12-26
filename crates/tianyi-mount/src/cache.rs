@@ -111,12 +111,11 @@ impl<T> Snapshots<T> {
 
     pub(crate) fn invalidate_if_current(&self, key: &str, old: &Arc<T>) {
         let mut slots = self.lock();
-        if slots
-            .get(key)
-            .and_then(|s| s.value.as_ref())
-            .is_some_and(|v| Arc::ptr_eq(v, old))
-        {
-            slots.remove(key);
+        if let Some(slot) = slots.get_mut(key) {
+            // 仅撤下旧值，保留同键已在途的刷新及其等待者。
+            if slot.value.as_ref().is_some_and(|v| Arc::ptr_eq(v, old)) {
+                slot.value = None;
+            }
         }
     }
 
@@ -147,6 +146,22 @@ mod tests {
         assert_eq!(*old, 1);
         cache.invalidate_if_current("key", &old);
         assert_eq!(*cache.get("key").unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn rejecting_an_old_value_does_not_discard_an_in_flight_refresh() {
+        let cache = Snapshots::new(1);
+        let old = Arc::new(1);
+        cache.put("key", old.clone());
+        let next = cache
+            .load("key", |_| false, async {
+                cache.invalidate_if_current("key", &old);
+                assert!(cache.get("key").is_none());
+                Ok(2)
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&next, &cache.get("key").unwrap()));
     }
 
     #[tokio::test]

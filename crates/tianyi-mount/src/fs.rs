@@ -250,28 +250,22 @@ impl CloudFs {
             let url = self.backend.download_url(&entry.id).await?;
             Ok(DirectLink::new(url, self.url_ttl))
         };
-        let current = self
+        let mut current = self
             .urls
             .load(&entry.id, |v| v.is_fresh(), fetch())
             .await
             .inspect_err(|e| self.stats.record_error(e.brief()))?;
-        let mut link = (*current).clone();
+        let initial = current.clone();
         let result = self
             .reader
-            .read(&mut link, entry.size, offset, len, || async {
-                // 其他并发读若已更新直链，复用它。旧请求完成后不会覆盖新直链。
-                let fresh = self
-                    .urls
-                    .load(
-                        &entry.id,
-                        |v| v.is_fresh() && !Arc::ptr_eq(v, &current),
-                        fetch(),
-                    )
-                    .await?;
-                Ok(fresh.url.clone())
+            .read_link(&mut current, entry.size, offset, len, || async {
+                // 别的读者可能已换过直链。只摘除被拒的那一代，加载失败也不再复用。
+                self.urls.invalidate_if_current(&entry.id, &initial);
+                self.urls.load(&entry.id, |v| v.is_fresh(), fetch()).await
             })
             .await;
         if result.as_ref().is_err_and(Error::is_url_expired) {
+            // 包含刷新得到的新直链也被拒绝的情况。
             self.urls.invalidate_if_current(&entry.id, &current);
         }
         result
@@ -708,6 +702,19 @@ mod tests {
         assert_eq!(fs.read(&entry, 14, 2).await.unwrap(), [14, 15]);
         assert_eq!(backend.url_calls(), 1);
         assert_eq!(fs.stats().errors, 0);
+    }
+
+    #[tokio::test]
+    async fn rejected_replacement_is_not_reused_by_the_next_read() {
+        let backend = MockBackend::new(&denied_link(2).await);
+        let fs = fs_with(backend.clone(), FsOptions::default());
+        let entry = fs.resolve(&["a.txt".into()]).await.unwrap();
+        let error = fs.read(&entry, 0, 2).await.unwrap_err();
+        assert!(error.is_url_expired());
+        assert_eq!(backend.url_calls(), 2);
+        assert!(fs.urls.get(&entry.id).is_none());
+        assert_eq!(fs.stats().errors, 1);
+        assert_eq!(fs.cached_dir_count(), 1);
     }
 
     #[tokio::test]

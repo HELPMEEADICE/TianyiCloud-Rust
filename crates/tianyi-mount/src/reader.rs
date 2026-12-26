@@ -18,6 +18,7 @@
 use crate::error::{Error, Result};
 use crate::stats::ReadStats;
 use futures::StreamExt;
+use std::borrow::Borrow;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -145,6 +146,29 @@ impl RangeReader {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<String>>,
     {
+        let ttl = link.ttl;
+        self.read_link(link, file_size, offset, len, move || {
+            let next = refresh();
+            async move { next.await.map(|url| DirectLink::new(url, ttl)) }
+        })
+        .await
+    }
+
+    /// CloudFs 持有缓存中的 Arc，独立调用者持有 DirectLink。刷新时同步替换调用者
+    /// 手中的快照，失败回调就能精确判断哪个缓存项被拒绝，无需克隆签名地址。
+    pub(crate) async fn read_link<L, F, Fut>(
+        &self,
+        link: &mut L,
+        file_size: u64,
+        offset: u64,
+        len: u32,
+        refresh: F,
+    ) -> Result<Vec<u8>>
+    where
+        L: Borrow<DirectLink>,
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<L>>,
+    {
         if len == 0 || offset >= file_size {
             return Ok(Vec::new());
         }
@@ -172,7 +196,9 @@ impl RangeReader {
                 .await
                 .map_err(|_| Error::Other("读取并发闸门已关闭".into()))?;
 
-            let outcome = self.attempt(&link.url, offset, fetch_len, file_size).await;
+            let current: &DirectLink = (*link).borrow();
+            let url = &current.url;
+            let outcome = self.attempt(url, offset, fetch_len, file_size).await;
             drop(permit);
 
             match outcome {
@@ -185,11 +211,15 @@ impl RangeReader {
                     self.stats.record_error(e.brief());
                     return Err(e);
                 }
-                Err(e) if e.is_url_expired() && !refreshed && attempts < max_attempts => {
+                Err(e) if e.is_url_expired() => {
+                    if refreshed || attempts == max_attempts {
+                        self.stats.record_error(e.brief());
+                        return Err(e);
+                    }
                     refreshed = true;
                     match refresh().await {
-                        Ok(url) => {
-                            *link = DirectLink::new(url, link.ttl);
+                        Ok(new_link) => {
+                            *link = new_link;
                             log::info!("下载直链已刷新");
                             continue;
                         }
