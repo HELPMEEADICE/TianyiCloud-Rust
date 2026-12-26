@@ -576,8 +576,8 @@ pub fn mounts(r: &Runner) -> CliResult<Output> {
     let mut stale: Vec<String> = Vec::new();
     for record in &records {
         let alive = pid_alive(record.pid);
-        let mut status = read_snapshot(&root, &record.mount_point)
-            .unwrap_or_else(|| synthetic_status(record, alive));
+        let snapshot = read_snapshot(&root, record);
+        let mut status = snapshot.unwrap_or_else(|| synthetic_status(record, alive));
         if !alive {
             // 进程都没了还声称「已挂载」就是骗人
             status.mounted = false;
@@ -871,6 +871,37 @@ mod tests {
         assert_eq!(out.data["count"], json!(0));
         assert_eq!(out.data["mounts"], json!([]));
         assert!(out.human.contains("没有挂载"));
+    }
+
+    #[test]
+    fn mounts_rejects_a_previous_occupants_snapshot_even_if_the_pid_was_reused() {
+        let r = runner();
+        let root = r.ctx.config_root().clone();
+        let current = record("Z:", std::process::id());
+        with_registry(&root, |list| list.push(current.clone())).unwrap();
+        std::fs::create_dir_all(mounts_dir(&root)).unwrap();
+        let path = snapshot_path(&root, "Z:");
+        let mut status = synthetic_status(&current, true);
+        status.bytes_total = 4096;
+        status.last_error = Some("old failure".into());
+        for (key, old) in [
+            ("pid", json!(current.pid.wrapping_add(1))),
+            ("started_at_unix", json!(current.started_at_unix - 1)),
+            ("mount_point", json!("Y:")),
+            ("space", json!("family")),
+            ("unc_path", json!("other")),
+            ("username", json!("previous")),
+        ] {
+            let mut snapshot = status_value(&status, current.pid, None);
+            snapshot[key] = old;
+            std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+            assert!(read_snapshot(&root, &current).is_none(), "{key}");
+        }
+        let out = mounts(&r).unwrap();
+        let item = &out.data["mounts"][0];
+        assert_eq!(item["username"], current.account);
+        assert_eq!(item["bytes_total"], 0);
+        assert!(item["last_error"].is_null());
     }
 
     #[test]

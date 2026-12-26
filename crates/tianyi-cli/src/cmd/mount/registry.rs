@@ -251,7 +251,22 @@ pub(super) fn write_snapshot(path: &Path, handle: &MountHandle, pid: u32) -> std
     write_atomic(path, &body)
 }
 
-pub(super) fn read_snapshot(root: &Path, mount_point: &str) -> Option<MountStatus> {
-    let raw = std::fs::read_to_string(snapshot_path(root, mount_point)).ok()?;
-    serde_json::from_str::<MountStatus>(&raw).ok()
+/// 挂载点可复用，进程崩溃或新挂载首次写入失败时，文件仍可能属于上一条注册记录。
+pub(super) fn read_snapshot(root: &Path, record: &MountRecord) -> Option<MountStatus> {
+    #[derive(Deserialize)]
+    struct Snapshot {
+        pid: u32,
+        #[serde(flatten)]
+        status: MountStatus,
+    }
+
+    let raw = std::fs::read(snapshot_path(root, &record.mount_point)).ok()?;
+    let Snapshot { pid, status } = serde_json::from_slice(&raw).ok()?;
+    (pid == record.pid
+        && status.started_at_unix == record.started_at_unix
+        && status.mount_point == record.mount_point
+        && status.username == record.account
+        && status.space == record.space
+        && status.unc_path == record.unc)
+        .then_some(status)
 }
