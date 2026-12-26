@@ -1,6 +1,6 @@
 //! 定长 Range 读取和按序写盘，保留暂停恢复时的文件前缀。
 
-use super::ProgressCallback;
+use super::{chunk_ranges, ProgressCallback};
 use crate::client::TianyiClient;
 use crate::error::{Error, Result};
 use crate::models::FileObject;
@@ -33,7 +33,7 @@ pub struct DownloadOptions {
     pub chunk_size: u64,
     /// 下载限速桶（`None` = 不限速，零额外开销）
     ///
-    /// 与上传同理放在选项里：`download_round` 的 N 路并发分片必须共享同一个桶，
+    /// 与上传同理放在选项里：`DownloadRound` 的 N 路并发分片必须共享同一个桶，
     /// 速率才是「整条下载」的上限，而不是「每一路」的上限。
     pub rate: Option<Arc<RateLimiter>>,
 }
@@ -69,27 +69,6 @@ pub fn plan_chunks(file_size: u64, start: u64, chunk_size: u64) -> Vec<(u64, u64
     chunk_ranges(file_size, start, chunk_size).collect()
 }
 
-pub(super) fn chunk_ranges(
-    file_size: u64,
-    mut offset: u64,
-    chunk_size: u64,
-) -> impl Iterator<Item = (u64, u64)> {
-    let chunk_size = if chunk_size == 0 {
-        DEFAULT_CHUNK_SIZE
-    } else {
-        chunk_size
-    };
-    std::iter::from_fn(move || {
-        if offset >= file_size {
-            return None;
-        }
-        let len = chunk_size.min(file_size - offset);
-        let range = (offset, len);
-        offset += len;
-        Some(range)
-    })
-}
-
 /// `.part` 临时文件路径：`<目标文件名>.download.part`
 ///
 /// 与旧版本保持一致，保证升级后仍能接着续传已有临时文件。
@@ -117,7 +96,7 @@ enum RoundEnd {
 /// future 与文件句柄都保活，恢复后从同一个偏移继续写。
 ///
 /// `.part` 文件名由 [`part_path_of`] 决定，任何时刻它的内容都是目标文件的
-/// 合法前缀（见 [`download_round`] 的前缀不变量），因此它的长度可以直接
+/// 合法前缀（见 `DownloadRound` 的前缀不变量），因此它的长度可以直接
 /// 作为续传点使用。
 pub async fn download(
     client: &TianyiClient,
@@ -129,31 +108,40 @@ pub async fn download(
 ) -> Result<DownloadOutcome> {
     download_impl(
         client,
-        &file.id,
+        DownloadSource::Cloud(&file.id),
         file.size.max(0) as u64,
         dest_path,
         opts,
         progress,
         control,
-        None,
     )
     .await
 }
 
-/// 下载实现主体
-///
-/// `forced_url` 用于测试注入直链（生产路径恒为 `None`，此时走
-/// `getDownloadUrl` 协商）。
-#[allow(clippy::too_many_arguments)]
+pub(super) enum DownloadSource<'a> {
+    Cloud(&'a str),
+    #[cfg(test)]
+    Direct(&'a str),
+}
+
+impl DownloadSource<'_> {
+    async fn resolve(&self, client: &TianyiClient) -> Result<String> {
+        match self {
+            Self::Cloud(id) => client.get_download_url(id).await,
+            #[cfg(test)]
+            Self::Direct(url) => Ok((*url).to_owned()),
+        }
+    }
+}
+
 pub(super) async fn download_impl(
     client: &TianyiClient,
-    file_id: &str,
+    source: DownloadSource<'_>,
     file_size: u64,
     dest_path: &Path,
     opts: &DownloadOptions,
     progress: ProgressCallback,
     control: &TransferControl,
-    forced_url: Option<&str>,
 ) -> Result<DownloadOutcome> {
     // 入口非阻塞观察：暂停态直接让出，不产生任何副作用
     match control.state() {
@@ -206,33 +194,20 @@ pub(super) async fn download_impl(
         return Ok(DownloadOutcome::Completed);
     }
 
-    let chunk_size = if opts.chunk_size == 0 {
-        DEFAULT_CHUNK_SIZE
-    } else {
-        opts.chunk_size
-    };
-    let concurrency = opts.thread_count.max(1) as usize;
     let mut written = start;
 
     let (outcome, written) = loop {
         // 每轮都取一次直链：长时间暂停后旧直链可能已过期
-        let dl_url = match forced_url {
-            Some(url) => url.to_string(),
-            None => client.get_download_url(file_id).await?,
-        };
-        let (end, done) = download_round(
+        let dl_url = source.resolve(client).await?;
+        let (end, done) = DownloadRound {
             client,
-            &dl_url,
-            &mut part_file,
+            url: &dl_url,
             file_size,
-            written,
-            chunk_size,
-            concurrency,
-            // 整个 `download()` 只有这一个桶：一轮里的 N 路并发分片共享它
-            opts.rate.as_deref(),
-            &progress,
+            opts,
             control,
-        )
+            progress: &progress,
+        }
+        .run(&mut part_file, written)
         .await?;
         match end {
             RoundEnd::Drained => break (DownloadOutcome::Completed, done),
@@ -265,70 +240,58 @@ pub(super) async fn download_impl(
     Ok(outcome)
 }
 
-/// 一轮分片下载：从 `start` 起把 `[start, file_size)` 追加进 `.part`
-///
-/// **前缀不变量（下载不损坏文件的根本保证）**：分片先整体读进内存，然后由本
-/// 函数按 [`plan_chunks`] 给出的**升序**逐块 `write_all` + `flush`，绝不并行写
-/// 同一个文件、绝不乱序、绝不跳块。因此 `.part` 在任何时刻、任何一次崩溃之后
-/// 都是目标文件的一个合法前缀，`.part` 的长度即安全的续传点。
-///
-/// 并发只用来“取数据”，不改变“落盘顺序”：`futures::stream::buffered(n)`
-/// 保证输出顺序与输入顺序一致（注意不能用 `buffer_unordered`）。
-///
-/// 暂停/取消都在分片边界生效：已发出的分片最多再完成一个 `chunk_size`
-/// 的数据量，但只有被按序取走并写盘的分片才会出现在 `.part` 里。
-///
-/// 限速：`rate` 只传给取数据的那些 future，N 路并发共享同一个桶
-/// （记账点见 [`fetch_chunk_once`]）。它不改变落盘顺序、不移动检查点位置，
-/// 因此暂停/取消/续传语义与不限速时完全一致，只是每片回来得慢一些。
-#[allow(clippy::too_many_arguments)]
-async fn download_round(
-    client: &TianyiClient,
-    dl_url: &str,
-    part_file: &mut tokio::fs::File,
+/// 同一轮共用一个直链与限速桶。并发只用于获取分片，buffered 必须按顺序
+/// 交付。每片 flush 后才能报告进度，这样 .part 始终是连续的文件前缀。
+struct DownloadRound<'a> {
+    client: &'a TianyiClient,
+    url: &'a str,
     file_size: u64,
-    start: u64,
-    chunk_size: u64,
-    concurrency: usize,
-    rate: Option<&RateLimiter>,
-    progress: &ProgressCallback,
-    control: &TransferControl,
-) -> Result<(RoundEnd, u64)> {
-    part_file.seek(SeekFrom::Start(start)).await?;
-    let mut written = start;
-    let chunks = chunk_ranges(file_size, start, chunk_size);
-    let mut stream = Box::pin(
-        futures::stream::iter(chunks)
+    opts: &'a DownloadOptions,
+    progress: &'a ProgressCallback,
+    control: &'a TransferControl,
+}
+
+impl DownloadRound<'_> {
+    async fn run(&self, part_file: &mut tokio::fs::File, start: u64) -> Result<(RoundEnd, u64)> {
+        part_file.seek(SeekFrom::Start(start)).await?;
+        let mut written = start;
+        let chunks = chunk_ranges(self.file_size, start, self.opts.chunk_size);
+        let mut stream = futures::stream::iter(chunks)
             .map(|(offset, len)| {
-                let client = client.clone_for_transfer();
-                let url = dl_url.to_string();
-                async move { fetch_chunk(&client, &url, offset, len, rate).await }
+                fetch_chunk(
+                    self.client,
+                    self.url,
+                    offset,
+                    len,
+                    self.file_size,
+                    self.opts.rate.as_deref(),
+                )
             })
-            .buffered(concurrency),
-    );
+            .buffered(self.opts.thread_count.max(1) as usize);
 
-    while let Some(chunk) = stream.next().await {
-        let buf = chunk?;
-        part_file.write_all(&buf).await?;
-        written += buf.len() as u64;
-        // 每片都 flush：把已确认的字节真正交给内核，`.part` 才随时都是合法前缀
-        part_file.flush().await?;
-        // 进度上报“已写入的绝对字节数”，调用方可以直接对时间差求速度
-        progress(written);
+        while let Some(chunk) = stream.next().await {
+            let buf = chunk?;
+            part_file.write_all(&buf).await?;
+            written += buf.len() as u64;
+            // 每片都 flush：把已确认的字节真正交给内核，`.part` 才随时都是合法前缀
+            part_file.flush().await?;
+            // 进度上报“已写入的绝对字节数”，调用方可以直接对时间差求速度
+            (self.progress)(written);
 
-        let parked_at = Instant::now();
-        match control.checkpoint().await {
-            Ok(()) => {
-                if parked_at.elapsed() >= URL_REFRESH_AFTER && written < file_size {
-                    return Ok((RoundEnd::UrlStale, written));
+            let parked_at = Instant::now();
+            match self.control.checkpoint().await {
+                Ok(()) => {
+                    if parked_at.elapsed() >= URL_REFRESH_AFTER && written < self.file_size {
+                        return Ok((RoundEnd::UrlStale, written));
+                    }
                 }
+                Err(Error::Canceled) => return Ok((RoundEnd::Canceled, written)),
+                Err(Error::Paused) => return Ok((RoundEnd::Paused, written)),
+                Err(e) => return Err(e),
             }
-            Err(Error::Canceled) => return Ok((RoundEnd::Canceled, written)),
-            Err(Error::Paused) => return Ok((RoundEnd::Paused, written)),
-            Err(e) => return Err(e),
         }
+        Ok((RoundEnd::Drained, written))
     }
-    Ok((RoundEnd::Drained, written))
 }
 
 /// 取一个分片（失败自动重试，最多 [`CHUNK_MAX_ATTEMPTS`] 次）
@@ -342,19 +305,20 @@ async fn fetch_chunk(
     dl_url: &str,
     offset: u64,
     len: u64,
+    file_size: u64,
     rate: Option<&RateLimiter>,
 ) -> Result<Vec<u8>> {
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        match fetch_chunk_once(client, dl_url, offset, len, rate).await {
+        match fetch_chunk_once(client, dl_url, offset, len, file_size, rate).await {
             Ok(buf) => return Ok(buf),
-            Err(e) if attempt >= CHUNK_MAX_ATTEMPTS => {
-                warn!("download chunk offset={offset} len={len} failed after {attempt} tries: {e}");
+            Err(e) if attempt >= CHUNK_MAX_ATTEMPTS || !super::retry_chunk(&e) => {
+                warn!("download chunk offset={offset} len={len} failed after {attempt} tries");
                 return Err(e);
             }
-            Err(e) => {
-                warn!("download chunk offset={offset} len={len} failed (try {attempt}): {e}");
+            Err(_) => {
+                warn!("download chunk offset={offset} len={len} failed (try {attempt})");
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
@@ -372,6 +336,7 @@ pub(super) async fn fetch_chunk_once(
     dl_url: &str,
     offset: u64,
     len: u64,
+    file_size: u64,
     rate: Option<&RateLimiter>,
 ) -> Result<Vec<u8>> {
     let end = offset.saturating_add(len); // 不含
@@ -384,20 +349,32 @@ pub(super) async fn fetch_chunk_once(
         .await?;
     let status = resp.status();
     if status != reqwest::StatusCode::PARTIAL_CONTENT && status != reqwest::StatusCode::OK {
-        let mut body = Vec::new();
-        while body.len() < 800 {
-            let Ok(Some(piece)) = resp.chunk().await else {
-                break;
-            };
-            body.extend_from_slice(&piece[..piece.len().min(800 - body.len())]);
+        return Err(Error::HttpStatus {
+            status: status.as_u16(),
+            body: "download chunk".into(),
+        });
+    }
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        let headers = resp.headers();
+        // 保留兼容旧端点的无 Content-Range 206。存在该字段时必须唯一且与请求窗口一致。
+        if let Some(value) = headers.get(reqwest::header::CONTENT_RANGE) {
+            let (from, to, total) = value
+                .to_str()
+                .ok()
+                .and_then(parse_content_range)
+                .ok_or_else(|| Error::Transfer("无效的 Content-Range".into()))?;
+            if headers
+                .get_all(reqwest::header::CONTENT_RANGE)
+                .iter()
+                .count()
+                != 1
+                || from != offset
+                || to != end - 1
+                || total.is_some_and(|n| n != file_size)
+            {
+                return Err(Error::Transfer("Content-Range 与请求分片不符".into()));
+            }
         }
-        return Err(Error::Api(format!(
-            "download chunk http {status}: {}",
-            String::from_utf8_lossy(&body)
-                .chars()
-                .take(200)
-                .collect::<String>()
-        )));
     }
 
     // 200 可能是整个文件。逐块跳过前缀，窗口收满即停止，避免缓存整包。
@@ -430,4 +407,30 @@ pub(super) async fn fetch_chunk_once(
         )));
     }
     Ok(buf)
+}
+
+/// 解析 206 Content-Range 的闭区间。总长为 * 时保留未知，调用方按自身策略决定是否接受。
+pub fn parse_content_range(raw: &str) -> Option<(u64, u64, Option<u64>)> {
+    let (unit, value) = raw.trim().split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, total) = value.trim().split_once('/')?;
+    let (start, stop) = range.split_once('-')?;
+    let parse = |s: &str| {
+        if !s.as_bytes().iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        s.parse::<u64>().ok()
+    };
+    let start = parse(start)?;
+    let stop = parse(stop)?;
+    let total = match total {
+        "*" => None,
+        n => Some(parse(n)?),
+    };
+    if stop < start || total.is_some_and(|n| stop >= n) {
+        return None;
+    }
+    Some((start, stop, total))
 }

@@ -1,4 +1,4 @@
-use super::download::{chunk_ranges, download_impl, fetch_chunk_once, part_path_of};
+use super::download::{download_impl, fetch_chunk_once, part_path_of, DownloadSource};
 use super::upload::{compute_md5s, read_part_throttled};
 use super::*;
 use crate::client::TianyiClient;
@@ -397,7 +397,7 @@ async fn ignored_range_returns_without_waiting_for_tail() {
     });
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        fetch_chunk_once(&test_client(), &url, 2, 3, None),
+        fetch_chunk_once(&test_client(), &url, 2, 3, 1000000, None),
     )
     .await;
     server.abort();
@@ -587,13 +587,12 @@ async fn test_download_completes_and_reports_monotonic_progress() {
 
     let outcome = download_impl(
         &client,
-        "file-id",
+        DownloadSource::Direct(&format!("{base}/dl")),
         size,
         &dest,
         &opts,
         progress,
         &control,
-        Some(&format!("{base}/dl")),
     )
     .await
     .expect("download ok");
@@ -647,13 +646,12 @@ async fn test_download_pause_parks_then_resumes() {
     let mut task = tokio::spawn(async move {
         download_impl(
             &task_client,
-            "file-id",
+            DownloadSource::Direct(&url),
             size,
             &task_dest,
             &opts,
             progress,
             &task_control,
-            Some(&url),
         )
         .await
     });
@@ -720,13 +718,12 @@ async fn test_download_cancel_discards_part_file() {
 
     let outcome = download_impl(
         &client,
-        "file-id",
+        DownloadSource::Direct(&format!("{base}/dl")),
         size,
         &dest,
         &opts,
         progress,
         &control,
-        Some(&format!("{base}/dl")),
     )
     .await
     .expect("取消不是错误");
@@ -764,13 +761,12 @@ async fn test_download_resumes_from_existing_part_prefix() {
 
     let outcome = download_impl(
         &client,
-        "file-id",
+        DownloadSource::Direct(&format!("{base}/dl")),
         size,
         &dest,
         &opts,
         progress,
         &control,
-        Some(&format!("{base}/dl")),
     )
     .await
     .expect("download ok");
@@ -815,13 +811,12 @@ async fn test_download_without_resume_truncates_part() {
     let progression = TransferControl::new();
     let outcome = download_impl(
         &client,
-        "file-id",
+        DownloadSource::Direct(&format!("{base}/dl")),
         size,
         &dest,
         &opts,
         Arc::new(|_| {}),
         &progression,
-        Some(&format!("{base}/dl")),
     )
     .await
     .expect("download ok");
@@ -853,13 +848,12 @@ async fn test_download_tolerates_server_ignoring_range() {
 
     let outcome = download_impl(
         &client,
-        "file-id",
+        DownloadSource::Direct(&format!("{base}/dl")),
         size,
         &dest,
         &opts,
         Arc::new(|_| {}),
         &TransferControl::new(),
-        Some(&format!("{base}/dl")),
     )
     .await
     .expect("download ok");
@@ -881,14 +875,12 @@ async fn test_download_yields_immediately_when_paused_at_entry() {
 
     let outcome = download_impl(
         &client,
-        "file-id",
+        DownloadSource::Direct("http://127.0.0.1:1/never"),
         1024,
         &dest,
         &DownloadOptions::default(),
         Arc::new(|_| {}),
         &control,
-        // 故意给一个连不上的地址：入口暂停时根本不会发起请求
-        Some("http://127.0.0.1:1/never"),
     )
     .await
     .expect("暂停不是错误");
@@ -903,13 +895,12 @@ async fn test_download_yields_immediately_when_paused_at_entry() {
         Duration::from_millis(500),
         download_impl(
             &client,
-            "file-id",
+            DownloadSource::Direct("http://127.0.0.1:1/never"),
             1024,
             &dest,
             &DownloadOptions::default(),
             Arc::new(|_| {}),
             &canceled,
-            Some("http://127.0.0.1:1/never"),
         ),
     )
     .await
@@ -952,13 +943,12 @@ async fn test_download_throttled_slower_than_unthrottled() {
     let free_start = std::time::Instant::now();
     let outcome = download_impl(
         &client,
-        "file-id",
+        DownloadSource::Direct(&url),
         size,
         &free_dest,
         &free_opts,
         Arc::new(|_| {}),
         &TransferControl::new(),
-        Some(&url),
     )
     .await
     .expect("不限速下载应完成");
@@ -978,13 +968,12 @@ async fn test_download_throttled_slower_than_unthrottled() {
     let slow_start = std::time::Instant::now();
     let outcome = download_impl(
         &client,
-        "file-id",
+        DownloadSource::Direct(&url),
         size,
         &slow_dest,
         &slow_opts,
         Arc::new(|_| {}),
         &TransferControl::new(),
-        Some(&url),
     )
     .await
     .expect("限速下载应完成");
@@ -1048,4 +1037,37 @@ async fn test_upload_read_is_throttled() {
     assert_eq!(tail, data[KIB_U as usize..2 * KIB_U as usize].to_vec());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn validates_reported_ranges_before_writing_any_bytes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for (header, valid) in [
+        ("bytes 2-4/6", true),
+        ("bytes 2-4/*", true),
+        ("bytes 0-2/6", false),
+        ("bytes 2-5/6", false),
+        ("bytes 2-4/7", false),
+        ("bytes 2-4/4", false),
+        ("bytes x-y/6", false),
+        ("bytes 2-4/6\r\nContent-Range: bytes 0-2/6", false),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0; 1024];
+            let _ = sock.read(&mut req).await.unwrap();
+            let response = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: {header}\r\n\r\ncde");
+            sock.write_all(response.as_bytes()).await.unwrap();
+        });
+        let result = fetch_chunk_once(&test_client(), &url, 2, 3, 6, None).await;
+        server.await.unwrap();
+        if valid {
+            assert_eq!(result.unwrap(), b"cde");
+        } else {
+            assert!(matches!(result, Err(crate::Error::Transfer(_))), "{header}");
+        }
+    }
 }

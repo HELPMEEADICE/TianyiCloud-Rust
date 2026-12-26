@@ -12,7 +12,10 @@ mod folder;
 mod protocol;
 mod upload;
 
-pub use download::{download, plan_chunks, DownloadOptions, DownloadOutcome, DEFAULT_CHUNK_SIZE};
+pub use download::{
+    download, parse_content_range, plan_chunks, DownloadOptions, DownloadOutcome,
+    DEFAULT_CHUNK_SIZE,
+};
 pub use folder::{collect_local_files, upload_folder_contents_recursive, upload_folder_recursive};
 pub use protocol::{
     commit_multipart_upload, get_multi_upload_urls, init_multipart_upload, parse_http_headers,
@@ -24,6 +27,32 @@ use std::sync::Arc;
 
 /// 进度回调类型：接收已传输字节数
 pub type ProgressCallback = Arc<dyn Fn(u64) + Send + Sync>;
+
+fn chunk_ranges(
+    file_size: u64,
+    mut offset: u64,
+    chunk_size: u64,
+) -> impl Iterator<Item = (u64, u64)> {
+    let chunk_size = if chunk_size == 0 {
+        DEFAULT_CHUNK_SIZE
+    } else {
+        chunk_size
+    };
+    std::iter::from_fn(move || {
+        if offset >= file_size {
+            return None;
+        }
+        let len = chunk_size.min(file_size - offset);
+        let range = (offset, len);
+        offset += len;
+        Some(range)
+    })
+}
+
+/// 仅用于幂等的 Range GET 与同一授权下的同一片 PUT，绝不用于初始化或提交。
+fn retry_chunk(error: &crate::Error) -> bool {
+    crate::retry::is_retryable(error) || matches!(error, crate::Error::Http(e) if e.is_body())
+}
 
 #[cfg(test)]
 mod tests;
