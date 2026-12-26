@@ -115,7 +115,11 @@ impl TianyiClient {
             // 服务端忽略 pageNum 时不能不断追加同一批对象。保留重叠页的原始顺序，
             // 只有满页完全没有新的 (类型, ID) 时才报错，不按显示名去重。
             let before = seen.len();
-            seen.extend(all[start..].iter().map(|item| (item.is_dir, item.id.clone())));
+            seen.extend(
+                all[start..]
+                    .iter()
+                    .map(|item| (item.is_dir, item.id.clone())),
+            );
             if seen.len() == before {
                 return Err(Error::Api("服务端重复返回同一批目录项".into()));
             }

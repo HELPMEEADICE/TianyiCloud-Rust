@@ -35,14 +35,8 @@ fn main() {
         let mut fs: *mut s::FspFileSystem = std::ptr::null_mut();
         // SAFETY: 设备名以 NUL 终止，参数与空回调表在删除卷之前保持有效。
         // 此处独占接收文件系统指针，诊断程序从不启动 dispatcher。
-        let status = unsafe {
-            (api.create)(
-                device_wide.as_ptr() as s::PWSTR,
-                &params,
-                &iface,
-                &mut fs,
-            )
-        };
+        let status =
+            unsafe { (api.create)(device_wide.as_ptr() as s::PWSTR, &params, &iface, &mut fs) };
         let last = std::io::Error::last_os_error();
         println!(
             "device={device:<22} prefix={:<22} -> NTSTATUS 0x{status:08X} fs_null={} lastError={last}",
