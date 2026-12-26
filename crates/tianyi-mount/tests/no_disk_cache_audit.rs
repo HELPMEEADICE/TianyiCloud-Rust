@@ -1,8 +1,8 @@
 //! 静态审计：挂载实现里不允许出现「把文件内容写本地磁盘」的代码路径
 //!
 //! 这是零磁盘文件缓存的回归护栏。它不能证明运行时绝对不落盘（操作系统、杀软、
-//! 第三方程序的行为不受我们控制），但能保证**本 crate 自己的代码**里不存在
-//! 这类调用：写文件、临时文件、SQLite 内容缓存、.part 之类。
+//! 第三方程序的行为不受我们控制），仅用于检测本 crate 源码里已知的写文件、
+//! 临时文件、SQLite 内容缓存、.part 等调用模式，不做跨函数数据流分析。
 //!
 //! 两个适配器也参与审计，只精确识别创建 FUSE 挂载目录与记录 WinFsp 设备目标的现有操作。
 
@@ -107,18 +107,50 @@ fn crate_sources_never_write_file_contents_to_disk() {
 /// * 文档注释里会**描述**被禁止的东西（例如"没有 .part 缓存"），不该算命中；
 /// * 测试模块里会往 mock TCP 连接 write_all、读临时目录，那不是产品路径。
 ///
-/// 这个函数只做"缩小扫描面"，不做任何放行名单——真正危险的调用都在产品代码里，
-/// 一旦出现必然被扫到。
+/// 只跳过本项目约定的顶层测试模块。按 rustfmt 格式，最外层右花括号独占一行
+/// 且没有缩进。测试项之后仍可能有生产代码，字符串内的 // 也不能截断整行。
 fn production_code(src: &str) -> String {
-    let cut = match src.find("#[cfg(test)]") {
-        Some(i) => &src[..i],
-        None => src,
-    };
-    cut.lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .map(|line| line.split("//").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut code = String::new();
+    let mut lines = src.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line == "#[cfg(test)]" && lines.peek() == Some(&"mod tests {") {
+            assert!(
+                lines.any(|s| s == "}"),
+                "无法识别测试模块的结尾，请检查审计范围"
+            );
+        } else if !line.trim_start().starts_with("//") {
+            code.push_str(line);
+            code.push('\n');
+        }
+    }
+    code
+}
+
+#[test]
+fn audit_resumes_after_test_items_and_keeps_calls_after_urls() {
+    let code = production_code(
+        r#"
+// File::create("documentation")
+#[cfg(test)]
+use std::io::Write;
+fn persist() {
+    std::fs::write("data", bytes);
+}
+#[cfg(test)]
+mod tests {
+    fn fixture() {
+        socket.write_all(bytes);
+    }
+}
+fn save() {
+    save_url("https://example.invalid/", File::create("cache"));
+}
+"#,
+    );
+    assert!(code.contains("File::create(\"cache\")"));
+    assert!(code.contains("std::fs::write("));
+    assert!(!code.contains("documentation"));
+    assert!(!code.contains("socket.write_all("));
 }
 
 #[test]
