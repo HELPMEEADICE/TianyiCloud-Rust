@@ -214,6 +214,8 @@ impl TianyiClient {
             headers.insert("Date", v);
         }
         if let Ok(v) = HeaderValue::from_str(&session_key) {
+            let mut v = v;
+            v.set_sensitive(true);
             headers.insert("SessionKey", v);
         }
         let xid = uuid::Uuid::new_v4().to_string();
@@ -229,6 +231,8 @@ impl TianyiClient {
             params_enc,
         );
         if let Ok(v) = HeaderValue::from_str(&sig) {
+            let mut v = v;
+            v.set_sensitive(true);
             headers.insert("Signature", v);
         }
         headers
@@ -283,12 +287,6 @@ impl TianyiClient {
 
         let us: UserSessionResp =
             serde_json::from_str(&text).map_err(|e| Error::Api(format!("parse session: {e}")))?;
-        log::info!(
-            "refresh_session ok: session_key_len={} session_secret_len={} family_key_len={} family_secret_len={} login_name={}",
-            us.session_key.len(), us.session_secret.len(),
-            us.family_session_key.len(), us.family_session_secret.len(),
-            us.login_name
-        );
         let mut session = lock_or_recover(&self.session);
         session.token.session_key = us.session_key;
         session.token.session_secret = us.session_secret;
@@ -321,7 +319,7 @@ impl TianyiClient {
         if let Ok(er) = serde_json::from_str::<RespErr>(&text) {
             if er.has_error() {
                 // 保留结构化 errorCode：refreshToken 失效时上层据此判定需要重新登录
-                log::warn!("token refresh failed: {}", er.message());
+                log::warn!("刷新令牌失败");
                 return Err(Error::from_resp(&er));
             }
         }
@@ -373,21 +371,6 @@ impl TianyiClient {
         let mut query: Vec<(String, String)> = crypto::client_suffix();
         query.extend(params.iter().map(|(k, v)| (k.clone(), v.clone())));
         let headers = self.signature_header(url, "GET", "", is_family);
-        log::debug!(
-            "signed GET {} is_family={} key={} secret_len={}",
-            url,
-            is_family,
-            headers
-                .get("SessionKey")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or(""),
-            headers
-                .get("Signature")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.len())
-                .unwrap_or(0),
-        );
-
         let resp = self
             .http
             .get(url)
@@ -404,10 +387,7 @@ impl TianyiClient {
         }
 
         if !status.is_success() {
-            return Err(Error::HttpStatus {
-                status: status.as_u16(),
-                body: text.chars().take(500).collect::<String>(),
-            });
+            return Err(Error::status(status));
         }
 
         // 业务错误
@@ -446,10 +426,7 @@ impl TianyiClient {
         }
 
         if !status.is_success() {
-            return Err(Error::HttpStatus {
-                status: status.as_u16(),
-                body: text.chars().take(500).collect::<String>(),
-            });
+            return Err(Error::status(status));
         }
 
         if let Ok(er) = serde_json::from_str::<RespErr>(&text) {
@@ -490,10 +467,7 @@ impl TianyiClient {
         }
 
         if !status.is_success() {
-            return Err(Error::HttpStatus {
-                status: status.as_u16(),
-                body: text.chars().take(500).collect::<String>(),
-            });
+            return Err(Error::status(status));
         }
 
         if let Ok(er) = serde_json::from_str::<RespErr>(&text) {
@@ -558,13 +532,7 @@ impl TianyiClient {
         let status = resp.status();
         let body = resp.bytes().await?;
         if !status.is_success() {
-            return Err(Error::HttpStatus {
-                status: status.as_u16(),
-                body: String::from_utf8_lossy(&body)
-                    .chars()
-                    .take(500)
-                    .collect::<String>(),
-            });
+            return Err(Error::status(status));
         }
         Ok(body)
     }
@@ -575,13 +543,7 @@ impl TianyiClient {
         let status = resp.status();
         let body = resp.bytes().await?;
         if !status.is_success() {
-            return Err(Error::HttpStatus {
-                status: status.as_u16(),
-                body: String::from_utf8_lossy(&body)
-                    .chars()
-                    .take(500)
-                    .collect::<String>(),
-            });
+            return Err(Error::status(status));
         }
         Ok(body)
     }
@@ -624,13 +586,7 @@ impl TianyiClient {
             };
 
             let text = match self.signed_get_json(&url, params, is_family).await {
-                Ok(t) => {
-                    log::info!(
-                        "listFiles resp: {}",
-                        t.chars().take(400).collect::<String>()
-                    );
-                    t
-                }
+                Ok(t) => t,
                 Err(Error::Session(_)) => {
                     // 标记会话失效，由上层统一刷新；这里直接返回错误，
                     // 调用方（ApiClient）会处理刷新重试
@@ -1225,5 +1181,30 @@ mod tests {
         assert_eq!(transfer.family_id(), "42");
         assert_eq!(transfer.account().username, "offline-a");
         assert!(!client.is_family());
+    }
+
+    #[tokio::test]
+    async fn error_diagnostics_exclude_response_body_and_url() {
+        let (base, _) = spawn_mock_server(200, 0, "offline-value").await;
+        let client = test_client();
+        // A connection refused error normally includes the whole signed URL.
+        let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = unused.local_addr().unwrap();
+        drop(unused);
+        let error = client
+            .post_raw(&format!("http://{addr}/?signature=offline-value"), &[])
+            .await
+            .unwrap_err();
+        assert!(!format!("{error} {error:?}").contains("offline-value"));
+        assert_eq!(
+            client.get_raw(&base, HashMap::new()).await.unwrap(),
+            "offline-value"
+        );
+        let (base, _) = spawn_mock_server(400, 1, "{}").await;
+        let error = client
+            .get_json(&base, HashMap::new(), false)
+            .await
+            .unwrap_err();
+        assert!(!format!("{error} {error:?}").contains("boom"));
     }
 }

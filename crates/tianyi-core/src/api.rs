@@ -10,12 +10,12 @@
 use crate::client::consts;
 use crate::client::TianyiClient;
 use crate::crypto;
-use crate::error::{Error, Result};
+use crate::error::{safe_message, Error, Result};
 use crate::models::*;
 use regex::Regex;
 
 /// 登录参数（密码登录）
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct LoginParam {
     pub lt: String,
     pub req_id: String,
@@ -27,7 +27,7 @@ pub struct LoginParam {
 }
 
 /// 二维码登录参数
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct QRParam {
     pub lt: String,
     pub req_id: String,
@@ -36,6 +36,18 @@ pub struct QRParam {
     pub uuid: String,
     pub encode_uuid: String,
     pub encry_uuid: String,
+}
+
+impl std::fmt::Debug for LoginParam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginParam").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for QRParam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QRParam").finish_non_exhaustive()
+    }
 }
 
 /// 登录回调类型（用于向 UI 报告验证码/二维码状态）
@@ -82,11 +94,11 @@ async fn init_base_params(http: &reqwest::Client) -> Result<LoginParam> {
         )
         .send()
         .await
-        .map_err(|e| Error::Login(format!("unifyLoginForPC: {e}")))?;
+        .map_err(|e| Error::Login(format!("unifyLoginForPC: {}", e.without_url())))?;
     let text = resp
         .text()
         .await
-        .map_err(|e| Error::Login(format!("page body: {e}")))?;
+        .map_err(|e| Error::Login(format!("page body: {}", e.without_url())))?;
 
     let captcha_token = extract_param(&text, r"'captchaToken' value='(.+?)'")
         .ok_or_else(|| Error::Login("captchaToken not found".into()))?;
@@ -262,7 +274,7 @@ pub async fn login_by_password(
     if login.to_url.is_empty() {
         return Err(Error::Login(format!(
             "login failed, no toUrl: {}",
-            login.msg
+            safe_message(&login.msg)
         )));
     }
 
@@ -282,19 +294,15 @@ async fn get_session(http: &reqwest::Client, redirect_url: &str) -> Result<AppSe
         .send()
         .await?;
     let text = resp.text().await?;
-    log::info!(
-        "getSessionForPC redirectURL={} resp={}",
-        redirect_url.chars().take(150).collect::<String>(),
-        text.chars().take(300).collect::<String>()
-    );
-
     let token: AppSessionResp =
         serde_json::from_str(&text).map_err(|e| Error::Login(format!("parse session: {e}")))?;
     if token.has_error() || token.session_key.is_empty() {
-        let msg = if token.res_message.is_empty() {
-            text.clone()
+        let msg = if text.contains("LoginRespIsNull") {
+            "LoginRespIsNull".to_owned()
+        } else if token.res_message.is_empty() {
+            "missing session key".to_owned()
         } else {
-            token.res_message.clone()
+            safe_message(&token.res_message)
         };
         return Err(Error::Login(format!("getSession failed: {msg}")));
     }
@@ -326,7 +334,7 @@ async fn get_session_from_brief(http: &reqwest::Client) -> Result<AppSessionResp
         {
             Ok(r) => r,
             Err(e) => {
-                log::warn!("getUserBriefInfo {url} failed: {e}");
+                log::warn!("getUserBriefInfo failed: {}", e.without_url());
                 continue;
             }
         };
@@ -338,10 +346,7 @@ async fn get_session_from_brief(http: &reqwest::Client) -> Result<AppSessionResp
         let session_key = v["sessionKey"].as_str().unwrap_or("").to_string();
         let login_name = v["loginName"].as_str().unwrap_or("").to_string();
         if session_key.is_empty() {
-            log::warn!(
-                "getUserBriefInfo no sessionKey: {}",
-                text.chars().take(200).collect::<String>()
-            );
+            log::warn!("getUserBriefInfo 缺少会话字段");
             continue;
         }
         let resp = AppSessionResp {
@@ -445,7 +450,7 @@ pub async fn check_qr_status(
         -11002 => Ok((QrStatus::Scanned, None)),
         -103 => Err(Error::Login(format!(
             "qr poll param error: {}",
-            v["msg"].as_str().unwrap_or("")
+            safe_message(v["msg"].as_str().unwrap_or(""))
         ))),
         other => Err(Error::Login(format!("qr login failed status {other}"))),
     }
@@ -511,13 +516,6 @@ pub async fn poll_qr_login(
 
 /// 从 AppSessionResp 构造 TokenInfo
 pub fn token_from_session(session: &AppSessionResp) -> TokenInfo {
-    log::info!(
-        "token_from_session: session_key_len={} session_secret_len={} family_key_len={} family_secret_len={} access_token_len={} refresh_token_len={} login_name={}",
-        session.session_key.len(), session.session_secret.len(),
-        session.family_session_key.len(), session.family_session_secret.len(),
-        session.access_token.len(), session.refresh_token.len(),
-        session.login_name
-    );
     TokenInfo {
         access_token: session.access_token.clone(),
         refresh_token: session.refresh_token.clone(),

@@ -20,7 +20,7 @@ pub const SESSION_INVALID_CODE_NAMES: &[&str] = &[
 pub enum Error {
     /// HTTP 请求失败
     #[error("http error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
 
     /// 天翼云 API 返回的业务错误
     #[error("api error: {0}")]
@@ -45,7 +45,7 @@ pub enum Error {
     HttpStatus {
         /// HTTP 状态码
         status: u16,
-        /// 响应体（已截断，仅用于日志与提示）
+        /// 安全的状态说明，不包含响应体
         body: String,
     },
 
@@ -110,7 +110,51 @@ pub enum Error {
     Other(String),
 }
 
+impl From<reqwest::Error> for Error {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(error.without_url())
+    }
+}
+
+/// 服务端说明可能回显请求头、签名或跳转地址。只用于简短的错误说明，不能传入响应正文。
+pub fn safe_message(message: &str) -> String {
+    let normalized: String = message
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if message.contains("://")
+        || [
+            "token",
+            "sessionsecret",
+            "sessionkey",
+            "cookie",
+            "authorization",
+            "bearer",
+            "password",
+            "signature",
+            "redirecturl",
+        ]
+        .iter()
+        .any(|field| normalized.contains(field))
+    {
+        return "远端错误详情已隐藏".into();
+    }
+    message
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(256)
+        .collect()
+}
+
 impl Error {
+    pub(crate) fn status(status: reqwest::StatusCode) -> Self {
+        Self::HttpStatus {
+            status: status.as_u16(),
+            body: status.canonical_reason().unwrap_or("HTTP error").to_owned(),
+        }
+    }
+
     /// 构造带结构化错误码的 API 错误
     pub fn api_coded(code: i64, code_name: impl Into<String>, message: impl Into<String>) -> Self {
         Error::ApiCoded {
@@ -145,7 +189,18 @@ impl Error {
             code_name = err.code.clone();
         }
 
-        let message = err.message();
+        let raw = err.message();
+        let message = if raw.to_ascii_lowercase().contains("invalid_session_key") {
+            "invalid_session_key".to_owned()
+        } else {
+            safe_message(&raw)
+        };
+        if !SESSION_INVALID_CODE_NAMES
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(&code_name))
+        {
+            code_name = safe_message(&code_name);
+        }
         if code == 0 && code_name.is_empty() {
             Error::Api(message)
         } else {
@@ -312,5 +367,27 @@ mod tests {
         assert!(matches!(a, Error::Api(ref m) if m == "boom"));
         let b: Error = String::from("boom").into();
         assert!(matches!(b, Error::Api(ref m) if m == "boom"));
+    }
+
+    #[test]
+    fn remote_errors_and_credential_debug_hide_sensitive_fields() {
+        for message in [
+            "access_token=offline-value",
+            "Cookie: offline-value",
+            "https://invalid.local/?q=offline-value",
+            "sEssion_Key: offline-value",
+        ] {
+            let err = Error::from_resp(&RespErr {
+                res_message: message.into(),
+                ..Default::default()
+            });
+            assert!(!format!("{err:?} {err}").contains("offline-value"));
+        }
+        let token = crate::TokenInfo {
+            access_token: "offline-value".into(),
+            ..Default::default()
+        };
+        assert!(!format!("{token:?}").contains("offline-value"));
+        assert_eq!(safe_message("quota exceeded"), "quota exceeded");
     }
 }

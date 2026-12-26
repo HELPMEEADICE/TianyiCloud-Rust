@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 /// 每个字段都带 `#[serde(default)]`：账号文件是跨版本共用的，少一个字段就让整份
 /// `accounts.json` 解析失败，等于所有已保存的登录态一起丢；按空串兜底的成本则只是一次
 /// 重新登录。新增字段时同样必须带默认值。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenInfo {
     #[serde(default)]
     pub access_token: String,
@@ -112,7 +112,7 @@ pub struct UploadUrlsResp {
 }
 
 /// 单个分片上传 URL 信息
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadUrlsData {
     pub request_url: String,
@@ -153,7 +153,7 @@ pub struct CommitFile {
 }
 
 /// 旧版上传创建响应（对应 CreateUploadFileResp）
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateUploadFileResp {
     pub upload_file_id: i64,
@@ -238,7 +238,7 @@ pub struct FamilyInfo {
 }
 
 /// 下载链接响应
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadUrlResp {
     pub file_download_url: String,
@@ -261,7 +261,7 @@ pub struct EncryptConfData {
 }
 
 /// 登录提交响应
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginResp {
     pub msg: String,
@@ -270,7 +270,7 @@ pub struct LoginResp {
 }
 
 /// 会话刷新响应（对应 UserSessionResp）
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserSessionResp {
     #[serde(rename = "res_code")]
@@ -286,7 +286,7 @@ pub struct UserSessionResp {
 }
 
 /// 登录完整响应（对应 AppSessionResp）
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSessionResp {
     #[serde(rename = "res_code")]
@@ -445,3 +445,23 @@ impl Cloud189Id {
         }
     }
 }
+
+// 这些响应中的地址本身可能携带授权信息。即使使用 Debug 也不输出字段值。
+macro_rules! private_debug {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($ty)).finish_non_exhaustive()
+            }
+        }
+    )+};
+}
+private_debug!(
+    TokenInfo,
+    UserSessionResp,
+    AppSessionResp,
+    UploadUrlsData,
+    DownloadUrlResp,
+    LoginResp,
+    CreateUploadFileResp
+);
