@@ -34,7 +34,7 @@ def measure():
             assert not tree.root_node.has_error, path
             lines = data.decode("utf8").splitlines()
             tests = set()
-            if "tests" in path.parts or path.name == "ui_tests.rs":
+            if "tests" in path.parts or path.name == "tests.rs" or path.name.endswith("_tests.rs"):
                 tests.update(range(len(lines)))
             for n in nodes(tree.root_node):
                 if n.type != "attribute_item":
