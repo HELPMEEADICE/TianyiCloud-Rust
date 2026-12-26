@@ -12,7 +12,6 @@ use tianyi_core::client::TianyiClient;
 use tianyi_core::config::{AppConfig, ThemeMode};
 use tianyi_core::file;
 use tianyi_core::models::{AccountConfig, TokenInfo};
-use tianyi_core::task::TaskStatus;
 
 /// 不论用户是否勾选保存，本次会话始终使用刚登录取得的凭据。
 fn signed_in_account(
@@ -654,7 +653,7 @@ impl Controller {
                 .collect::<Vec<_>>()
         });
         for id in waiting {
-            self.tasks.transition(id, TaskStatus::Paused);
+            self.tasks.pause_local(id);
         }
         lock_or_recover(&self.rate_samples).clear();
         let previous = lock_or_recover(&self.client).take();

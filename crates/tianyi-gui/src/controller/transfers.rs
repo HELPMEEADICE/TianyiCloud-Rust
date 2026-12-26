@@ -164,12 +164,9 @@ impl Controller {
                 if !current() {
                     break;
                 }
-                this.tasks.update(ids[index], |task| {
-                    if task.direction == TaskDirection::Upload && task.local_path == path {
-                        task.file_size = size;
-                    }
-                });
-                this.dirty.store(true, Ordering::SeqCst);
+                if this.tasks.set_local_upload_size(ids[index], &path, size) {
+                    this.dirty.store(true, Ordering::SeqCst);
+                }
             }
         })
     }
@@ -203,7 +200,7 @@ impl Controller {
             let mut active = lock_or_recover(&self.controls);
             if self.shutting_down.load(Ordering::SeqCst) || self.login.current() != scope.login {
                 drop(active);
-                self.tasks.transition(task_id, TaskStatus::Paused);
+                self.tasks.pause_local(task_id);
                 return;
             }
             let std::collections::hash_map::Entry::Vacant(slot) = active.entry(task_id) else {
@@ -226,7 +223,7 @@ impl Controller {
                     // 关窗由 begin_close 统一暂停。调度器异常关闭时也保留可恢复的任务。
                     if this.release_transfer(task_id, &control)
                         && !this.shutting_down.load(Ordering::SeqCst)
-                        && this.tasks.transition(task_id, TaskStatus::Paused)
+                        && this.tasks.pause_local(task_id)
                     {
                         this.dirty.store(true, Ordering::SeqCst);
                         this.notice("error", t("error.scheduler_closed"));
@@ -252,7 +249,7 @@ impl Controller {
                     log::warn!("读取传输设置失败，使用默认值：{e}");
                     AppConfig::default_config()
                 });
-                tasks.try_start(task_id).map(|lease| (lease, cfg))
+                tasks.try_start_local(task_id).map(|lease| (lease, cfg))
             })
             .await;
             let Ok(Ok((lease, cfg))) = claim else {
@@ -401,11 +398,15 @@ impl Controller {
         if !task.status.can_pause() {
             return;
         }
-        if let Some(control) = lock_or_recover(&self.controls).get(&id) {
+        let control = lock_or_recover(&self.controls).get(&id).cloned();
+        let paused = if let Some(control) = control {
             // 正在运行时只在检查点挂起，连接与会话保留。
             control.pause();
-        }
-        if self.tasks.transition(id, TaskStatus::Paused) {
+            self.tasks.pause_local(id)
+        } else {
+            self.tasks.transition(id, TaskStatus::Paused)
+        };
+        if paused {
             self.notice("info", tf("toast.paused", &[("name", &task.file_name)]));
         }
         self.refresh_transfers();
@@ -435,7 +436,7 @@ impl Controller {
                 let ready = if self.tasks.is_running_here(id) {
                     self.tasks.transition(id, TaskStatus::Running)
                 } else {
-                    self.tasks.requeue(id)
+                    self.tasks.requeue_local(id)
                 };
                 if !ready {
                     self.refresh_transfers();
@@ -683,10 +684,10 @@ impl Controller {
         self.search.invalidate();
         self.transfer_permits.close();
         let transitions = self.tasks.inspect(|tasks| close_transitions(tasks, &owned));
-        for (id, status) in &transitions {
-            // 快照之后已完成的任务不得再被强制覆盖为暂停。
-            self.tasks.transition(*id, *status);
-        }
+        let paused = transitions
+            .iter()
+            .filter(|(id, _)| self.tasks.pause_local(*id))
+            .count();
         // 最后一次"等价于重启恢复"的归并：兜住上面那一瞬间才转成 Running 的任务。
         self.tasks.mark_interrupted_as_paused();
         // 关窗路径**必须**显式 flush，因为它是唯一一个"不保证由状态转换顺带落盘"的出口：
@@ -697,7 +698,7 @@ impl Controller {
         // `flush_progress` 故意不按 `pending` 门控（理由见 core 侧同名注释）：关窗只发生
         // 一次，多付一次 fsync 远小于丢进度。
         self.tasks.flush_progress();
-        log::info!("关窗：{} 个任务已归一化为已暂停", transitions.len());
+        log::info!("关窗：{paused} 个任务已归一化为已暂停");
     }
 }
 /// 关窗时任务应落成的状态；`None` 表示无需改动
