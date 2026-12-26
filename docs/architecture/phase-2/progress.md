@@ -17,7 +17,12 @@
 | [#6](https://github.com/HELPMEEADICE/TianyiCloud-Rust/actions/runs/51944063173) | `c78f17c57c4c0073b86da016d3b7fbb79b79cd95` | Windows 和 Ubuntu 快速验证通过，source 在挂载快照和重排测试的两处断言报格式错误，b271950 修复 |
 | [#7](https://github.com/HELPMEEADICE/TianyiCloud-Rust/actions/runs/51944730458) | `8247bfc990e6b76cf9ad0953abe52b0f6051c771` | 快速矩阵成功。锁竞争与打开失败、修订冲突、显式命令错误及注销保护完成回归。未执行 GUI、MSRV 和 Release |
 | [#8](https://github.com/HELPMEEADICE/TianyiCloud-Rust/actions/runs/51945159337) | `49899e6ffd45d13d7228c48c3c1d4e1fc0fa08c2` | 两端工作区测试在 event_tests.rs:19 清理目录遇到 DirectoryNotEmpty。严格 Clippy、源码、MSRV 和两端 Release 成功。工作区后续构建、内核、特性隔离和压力步骤未执行。1ada21d 先销毁测试运行时，等待注销事务完成再严格检查目录清理 |
+| [#9](https://github.com/HELPMEEADICE/TianyiCloud-Rust/actions/runs/51946207060) | `e3efdf262851f2dc07963423d54b30b739f6806d` | 快速验证成功。Windows 445 通过、既有驱动测试 2 忽略，Ubuntu 428 通过。两端严格 Clippy 和 source 通过。两端逐项确认硬链接、秒传截断、同步替换和排队确认用例，未包含 GUI、MSRV 或 Release |
 
 首次退出 6 的原始原因未定，未扩大等待时间。普通读取无需竞争任务表写锁，锁轮询复用句柄。写入方仍需在锁内重读和检查修订。八进程压力脚本只额外报告错误分类。
 
 交叉复核还发现中途同步后排队归属会随同编号的新任务变化，秒传标志存在宽整数截断风险，Windows 下载前缀缺少硬链接保护。分别由 a7ae7ff、0a4da15、e3efdf2，cfc30c8 和 1ba82e3 处理。69b5ddc 使用独立管理器和真实 GUI 测试窗口复现替换后关窗的顺序。最终工作区矩阵需同时复验沙箱清理与这些保护。
+
+## 交付提交的核对方法
+
+最后一批代码之后的提交仅更新文档。按[阶段清单](commits.md)找到清单提交，再核对该提交在 [Refactor CI](https://github.com/HELPMEEADICE/TianyiCloud-Rust/actions/workflows/refactor-ci.yml?query=branch%3Arefactor%2Farchitecture-decoupling) 的完整运行。交付回复列出最终 SHA、对应的 Actions 链接与逐项结果，避免把生成清单之前的快速检查当作验收。具体要求见[验证索引](testing.md)。
