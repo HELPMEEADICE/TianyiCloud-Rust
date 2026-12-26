@@ -37,7 +37,7 @@
 //!
 //! 一张表两向索引，**ino 由本模块自己分配**（从 2 递增，1 恒为根）：
 //!
-//! * `by_ino: HashMap<u64, InodeRecord>` —— FUSE 的 `ino` → 条目 + 它的路径段 + 父 ino；
+//! * `by_ino: HashMap<u64, InodeRecord>` —— FUSE 的 `ino` → 条目及父 ino；
 //! * `by_id: HashMap<String, u64>` —— 云端对象 id → `ino`（同一个对象无论从哪条路径
 //!   命中都是同一个 ino，这是内核判断「是不是同一个文件」的依据）。
 //!
@@ -84,7 +84,6 @@ use crate::fs::CloudFs;
 use crate::inode::{FileHandles, InodeTable};
 use crate::meta::Entry;
 use crate::mount::{MountOptions, MountTarget, PlatformMount};
-use crate::paths;
 use crate::runtime;
 use fuser::{
     consts::FOPEN_DIRECT_IO, FileAttr, FileType, Filesystem, KernelConfig, MountOption, ReplyAttr,
@@ -434,19 +433,9 @@ impl CloudFuse {
         }
     }
 
-    /// 把内核给的名字变成一段合法的云端路径段
-    ///
-    /// FUSE 的 `name` 理论上不含 `/`，但仍然过一遍 [crate::paths::split_remote_path]：
-    /// 它会把 `..` 拒掉、把空段与 `.` 丢掉，于是「内核传来的名字」永远不可能把解析带出
-    /// 父目录之外。返回 None 表示这个名字不可能对应云端对象。
-    fn child_segments(parent: &[String], name: &str) -> Option<Vec<String>> {
-        let mut segments = parent.to_vec();
-        let mut parts = paths::split_remote_path(name).ok()?;
-        if parts.len() != 1 {
-            return None;
-        }
-        segments.append(&mut parts);
-        Some(segments)
+    /// 回调只接受父目录中的一个显示名。使用父 ID 查询，无需重建祖先路径。
+    fn valid_child(name: &str) -> bool {
+        !matches!(name, "" | "." | "..") && !name.contains(['\\', '/', '\0'])
     }
 }
 
@@ -502,17 +491,17 @@ impl Filesystem for CloudFuse {
             );
             return;
         }
-        let Some(segments) = Self::child_segments(&parent_rec.segments, name) else {
+        if !Self::valid_child(name) {
             reply.error(posix::ENOENT);
             return;
-        };
+        }
         match cloud_op(self.cloud.listing(&parent_rec.entry.id)) {
             Ok(listing) => {
                 let Some(entry) = listing.lookup(name) else {
                     reply.error(posix::ENOENT);
                     return;
                 };
-                let ino = self.inodes.ensure(entry.clone(), segments, parent, true);
+                let ino = self.inodes.ensure(entry.clone(), parent, true);
                 reply.entry(&ENTRY_TTL, &attr_of(ino, entry, req.uid(), req.gid()), 0);
             }
             Err(code) => reply.error(code),
@@ -717,7 +706,7 @@ impl Filesystem for CloudFuse {
         offset: i64,
         mut reply: ReplyDirectory,
     ) {
-        let Some(rec) = self.inodes.record(ino).cloned() else {
+        let Some(rec) = self.inodes.record(ino) else {
             reply.error(posix::ENOENT);
             return;
         };
@@ -733,27 +722,25 @@ impl Filesystem for CloudFuse {
             }
         };
 
+        let parent = rec.parent;
         let mut index = offset.max(0) as usize;
         loop {
             let (child_ino, kind, name, next) = match index {
-                0 => (ino, FileType::Directory, ".".to_string(), 1usize),
-                1 => (rec.parent, FileType::Directory, "..".to_string(), 2usize),
+                0 => (ino, FileType::Directory, ".", 1usize),
+                1 => (parent, FileType::Directory, "..", 2usize),
                 n => match listing.entries.get(n - 2) {
-                    Some(child) => match Self::child_segments(&rec.segments, &child.name) {
-                        Some(segments) => {
-                            let found = self.inodes.ensure(child.clone(), segments, ino, false);
-                            (found, kind_of(child), child.name.clone(), n + 1)
-                        }
-                        // 云端名字脏到不能当路径段：跳过它，而不是让整个目录失败
-                        None => {
+                    Some(child) => {
+                        if !Self::valid_child(&child.name) {
                             index = n + 1;
                             continue;
                         }
-                    },
+                        let found = self.inodes.ensure(child.clone(), ino, false);
+                        (found, kind_of(child), child.name.as_str(), n + 1)
+                    }
                     None => break,
                 },
             };
-            if reply.add(child_ino, next as i64, kind, name.as_str()) {
+            if reply.add(child_ino, next as i64, kind, name) {
                 // 缓冲区满了：内核会带着 offset 再来一次
                 break;
             }
@@ -905,6 +892,14 @@ impl Filesystem for CloudFuse {
 mod tests {
     use super::*;
     use crate::inode::test_entry as entry;
+
+    #[test]
+    fn children_must_be_single_display_names() {
+        for name in ["", ".", "..", "a/b", "\\a", "a\0b", "a\\.."] {
+            assert!(!CloudFuse::valid_child(name));
+        }
+        assert!(CloudFuse::valid_child("照片 (1).jpg"));
+    }
 
     #[test]
     fn only_missing_cloud_objects_map_to_enoent() {
