@@ -196,6 +196,12 @@ struct UploadCalls {
 async fn mock_upload_client(
     existing: bool,
 ) -> (TianyiClient, Arc<UploadCalls>, tokio::task::JoinHandle<()>) {
+    mock_upload_flag(serde_json::json!(u8::from(existing))).await
+}
+
+async fn mock_upload_flag(
+    flag: serde_json::Value,
+) -> (TianyiClient, Arc<UploadCalls>, tokio::task::JoinHandle<()>) {
     use crate::config::AppConfig;
     use crate::models::{AccountConfig, TokenInfo};
     let calls = Arc::new(UploadCalls::default());
@@ -214,6 +220,7 @@ async fn mock_upload_client(
             };
             let calls = tracked.clone();
             let server_base = server_base.clone();
+            let flag = flag.clone();
             tokio::spawn(async move {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 // 只读请求头（到 \r\n\r\n），避免等待 keep-alive 关闭连接
@@ -289,7 +296,16 @@ async fn mock_upload_client(
                     }
                 } else if path.starts_with("/person/initMultiUpload") {
                     calls.inits.fetch_add(1, Ordering::SeqCst);
-                    serde_json::json!({"code":"SUCCESS","data":{"uploadFileId":"U1","fileDataExists":u8::from(existing),"uploadType":0,"uploadHost":""}}).to_string()
+                    serde_json::json!({
+                        "code": "SUCCESS",
+                        "data": {
+                            "uploadFileId": "U1",
+                            "fileDataExists": flag,
+                            "uploadType": 0,
+                            "uploadHost": ""
+                        }
+                    })
+                    .to_string()
                 } else if path.starts_with("/person/getMultiUploadUrls")
                     && calls.wrong_part.load(Ordering::SeqCst)
                 {
@@ -1310,6 +1326,50 @@ async fn rapid_miss_reuses_init_and_empty_source_sends_no_extra_bytes() {
     assert_eq!(calls.inits.load(Ordering::SeqCst), 1);
     assert_eq!(calls.commits.load(Ordering::SeqCst), 1);
     assert_eq!(&*calls.puts.lock().unwrap(), &[("/part1".into(), 0)]);
+}
+
+#[tokio::test]
+async fn legacy_init_without_a_rapid_flag_still_requires_upload() {
+    let body = r#"{"data":{"uploadFileId":"plain"}}"#;
+    let (base, server) = crate::client::scripted_server(vec![body]).await;
+    let client = test_client();
+    client.set_upload_base(&base);
+    let hash = crypto::md5_hex(b"abc");
+    let parts = std::slice::from_ref(&hash);
+    let init = init_multipart_upload(&client, "0", "sample", 3, &hash, parts, 3)
+        .await
+        .unwrap();
+    assert_eq!(init.file_data_exists, 0);
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn invalid_rapid_upload_flags_cannot_skip_put_and_trigger_commit() {
+    for flag in [
+        serde_json::json!(4_294_967_297_i64),
+        serde_json::json!(-4_294_967_295_i64),
+        serde_json::json!(u64::MAX),
+        serde_json::json!(1.5),
+    ] {
+        let (client, calls, server) = mock_upload_flag(flag).await;
+        let result = upload_source(
+            &client,
+            "0",
+            &MemoryUpload {
+                name: "sample",
+                data: b"abc",
+            },
+            &UploadOptions::default(),
+            Arc::new(|_| panic!("unexpected progress")),
+            &TransferControl::new(),
+        )
+        .await;
+        server.abort();
+        assert!(matches!(result, Err(crate::Error::Api(_))));
+        assert_eq!(calls.inits.load(Ordering::SeqCst), 1);
+        assert!(calls.puts.lock().unwrap().is_empty());
+        assert_eq!(calls.commits.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test]

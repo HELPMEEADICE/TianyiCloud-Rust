@@ -42,11 +42,19 @@ pub async fn init_multipart_upload(
     if upload_file_id.is_empty() {
         return Err(Error::Api("initMultiUpload: no uploadFileId".into()));
     }
+    // 缺失标记沿用普通上传。直接截断宽整数可能把异常值转换成秒传命中标记 1。
+    let file_data_exists = match &data["fileDataExists"] {
+        serde_json::Value::Null => 0,
+        value => value
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| Error::Api("initMultiUpload: invalid fileDataExists".into()))?,
+    };
     Ok(InitMultiUploadResp {
         upload_type: data["uploadType"].as_i64().unwrap_or(0) as i32,
         upload_host: data["uploadHost"].as_str().unwrap_or("").to_string(),
         upload_file_id,
-        file_data_exists: data["fileDataExists"].as_i64().unwrap_or(0) as i32,
+        file_data_exists,
     })
 }
 
