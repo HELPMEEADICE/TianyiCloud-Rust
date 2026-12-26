@@ -234,14 +234,14 @@ fn strip_trailing_newline(s: &str) -> String {
 #[cfg(unix)]
 fn read_password_fd(fd: i32) -> CliResult<String> {
     extern "C" {
-        fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
+        fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
     }
     // 参数是未经验证的整数，不能据此构造拥有或借用文件描述符的 Rust 类型。
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
         // SAFETY: read 仅在本次调用内写入此独占缓冲区。无效编号由内核返回 EBADF。
-        let n = unsafe { read(fd, chunk.as_mut_ptr(), chunk.len()) };
+        let n = unsafe { read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
         if n == 0 {
             break;
         }
