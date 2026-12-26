@@ -24,25 +24,31 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// 代价：崩在 write 与 rename 之间会留下一个孤儿 `<name>.tmp-<pid>-<序号>`。这类残留
 /// 只能靠唯一名避开互相覆盖，**不能**靠写之前删掉同前缀文件来收——那删掉的正是别人
 /// 此刻正在写的那个。
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = sibling_path(path, &format!("tmp-{}-{seq}", std::process::id()));
-    let done = write_tmp(&tmp, path, bytes);
-    if done.is_err() {
-        // 失败路径自己收尾：否则磁盘写满这类持续故障会在配置目录里越堆越多
-        let _ = std::fs::remove_file(&tmp);
-    }
-    done
-}
-
-/// 写临时文件并 rename 到目标（`write_atomic` 的实体）
-fn write_tmp(tmp: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut file = std::fs::File::create(tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    std::fs::rename(tmp, path)
+    // PID 重用时可能碰到旧进程留下的临时文件。只清理由本次调用创建的文件。
+    let (tmp, mut file) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = sibling_path(path, &format!("tmp-{}-{seq}", std::process::id()));
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 /// 损坏文件的留档名：`config.json` + `corrupt-1` → `config.json.corrupt-1`
@@ -142,5 +148,18 @@ mod tests {
         assert!(left.is_empty(), "rename 之后不应残留临时文件：{left:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_replace_cleans_up_only_its_own_temp() {
+        let dir = tmp_dir("failure");
+        let dest = dir.join("directory");
+        std::fs::create_dir(&dest).unwrap();
+        let other = sibling_path(&dest, "tmp-other");
+        std::fs::write(&other, b"keep").unwrap();
+        assert!(write_atomic(&dest, b"new").is_err());
+        assert_eq!(std::fs::read(&other).unwrap(), b"keep");
+        assert_eq!(leftovers(&dir).len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

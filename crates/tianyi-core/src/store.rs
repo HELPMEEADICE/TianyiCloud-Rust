@@ -16,6 +16,7 @@
 
 use crate::config::{Accounts, AppConfig, AppStore};
 use crate::error::{Error, Result};
+pub use crate::fsutil::write_atomic;
 use crate::lock_or_recover;
 use crate::models::TokenInfo;
 use std::path::{Path, PathBuf};
