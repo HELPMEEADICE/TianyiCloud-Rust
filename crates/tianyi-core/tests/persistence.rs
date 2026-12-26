@@ -343,3 +343,54 @@ fn tasks_survive_manager_restart() {
         "重启后 next_id 必须接在已有 id 之后，实际 {next}"
     );
 }
+
+#[test]
+fn interleaved_task_writers_keep_the_latest_unrelated_rows() {
+    let tmp = TempDir::new("two-writers");
+    let path = tmp.path().join("tasks.json");
+    let first = TaskManager::new(Some(path.clone()));
+    let id = first.enqueue(task(0, "first")).unwrap();
+    let second = TaskManager::new(Some(path.clone()));
+
+    assert!(first.transition(id, TaskStatus::Running));
+    let other = second.enqueue(task(0, "second")).unwrap();
+    first.set_progress(id, 512, 2_048, 1_000);
+    assert!(first.flush_progress());
+    assert!(second.transition(other, TaskStatus::Canceled));
+    assert!(first.transition(id, TaskStatus::Paused));
+
+    // 旧程序直接读取任务数组，仍应看到全部记录及各自的最新状态。
+    let rows: Vec<Task> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(rows[0].status, TaskStatus::Paused);
+    assert_eq!(rows[0].bytes_done, 512);
+    assert_eq!(rows[1].id, other);
+    assert_eq!(rows[1].status, TaskStatus::Canceled);
+}
+
+#[test]
+fn a_failed_write_can_retry_the_latest_local_change() {
+    let tmp = TempDir::new("write-retry");
+    let path = tmp.path().join("tasks.json");
+    let backup = tmp.path().join("backup");
+    let tasks = TaskManager::new(Some(path.clone()));
+    let id = tasks.enqueue(task(0, "retry")).unwrap();
+    let writes = tasks.persist_writes();
+
+    // 目录不可用作 JSON 文件，在两个平台上都能确定地制造 I/O 错误。
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    tasks.update(id, |row| row.file_size = 4_096);
+    tasks.update(id, |row| row.file_size = 8_192);
+    assert!(!tasks.flush_progress());
+    assert_eq!(tasks.persist_writes(), writes);
+    assert_eq!(tasks.get(id).unwrap().file_size, 8_192);
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(backup, &path).unwrap();
+    assert!(tasks.flush_progress());
+    assert_eq!(tasks.persist_writes(), writes + 1);
+    let reloaded = TaskManager::new(Some(path));
+    assert_eq!(reloaded.get(id).unwrap().file_size, 8_192);
+}
