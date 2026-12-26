@@ -233,14 +233,29 @@ fn strip_trailing_newline(s: &str) -> String {
 
 #[cfg(unix)]
 fn read_password_fd(fd: i32) -> CliResult<String> {
-    use std::os::unix::io::FromRawFd;
-    // SAFETY: 调用方通过 --password-fd 显式交给我们一个已打开的可读描述符；
-    // 这里用 forget 避免 drop 时把调用方的 fd 关掉（我们只是借用）。
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let mut buf = String::new();
-    let read = file.read_to_string(&mut buf);
-    std::mem::forget(file);
-    read?;
+    extern "C" {
+        fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
+    }
+    // 参数是未经验证的整数，不能据此构造拥有或借用文件描述符的 Rust 类型。
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        // SAFETY: read 仅在本次调用内写入此独占缓冲区。无效编号由内核返回 EBADF。
+        let n = unsafe { read(fd, chunk.as_mut_ptr(), chunk.len()) };
+        if n == 0 {
+            break;
+        }
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+        bytes.extend_from_slice(&chunk[..n as usize]);
+    }
+    let buf = String::from_utf8(bytes)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
     let pwd = strip_trailing_newline(&buf);
     if pwd.is_empty() {
         return Err(CliError::usage(format!("文件描述符 {fd} 没有读到密码")));
@@ -306,6 +321,21 @@ mod tests {
         assert_eq!(strip_trailing_newline("pw  \r\n"), "pw  ");
         assert_eq!(strip_trailing_newline("pw"), "pw");
         assert_eq!(strip_trailing_newline(""), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descriptor_input_rejects_invalid_numbers_and_leaves_ownership_with_caller() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        assert!(read_password_fd(-1).is_err());
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all("临时输入  \r\n".as_bytes()).unwrap();
+        drop(writer);
+        assert_eq!(read_password_fd(reader.as_raw_fd()).unwrap(), "临时输入  ");
+        assert!(reader.peer_addr().is_ok());
     }
 
     #[test]
