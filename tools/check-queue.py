@@ -57,14 +57,18 @@ def exercise(exe, workers):
                         and row.get("queued_only") is True and row.get("status") == "pending"
                         and row.get("name") == source.name
                         and row.get("size") == source.stat().st_size):
-                    return status, task_id
-            return status, None
+                    return status, task_id, None
+            # Only report stable categories. Never echo the envelope, paths or raw stderr.
+            error = output.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            category = code if code in ("CONFIG", "LOCAL_IO", "CONFLICT") else "OTHER"
+            return status, None, category
 
         started = perf_counter()
         with ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(upload, sources))
         elapsed_ms = round((perf_counter() - started) * 1000, 2)
-        returned = [i for _, i in results if i is not None]
+        returned = [i for _, i, _ in results if i is not None]
         disk_json = cfg / "tasks.json"
         try:
             rows = json.loads(disk_json.read_bytes())
@@ -74,7 +78,7 @@ def exercise(exe, workers):
         except (ValueError, OSError, KeyError, TypeError):
             rows, persisted = [], []
         matched = 0
-        for source, (_, tid) in zip(sources, results):
+        for source, (_, tid, _) in zip(sources, results):
             if tid is None:
                 continue
             matches = sum(
@@ -95,8 +99,9 @@ def exercise(exe, workers):
         valid = (len(returned) == workers and len(set(returned)) == workers
                  and sorted(returned) == persisted and matched == workers and valid_query)
         return {"batch_ms": elapsed_ms,
-                "upload_exit_codes": dict(Counter(rc for rc, _ in results)),
-                "returned_ids_by_input": [i for _, i in results],
+                "upload_exit_codes": dict(Counter(rc for rc, _, _ in results)),
+                "upload_error_codes": dict(Counter(code for _, _, code in results if code)),
+                "returned_ids_by_input": [i for _, i, _ in results],
                 "unique_ids": len(set(returned)), "persisted_ids": persisted,
                 "matched_inputs": matched, "tasks_exit_code": query_rc,
                 "tasks_query_matches_disk": valid_query, "active": active, "ok": valid}
