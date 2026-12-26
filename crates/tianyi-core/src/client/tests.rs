@@ -481,3 +481,61 @@ async fn invalid_session_in_a_filename_is_not_an_auth_error() {
     assert_eq!(entries[0].parent_id, "9");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn listing_and_search_preserve_query_and_id_contracts() {
+    const PAGE: &str = r#"{"fileListAO":{"count":2,"fileList":[{"id":"001","name":"f","size":42,"md5":"abc","lastOpTime":"a","createDate":"b"}],"folderList":[{"id":3,"parentId":9,"name":"d","lastOpTime":"c","createDate":"d"}]}}"#;
+    let (base, server) = scripted_server(vec![PAGE, PAGE]).await;
+    let mut client = test_client();
+    client.api_base = base;
+    client.set_account(|acc| {
+        acc.order_by = "filename".into();
+        acc.order_direction = "asc".into();
+        acc.family_id = "42".into();
+    });
+    let files = client.list_files("9").await.unwrap();
+    let found = client
+        .for_space(Space::Family)
+        .search_files("x y")
+        .await
+        .unwrap();
+    for entries in [&files, &found] {
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, "001");
+        assert_eq!(entries[0].size, 42);
+        assert_eq!(entries[0].md5, "abc");
+        assert!(!entries[0].is_dir);
+        assert!(entries[1].is_dir);
+        assert_eq!(entries[1].id, "3");
+        assert_eq!(entries[1].last_op_time, "c");
+    }
+    assert!(files.iter().all(|item| item.parent_id == "9"));
+    assert!(found.iter().all(|item| item.parent_id == item.id));
+    let requests = server.await.unwrap();
+    assert!(requests[0].starts_with("GET /listFiles.action?"));
+    for q in [
+        "folderId=9",
+        "mediaAttr=0",
+        "pageSize=1000",
+        "orderBy=filename",
+        "descending=false",
+    ] {
+        assert!(requests[0].contains(q));
+    }
+    assert!(!requests[0].contains("familyId="));
+    assert!(requests[1].starts_with("GET /family/file/searchFiles.action?"));
+    for q in [
+        "searchValue=x+y",
+        "pageSize=60",
+        "familyId=42",
+        "orderBy=lastOpTime",
+        "descending=true",
+    ] {
+        assert!(requests[1].contains(q));
+    }
+    for request in requests {
+        for q in ["pageNum=1", "recursive=0", "fileType=0", "iconOption=5"] {
+            assert!(request.contains(q));
+        }
+    }
+}
