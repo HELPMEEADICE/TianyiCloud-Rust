@@ -94,6 +94,20 @@ impl Default for MountState {
 }
 
 impl MountState {
+    /// 快速登录、仅本次登录以及其它进程修改配置时，last_account 不一定是窗口账号。
+    /// 只允许挂载当前用户名。若账号没有保存，独立的挂载会话会报告未登录。
+    fn options(&self, username: String) -> MountOptions {
+        MountOptions {
+            space: self.space,
+            account: Some(username),
+            mount_point: self.mount_point.clone(),
+            unc_prefix: None,
+            read_only: true,
+            zero_disk_cache: true,
+            fs: FsOptions::default(),
+        }
+    }
+
     fn track_worker(&mut self) -> std::sync::mpsc::Sender<()> {
         self.workers
             .retain(|rx| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
@@ -458,10 +472,14 @@ impl Controller {
     /// 「挂载」：校验前置条件 → 起后台线程 → 结果回到 mount_finished
     pub(super) fn request_mount(self: &Arc<Self>) {
         // 未登录：直接说清楚，不排线程（挂载本身也要用 accounts.json 里的凭据）
-        if self.client().is_none() {
+        let Some(username) = self
+            .client()
+            .map(|client| client.account().username)
+            .filter(|name| !name.trim().is_empty())
+        else {
             self.set_mount_error(t("mount.error_login_required").to_string());
             return;
-        }
+        };
         let (gen, options) = {
             let mut st = lock_or_recover(&self.mount);
             if st.closing || st.busy || st.handle.is_some() {
@@ -485,16 +503,7 @@ impl Controller {
             st.phase = Phase::Mounting;
             st.gen += 1;
             st.error.clear();
-            let options = MountOptions {
-                space: st.space,
-                // None = 用配置里的 last_account（GUI 只有一个当前账号）
-                account: None,
-                mount_point: st.mount_point.clone(),
-                unc_prefix: None,
-                read_only: true,
-                zero_disk_cache: true,
-                fs: FsOptions::default(),
-            };
+            let options = st.options(username);
             (st.gen, options)
         };
         self.push_mount_state();
@@ -506,7 +515,7 @@ impl Controller {
             .spawn(move || {
                 let mut worker = None;
                 let result = (|| -> Result<Arc<MountHandle>, String> {
-                    let (store, _degrade) = ConfigStore::open();
+                    let store = c.store.clone();
                     let (_session, fs) =
                         tianyi_mount::mount::prepare(store, &options).map_err(|e| e.to_string())?;
                     worker = lock_or_recover(&c.mount).begin_mount_io(gen);
@@ -938,6 +947,22 @@ fn open_in_file_manager(point: &str) -> std::result::Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mount_options_pin_the_visible_account_and_independent_space() {
+        let mut state = MountState {
+            mount_point: "X:".into(),
+            space: Space::Family,
+            ..Default::default()
+        };
+        let options = state.options("visible".into());
+        state.space = Space::Personal;
+        assert_eq!(options.space, Space::Family);
+        assert_eq!(options.account.as_deref(), Some("visible"));
+        assert_eq!(options.mount_point, "X:");
+        assert!(options.read_only && options.zero_disk_cache);
+        assert_eq!(state.options("next".into()).space, Space::Personal);
+    }
 
     #[test]
     fn close_blocks_preparation_and_tracks_both_io_phases_even_after_timeout() {
