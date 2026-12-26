@@ -111,6 +111,38 @@ fn keepalive_does_not_retain_the_controller_and_close_is_idempotent() {
 }
 
 #[test]
+fn closing_a_stale_queue_does_not_pause_an_external_replacement() {
+    use tianyi_core::task::{Task, TaskDirection, TaskStatus};
+
+    with_window(|_, c| {
+        let make = |name: &str| {
+            Task::pending(
+                TaskDirection::Upload,
+                name.into(),
+                42,
+                name.into(),
+                "root".into(),
+            )
+        };
+        let id = c.tasks.enqueue(make("before")).unwrap();
+        lock_or_recover(&c.controls).insert(id, TransferControl::new());
+        let peer = TaskManager::new(c.store.tasks_path());
+        peer.try_transition(id, TaskStatus::Paused).unwrap();
+        peer.try_remove(id).unwrap();
+        let fresh = TaskManager::new(c.store.tasks_path());
+        assert_eq!(fresh.enqueue(make("after")).unwrap(), id);
+        assert!(c.tasks.flush_progress());
+        assert_eq!(c.tasks.get(id).unwrap().file_name, "after");
+
+        c.begin_close();
+        let disk = TaskManager::new(c.store.tasks_path());
+        let replacement = disk.get(id).unwrap();
+        assert_eq!(replacement.file_name, "after");
+        assert_eq!(replacement.status, TaskStatus::Pending);
+    });
+}
+
+#[test]
 fn captured_views_survive_space_changes_and_reject_late_callbacks_after_logout() {
     use tianyi_core::{AccountConfig, Space};
     with_window(|ui, c| {
