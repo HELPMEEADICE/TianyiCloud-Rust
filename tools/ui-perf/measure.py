@@ -30,6 +30,43 @@ def replace(path, old, new):
     path.write_text(text.replace(old, new), encoding="utf8")
 
 
+def adapt_probe(gui, core):
+    """Keep the checked-in historical probes usable with either source tree."""
+    probe = gui / "controller/probe.rs"
+    native = gui / "controller/probe/native.rs"
+    if "fn runtime()" in (gui / "backend.rs").read_text(encoding="utf8"):
+        for path in (probe, native):
+            replace(path, "let c = Controller::new(ui.as_weak(), Arc::new(Backend::new(ui.as_weak())));",
+                    "let backend = crate::backend::runtime()?;\n"
+                    "    let c = Controller::new(ui.as_weak(), backend.handle().clone());")
+        replace(native, "    let drag = Box::leak(Box::new(crate::DragDropState::new()));\n"
+                        "    crate::install_window_events(&ui.as_weak(), drag);\n"
+                        "    c.set_drag_state(drag);",
+                "    crate::install_window_events(&ui.as_weak());")
+
+    if "pub scope: TaskScope" in (core / "task.rs").read_text(encoding="utf8"):
+        replace(probe, "                    created_at: 1,", "                    created_at: 1,\n"
+                "                    scope: Default::default(),")
+
+    transfer = core / "transfer.rs"
+    download = core / "transfer/download.rs"
+    if not download.exists():
+        replace(transfer, "\nasync fn download_impl(", "\npub async fn download_impl(")
+        return
+
+    # Expose the same loopback-only source used by unit tests in this temporary copy.
+    replace(download, "pub(super) async fn download_impl(", "pub async fn download_impl(")
+    replace(download, "pub(super) enum DownloadSource", "pub enum DownloadSource")
+    replace(download, "    #[cfg(test)]\n    Direct(", "    Direct(")
+    replace(download, "            #[cfg(test)]\n            Self::Direct(", "            Self::Direct(")
+    replace(core / "transfer/download/destination.rs",
+            "        #[cfg(test)]\n        DownloadSource::Direct(", "        DownloadSource::Direct(")
+    replace(transfer, "pub use download::{", "pub use download::{download_impl, DownloadSource,")
+    replace(probe, '                        "test",',
+            '                        tianyi_core::transfer::DownloadSource::Direct(&url),')
+    replace(probe, "                        Some(&url),\n", "")
+
+
 def build(source, dest):
     # Keep all fixtures and access to private helpers out of product binaries.
     target = ROOT / "target" / "ui-perf"
@@ -46,11 +83,10 @@ def build(source, dest):
                 'let (store, degraded) = (ConfigStore::open_at(PathBuf::from(std::env::var_os("TY_TEST_ROOT").unwrap())).unwrap(), None);')
         replace(gui / "lib.rs", "mod controller;", "mod controller;\npub use controller::probe::run as run_probe;")
         replace(ctrl / "transfers.rs", "    fn progress_callback(", "    pub(super) fn progress_callback(")
-        replace(root / "crates/tianyi-core/src/transfer.rs", "\nasync fn download_impl(",
-                "\npub async fn download_impl(")
         shutil.copyfile(HERE / "probe.rs", ctrl / "probe.rs")
         (ctrl / "probe").mkdir()
         shutil.copyfile(HERE / "native.rs", ctrl / "probe/native.rs")
+        adapt_probe(gui, root / "crates/tianyi-core/src")
         path = ctrl / "files.rs"
         original = path.read_text(encoding="utf8")
         with path.open("a", encoding="utf8") as out:
