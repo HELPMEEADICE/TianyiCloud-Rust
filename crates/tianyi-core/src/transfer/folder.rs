@@ -84,14 +84,63 @@ pub async fn upload_folder_contents_recursive(
 
 /// 递归列出本地文件夹下的所有文件路径（用于拖入上传批量注册任务）
 pub fn collect_local_files(root: &Path, out: &mut Vec<std::path::PathBuf>) {
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                collect_local_files(&path, out);
-            } else if path.is_file() {
-                out.push(path);
-            }
-        }
+    crate::cloudpath::visit_local_files(root, |path, _| out.push(path));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transfer::UploadSource;
+
+    #[tokio::test]
+    async fn regular_file_source_rejects_directories_and_scans_nested_files() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let file = root.join("sub").join("a");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"sample").unwrap();
+        let mut paths = Vec::new();
+        collect_local_files(&root, &mut paths);
+        assert_eq!(paths, std::slice::from_ref(&file));
+        assert_eq!(crate::cloudpath::dir_size(&root), 6);
+        assert_eq!(file.as_path().size().await.unwrap(), 6);
+        assert!(matches!(
+            root.as_path().size().await,
+            Err(Error::Unsupported(_))
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nested_links_do_not_recurse_but_explicit_file_links_are_readable() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let sub = root.join("dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = root.join("file");
+        std::fs::write(&file, b"data").unwrap();
+        let link = root.join("file-link");
+        symlink(&file, &link).unwrap();
+        symlink(&root, sub.join("loop")).unwrap();
+        assert_eq!(crate::cloudpath::dir_size(&root), 8);
+        let mut paths = Vec::new();
+        collect_local_files(&root, &mut paths);
+        paths.sort();
+        assert_eq!(paths, [file, link.clone()]);
+        assert_eq!(link.as_path().size().await.unwrap(), 4);
+        let mut client = TianyiClient::new(Default::default(), Default::default());
+        client.api_base = "http://127.0.0.1:1".into();
+        client.set_upload_base("http://127.0.0.1:1");
+        let result = upload_folder_contents_recursive(
+            &client,
+            "0",
+            &sub,
+            &UploadOptions::default(),
+            Arc::new(|_| panic!("unexpected progress")),
+            &TransferControl::new(),
+        )
+        .await;
+        assert!(matches!(result, Err(Error::Unsupported(_))));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

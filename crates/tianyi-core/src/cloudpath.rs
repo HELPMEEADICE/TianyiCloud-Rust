@@ -192,17 +192,40 @@ pub fn local_child(dir: &Path, name: &str) -> PathBuf {
 /// GUI 拖入目录时要先算出任务大小，CLI 上传目录也要报总量；两边必须给出一致的数字。
 pub fn dir_size(root: &Path) -> u64 {
     let mut total = 0u64;
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            match std::fs::metadata(&p) {
-                Ok(m) if m.is_dir() => total += dir_size(&p),
-                Ok(m) => total += m.len(),
-                Err(_) => {}
+    visit_local_files(root, |_, size| total = total.saturating_add(size));
+    total
+}
+
+/// 预估大小与收集文件共用遍历顺序。显式选中的根目录可以是链接，子目录链接
+/// 不隐式跨出所选树或回到祖先。普通文件链接保留原名并按目标内容计数。
+/// 这里只做尽力预估；真实上传遇到不可读路径或不支持的类型必须返回错误。
+pub(crate) fn visit_local_files(root: &Path, mut visit: impl FnMut(PathBuf, u64)) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut stack = vec![entries];
+    while let Some(entries) = stack.last_mut() {
+        let Some(entry) = entries.next() else {
+            stack.pop();
+            continue;
+        };
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if kind.is_dir() {
+            if let Ok(children) = std::fs::read_dir(path) {
+                stack.push(children);
+            }
+        } else if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.is_file() {
+                visit(path, meta.len());
             }
         }
     }
-    total
 }
 
 #[cfg(test)]

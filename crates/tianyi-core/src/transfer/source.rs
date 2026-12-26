@@ -35,7 +35,14 @@ impl UploadSource for Path {
     }
 
     async fn size(&self) -> Result<u64> {
-        Ok(tokio::fs::metadata(self).await?.len())
+        let meta = tokio::fs::metadata(self).await?;
+        if !meta.is_file() {
+            // 不对管道、设备或作为文件遇到的目录链接执行 open：可能永久阻塞或越界遍历。
+            return Err(Error::Unsupported(
+                "只可上传普通文件，目录链接请作为独立目录选择".into(),
+            ));
+        }
+        Ok(meta.len())
     }
 
     async fn open_at(&self, offset: u64) -> Result<Self::Reader> {
