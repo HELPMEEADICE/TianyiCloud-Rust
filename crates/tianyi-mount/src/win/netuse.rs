@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::ptr::{null, null_mut};
+use windows_sys::Win32::UI::WindowsAndMessaging::DEV_BROADCAST_VOLUME;
 use windows_sys::Win32::{Storage::FileSystem::*, System::Com::CoTaskMemFree, UI::Shell::*};
 use winreg::{enums::HKEY_CURRENT_USER, RegKey};
 
@@ -12,6 +13,7 @@ const CACHE: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\MountPo
 
 pub fn dos_device_target(local: &str) -> Option<String> {
     let mut buf = [0u16; 2048];
+    // SAFETY: 输入按 UTF-16 终止，输出容量以 u16 计，两个缓冲在调用期间均有效。
     let n = unsafe { QueryDosDeviceW(to_wide(local).as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
     if n == 0 {
         return None;
@@ -77,25 +79,44 @@ fn forget_if_unused(key: &str) -> bool {
     hkcu.delete_subkey_all(format!(r"{CACHE}\{key}")).is_ok()
 }
 
+/// 广播超时后接收窗口仍可能在处理消息。每个盘符共用一份只读、进程期有效的参数。
+fn removal_notice(local: &str) -> Option<&'static DEV_BROADCAST_VOLUME> {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    static VOLUMES: OnceLock<[DEV_BROADCAST_VOLUME; 26]> = OnceLock::new();
+    let [letter @ b'A'..=b'Z', b':'] = local.as_bytes() else {
+        return None;
+    };
+    let volumes = VOLUMES.get_or_init(|| {
+        std::array::from_fn(|index| DEV_BROADCAST_VOLUME {
+            dbcv_size: std::mem::size_of::<DEV_BROADCAST_VOLUME>() as u32,
+            dbcv_devicetype: DBT_DEVTYP_VOLUME,
+            dbcv_reserved: 0,
+            dbcv_unitmask: 1 << index,
+            dbcv_flags: DBTF_NET,
+        })
+    });
+    volumes.get(usize::from(*letter - b'A'))
+}
+
 /// 同时通知具体盘符和“此电脑”虚拟文件夹。即便设备和网络表已空，旧视图仍需重新枚举。
 fn refresh(local: Option<&str>) {
+    // SAFETY: 消息使用 WM_DEVICECHANGE 的卷结构体。根路径和 PIDL 分别按 PATHW
+    // 与 IDLIST 传入，SHCNF_FLUSH 下同步通知，成功分配的 PIDL 最后只释放一次。
     unsafe {
-        if let Some(mp) = local.filter(|mp| dos_device_target(mp).is_none()) {
+        let removed = local
+            .filter(|mp| dos_device_target(mp).is_none())
+            .and_then(|mp| removal_notice(mp).map(|volume| (mp, volume)));
+        if let Some((mp, volume)) = removed {
             // 已打开的“此电脑”可能忽略 SHCNE_UPDATEDIR。和正常摘盘一样，
             // 只为已消失且有本次挂载记录的网络卷发送移除消息。
             use windows_sys::Win32::UI::WindowsAndMessaging::*;
-            let volume = DEV_BROADCAST_VOLUME {
-                dbcv_size: std::mem::size_of::<DEV_BROADCAST_VOLUME>() as u32,
-                dbcv_devicetype: DBT_DEVTYP_VOLUME,
-                dbcv_reserved: 0,
-                dbcv_unitmask: 1 << (mp.as_bytes()[0] - b'A'),
-                dbcv_flags: DBTF_NET,
-            };
             SendMessageTimeoutW(
                 HWND_BROADCAST,
                 WM_DEVICECHANGE,
                 DBT_DEVICEREMOVECOMPLETE as usize,
-                std::ptr::addr_of!(volume) as isize,
+                std::ptr::from_ref(volume) as isize,
                 SMTO_ABORTIFHUNG,
                 250,
                 null_mut(),
@@ -172,6 +193,7 @@ fn recover(local: &str, mut file: File) -> bool {
     };
     if dos_device_target(local).as_deref() == Some(&target) {
         // 即便检查后盘符被复用，内核仍只删除匹配此 GUID 和 UNC 的定义。
+        // SAFETY: 两个以 NUL 结尾的 UTF-16 参数均存活至 DefineDosDeviceW 返回。
         let ok = unsafe {
             DefineDosDeviceW(
                 DDD_RAW_TARGET_PATH | DDD_EXACT_MATCH_ON_REMOVE | DDD_REMOVE_DEFINITION,
@@ -213,6 +235,18 @@ pub fn cleanup_stale() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_messages_have_stable_storage_and_distinct_drive_bits() {
+        let x = removal_notice("X:").unwrap();
+        let z = removal_notice("Z:").unwrap();
+        assert!(std::ptr::eq(x, removal_notice("X:").unwrap()));
+        assert!(!std::ptr::eq(x, z));
+        let masks = (x.dbcv_unitmask, z.dbcv_unitmask);
+        assert_eq!(masks, (1 << 23, 1 << 25));
+        assert!(removal_notice("?:").is_none());
+        assert!(removal_notice("X:extra").is_none());
+    }
 
     #[test]
     fn accepts_only_full_volume_and_unc_pairs() {

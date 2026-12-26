@@ -20,6 +20,8 @@
 //! 2. 通过 [crate::runtime::block_on_timeout] 把异步请求跑完，**带硬超时**；
 //! 3. 绝不长时间阻塞——超时如期返回 `STATUS_IO_TIMEOUT`，资源管理器不会假死。
 
+#![deny(unsafe_op_in_unsafe_fn)]
+
 pub mod netuse;
 pub mod sys;
 
@@ -208,6 +210,7 @@ unsafe extern "system" fn cb_get_volume_info(
         let wide: Vec<u16> = label.encode_utf16().take(31).collect();
         out.VolumeLabel[..wide.len()].copy_from_slice(&wide);
         out.VolumeLabelLength = (wide.len() * 2) as u16;
+        // SAFETY: 已判非空，驱动提供独占、对齐的 VolumeInfo 输出。
         unsafe { *info = out };
         STATUS_SUCCESS
     })
@@ -259,6 +262,8 @@ unsafe extern "system" fn cb_open(
         if create_options & FILE_NON_DIRECTORY_FILE != 0 && entry.is_dir {
             return STATUS_FILE_IS_A_DIRECTORY;
         }
+        // SAFETY: 两个输出均已判非空，由 WinFsp 提供互不重叠的对齐存储。
+        // 直到本次打开成功才移交 Box，最终 Close 独占回收。
         unsafe {
             *file_info = file_info_of(&entry);
             *file_context = Box::into_raw(Box::new(OpenContext { entry })) as PVOID;
@@ -326,6 +331,7 @@ unsafe extern "system" fn cb_read(
         if file_context.is_null() || buffer.is_null() || bytes_transferred.is_null() {
             return STATUS_INVALID_PARAMETER;
         }
+        // SAFETY: 已判非空，驱动提供独占、对齐的 ULONG 输出。
         unsafe { *bytes_transferred = 0 };
         // SAFETY: OpenContext 尚未被 Close 回收，本次仅共享借用。
         let ctx = unsafe { &*file_context.cast::<OpenContext>() };
@@ -353,6 +359,8 @@ unsafe extern "system" fn cb_read(
             };
         }
         let n = data.len().min(length as usize);
+        // SAFETY: n 不超过源长度和驱动缓冲长度，二者不重叠。
+        // 已校验的字节计数指针在本次回调内仍然有效。
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), buffer as *mut u8, n);
             *bytes_transferred = n as ULONG;
@@ -373,6 +381,7 @@ unsafe extern "system" fn cb_write(
     _file_info: *mut FileInfo,
 ) -> NTSTATUS {
     if !bytes_transferred.is_null() {
+        // SAFETY: 非空时是本次写请求专用的 ULONG 输出，拒绝写入时报告零字节。
         unsafe { *bytes_transferred = 0 };
     }
     read_only_error()
@@ -397,6 +406,7 @@ unsafe extern "system" fn cb_get_file_info(
         }
         // SAFETY: OpenContext 尚未被 Close 回收，本次仅共享借用。
         let ctx = unsafe { &*file_context.cast::<OpenContext>() };
+        // SAFETY: 已判非空，file_info 是驱动为本次查询提供的独占对齐输出。
         unsafe { *file_info = file_info_of(&ctx.entry) };
         STATUS_SUCCESS
     })
@@ -471,6 +481,7 @@ unsafe extern "system" fn cb_get_security(
 ) -> NTSTATUS {
     // PersistentAcls = 0：由 WinFsp 提供默认安全描述符
     if !security_descriptor_size.is_null() {
+        // SAFETY: 非空时驱动提供独占、对齐的 SIZE_T 输出。
         unsafe { *security_descriptor_size = 0 };
     }
     STATUS_NOT_IMPLEMENTED
@@ -498,6 +509,7 @@ unsafe extern "system" fn cb_read_directory(
         if file_context.is_null() || buffer.is_null() || bytes_transferred.is_null() {
             return STATUS_INVALID_PARAMETER;
         }
+        // SAFETY: 已判非空，驱动提供独占、对齐的 ULONG 输出。
         unsafe { *bytes_transferred = 0 };
         // SAFETY: OpenContext 尚未被 Close 回收，本次仅共享借用。
         let ctx = unsafe { &*file_context.cast::<OpenContext>() };
@@ -521,6 +533,7 @@ unsafe extern "system" fn cb_read_directory(
         let start_at = if marker.is_null() {
             0
         } else {
+            // SAFETY: 非空 marker 为 WinFsp 提供的 NUL 结尾 UTF-16，只在回调内借用。
             let m = unsafe { from_wide(marker) };
             match listing.index_of(&m) {
                 Some(i) => i + 1,
@@ -554,6 +567,7 @@ unsafe extern "system" fn cb_read_directory(
             }
             written += slot;
         }
+        // SAFETY: written <= length，计数输出在本次回调内始终有效。
         unsafe { *bytes_transferred = written as ULONG };
         STATUS_SUCCESS
     })

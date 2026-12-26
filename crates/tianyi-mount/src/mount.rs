@@ -172,6 +172,7 @@ pub fn prepare(
 /// Windows 上可用的盘符（从 X: 往下找，符合用户直觉）
 #[cfg(windows)]
 pub fn free_drive_letters() -> Vec<String> {
+    // SAFETY: GetLogicalDrives 无参数，只读取当前进程可用的驱动器位图。
     let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
     // 优先 X、Y、Z 这些"外挂盘"位置，再往前找
     let order: Vec<u8> = (b'X'..=b'Z').chain((b'D'..b'X').rev()).collect();
@@ -198,10 +199,7 @@ pub fn default_drive_letter() -> String {
 /// 盘符是否已经被占用（含"路径不存在但盘符被定义"的情况）
 #[cfg(windows)]
 pub fn drive_in_use(letter: u8) -> bool {
-    let root = format!("{}:\\", letter as char);
-    let wide = to_wide(&root);
-    let t = unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(wide.as_ptr()) };
-    t != DRIVE_NO_ROOT_DIR
+    drive_type_of(&format!("{}:\\", letter as char)) != DRIVE_NO_ROOT_DIR
 }
 
 #[cfg(not(windows))]
@@ -212,22 +210,14 @@ pub fn drive_in_use(_letter: u8) -> bool {
 /// 查询路径的驱动器类型（Windows 验收用）
 #[cfg(windows)]
 pub fn drive_type_of(path: &str) -> u32 {
-    let wide = to_wide(path);
+    let wide = crate::win::sys::to_wide(path);
+    // SAFETY: wide 是以 NUL 结尾的 UTF-16，在调用期间保持存活。
     unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(wide.as_ptr()) }
 }
 
 #[cfg(not(windows))]
 pub fn drive_type_of(_path: &str) -> u32 {
     0
-}
-
-#[cfg(windows)]
-fn to_wide(s: &str) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    std::ffi::OsStr::new(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
 }
 
 /// 生成 UNC 前缀（`\\Server\\Share` 形式）

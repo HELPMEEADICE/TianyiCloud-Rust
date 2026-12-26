@@ -29,14 +29,16 @@ fn main() {
     ];
 
     for (device, prefix) in cases {
-        let mut params = make_params(prefix);
+        let params = make_params(prefix);
         let iface = make_iface();
         let device_wide = s::to_wide(device);
         let mut fs: *mut s::FspFileSystem = std::ptr::null_mut();
+        // SAFETY: 设备名以 NUL 终止，参数与空回调表在删除卷之前保持有效。
+        // 此处独占接收文件系统指针，诊断程序从不启动 dispatcher。
         let status = unsafe {
             (api.create)(
                 device_wide.as_ptr() as s::PWSTR,
-                &mut params,
+                &params,
                 &iface,
                 &mut fs,
             )
@@ -48,6 +50,7 @@ fn main() {
             fs.is_null()
         );
         if status == s::STATUS_SUCCESS && !fs.is_null() {
+            // SAFETY: 上方创建成功且非空，未移交给任何其他线程，只删除一次。
             unsafe { (api.delete)(fs) };
         }
     }

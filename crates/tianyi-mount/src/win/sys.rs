@@ -435,20 +435,19 @@ pub fn to_wide(s: &str) -> Vec<u16> {
 /// 把 WinFsp 传进来的 PWSTR 读成 String（非法 UTF-16 用替换字符兜底，绝不 panic）
 ///
 /// # Safety
-/// 指针必须是 WinFsp 给出的、以 0 结尾的合法 UTF-16 串。
+/// 允许空指针。非空指针必须对齐，在首次 NUL 之前及 NUL 所在的单元均可读，
+/// 且调用期间不得修改或释放这段存储。
 pub unsafe fn from_wide(ptr: PWSTR) -> String {
     if ptr.is_null() {
         return String::new();
     }
     let mut len = 0usize;
-    while *ptr.add(len) != 0 {
+    // SAFETY: 从首单元开始逐个检查，遇到第一个 NUL 立即停止，不越过终止符。
+    while len < 32768 && unsafe { *ptr.add(len) } != 0 {
         len += 1;
-        if len > 32768 {
-            // 防御性的硬上限：MAX_PATH 是 260，WinFsp 的路径上限远小于这个值
-            break;
-        }
     }
-    String::from_utf16_lossy(std::slice::from_raw_parts(ptr as *const u16, len))
+    // SAFETY: 刚刚顺序读取了 len 个已初始化单元，借用仅持续到拷贝完成。
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
 /// 把一段文件名写进 `DirInfo` 的变长布局里
@@ -575,8 +574,20 @@ mod tests {
     #[test]
     fn wide_roundtrip() {
         let s = to_wide("天翼云盘 X:");
+        // SAFETY: s 含 NUL 终止单元且仍存活。
         let back = unsafe { from_wide(s.as_ptr() as PWSTR) };
         assert_eq!(back, "天翼云盘 X:");
+        // SAFETY: 明确支持空指针以表示缺省值。
         assert_eq!(unsafe { from_wide(std::ptr::null_mut()) }, "");
+    }
+
+    #[test]
+    fn wide_input_stops_at_the_limit_or_first_nul() {
+        let mut units = to_wide(&"x".repeat(32769));
+        // SAFETY: units 是含终止符的独占缓冲区，调用期间没有改写。
+        assert_eq!(unsafe { from_wide(units.as_mut_ptr()) }.len(), 32768);
+        units[1] = 0;
+        // SAFETY: 首个 NUL 提前，缓冲区仍然有效。
+        assert_eq!(unsafe { from_wide(units.as_mut_ptr()) }, "x");
     }
 }
