@@ -13,6 +13,7 @@ use crate::crypto;
 use crate::error::{safe_message, Error, Result};
 use crate::models::*;
 use regex::Regex;
+use std::time::Duration;
 
 /// 登录参数（密码登录）
 #[derive(Clone, Default)]
@@ -137,7 +138,6 @@ fn urlencoding(s: &str) -> String {
 
 /// 初始化密码登录参数（含 RSA 加密）
 async fn init_login_param(
-    _client: &TianyiClient,
     http: &reqwest::Client,
     username: &str,
     password: &str,
@@ -213,16 +213,73 @@ async fn fetch_captcha(http: &reqwest::Client, param: &LoginParam) -> Result<Str
     ))
 }
 
-/// 密码登录
+// 每次登录独占一个 Cookie 容器，验证码、二维码轮询和会话交换共享它。
+fn login_http() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .map_err(|e| Error::Other(format!("构建 HTTP 客户端失败：{}", e.without_url())))
+}
+
+/// 执行认证，不选择当前账号或写盘。前端须在接受本次登录后再提交结果。
+pub async fn authenticate_password(
+    username: &str,
+    password: &str,
+    captcha: Option<&str>,
+    notifier: &dyn LoginNotifier,
+) -> Result<(String, TokenInfo)> {
+    let session = password_session(&login_http()?, username, password, captcha, notifier).await?;
+    login_result(session, username)
+}
+
+/// 二维码有效期只限制轮询，与已有 CLI 超时语义一致。
+pub async fn authenticate_qr(
+    notifier: &dyn LoginNotifier,
+    timeout: Option<Duration>,
+) -> Result<(String, TokenInfo)> {
+    let http = login_http()?;
+    let param = begin_qr(&http, notifier).await?;
+    let poll = poll_qr_login(&http, &param, notifier);
+    let session = match timeout {
+        Some(d) => tokio::time::timeout(d, poll)
+            .await
+            .map_err(|_| Error::Login(format!("二维码登录超时（{} 秒）", d.as_secs())))??,
+        None => poll.await?,
+    };
+    login_result(session, "")
+}
+
+fn login_result(session: AppSessionResp, fallback: &str) -> Result<(String, TokenInfo)> {
+    let name = match session.login_name.trim() {
+        "" => fallback.trim(),
+        name => name,
+    };
+    if name.is_empty() {
+        return Err(Error::Login("登录响应里没有账号名".into()));
+    }
+    Ok((name.to_owned(), token_from_session(&session)))
+}
+
+/// 兼容自行管理登录 HTTP 的调用方。
 pub async fn login_by_password(
-    client: &TianyiClient,
+    _client: &TianyiClient,
     http: &reqwest::Client,
     username: &str,
     password: &str,
     captcha_code: Option<&str>,
     notifier: &dyn LoginNotifier,
 ) -> Result<AppSessionResp> {
-    let param = init_login_param(client, http, username, password).await?;
+    password_session(http, username, password, captcha_code, notifier).await
+}
+
+async fn password_session(
+    http: &reqwest::Client,
+    username: &str,
+    password: &str,
+    captcha_code: Option<&str>,
+    notifier: &dyn LoginNotifier,
+) -> Result<AppSessionResp> {
+    let param = init_login_param(http, username, password).await?;
 
     // 判断是否需要验证码
     let need_cap = need_captcha(http, &param).await?;
@@ -462,6 +519,10 @@ pub async fn login_by_qrcode(
     http: &reqwest::Client,
     notifier: &dyn LoginNotifier,
 ) -> Result<QRParam> {
+    begin_qr(http, notifier).await
+}
+
+async fn begin_qr(http: &reqwest::Client, notifier: &dyn LoginNotifier) -> Result<QRParam> {
     let param = get_qr_uuid(http).await?;
     notifier.qr_code(&param.uuid, "请使用天翼云盘 App 扫码登录");
     Ok(param)
@@ -541,5 +602,22 @@ mod tests {
         assert_eq!(extract_param(html, r#"lt = "(.+?)""#).unwrap(), "ltval");
         assert_eq!(extract_param(html, r#"paramId = "(.+?)""#).unwrap(), "pid");
         assert_eq!(extract_param(html, r#"reqId = "(.+?)""#).unwrap(), "rid");
+    }
+
+    #[test]
+    fn login_identity_prefers_server_and_requires_a_name() {
+        let mut response = AppSessionResp::default();
+        assert!(matches!(
+            login_result(response.clone(), " "),
+            Err(Error::Login(_))
+        ));
+        assert_eq!(
+            login_result(response.clone(), " offline ").unwrap().0,
+            "offline"
+        );
+        response.login_name = "canonical".into();
+        let (name, token) = login_result(response, "alias").unwrap();
+        assert_eq!(name, "canonical");
+        assert_eq!(token.login_name, name);
     }
 }

@@ -16,7 +16,6 @@
 use crate::api::{self, LoginNotifier};
 use crate::client::TianyiClient;
 use crate::cloudpath::{CloudPath, ROOT_FOLDER_ID};
-use crate::config::AppConfig;
 use crate::error::{Error, Result};
 use crate::lock_or_recover;
 use crate::models::{AccountConfig, FileObject, FolderObject, TokenInfo};
@@ -256,16 +255,8 @@ impl CloudService {
         captcha: Option<&str>,
         notifier: &dyn LoginNotifier,
     ) -> Result<SessionInfo> {
-        let http = build_login_http()?;
-        let dummy = TianyiClient::new(AppConfig::default_config(), AccountConfig::default());
-        let session =
-            api::login_by_password(&dummy, &http, username, password, captcha, notifier).await?;
-        let token = api::token_from_session(&session);
-        let uname = if session.login_name.trim().is_empty() {
-            username.trim().to_string()
-        } else {
-            session.login_name.clone()
-        };
+        let (uname, token) =
+            api::authenticate_password(username, password, captcha, notifier).await?;
         self.finish_login(&uname, token)
     }
 
@@ -277,27 +268,13 @@ impl CloudService {
         notifier: &dyn LoginNotifier,
         timeout: Option<Duration>,
     ) -> Result<SessionInfo> {
-        let http = build_login_http()?;
-        let dummy = TianyiClient::new(AppConfig::default_config(), AccountConfig::default());
-        let param = api::login_by_qrcode(&dummy, &http, notifier).await?;
-        let poll = api::poll_qr_login(&http, &param, notifier);
-        let session = match timeout {
-            Some(d) => tokio::time::timeout(d, poll)
-                .await
-                .map_err(|_| Error::Login(format!("二维码登录超时（{} 秒）", d.as_secs())))??,
-            None => poll.await?,
-        };
-        let token = api::token_from_session(&session);
-        let uname = session.login_name.clone();
+        let (uname, token) = api::authenticate_qr(notifier, timeout).await?;
         self.finish_login(&uname, token)
     }
 
     /// 登录成功后的统一收尾：写账号表 + 记 last_account + 安装客户端
     fn finish_login(&self, username: &str, token: TokenInfo) -> Result<SessionInfo> {
-        let username = username.trim().to_string();
-        if username.is_empty() {
-            return Err(Error::Login("登录响应里没有账号名".to_string()));
-        }
+        let username = username.to_string();
         let cfg = self.store.load_config()?;
         let acc = self.store.update_accounts(|accounts| {
             let mut acc = accounts.find(&username).cloned().unwrap_or(AccountConfig {
@@ -608,18 +585,7 @@ impl CloudService {
     }
 }
 
-/// 登录用 HTTP 客户端（需要 cookie 复用：验证码会话与扫码会话都靠它）
-fn build_login_http() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .cookie_store(true)
-        .build()
-        .map_err(|e| Error::Other(format!("构建 HTTP 客户端失败：{e}")))
-}
-
-/// 目录项排序：目录在前，然后按名称升序（大小写不敏感，大小写差异时回到原始字节序）
-///
-/// 不用 locale 排序：GUI 与 CLI 必须得到完全一致的顺序，而 locale 排序结果依赖系统
-/// 语言环境，两台机器上就会不一样。
+/// 目录优先，同类按名称忽略大小写排序。
 pub fn sort_items(items: &mut [FileObject]) {
     items.sort_by(|a, b| {
         b.is_dir.cmp(&a.is_dir).then_with(|| {
