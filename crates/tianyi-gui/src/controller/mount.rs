@@ -121,6 +121,18 @@ impl MountState {
             .then(|| self.track_worker())
     }
 
+    /// 清理在锁外等待驱动退出，期间可能已关窗或再次挂载。只允许原操作更新超时提示。
+    fn record_late_unmount(&mut self, gen: u64, point: &str, result: Result<(), String>) -> bool {
+        if self.closing || self.gen != gen || self.phase != Phase::Idle || self.busy {
+            return false;
+        }
+        self.error = match result {
+            Ok(()) => tf("mount.error_late_unmounted", &[("point", &point)]),
+            Err(e) => tf("mount.error_unmount", &[("e", &e)]),
+        };
+        true
+    }
+
     fn close(&mut self) -> (Option<Arc<MountHandle>>, Vec<std::sync::mpsc::Receiver<()>>) {
         self.closing = true;
         self.gen += 1;
@@ -278,10 +290,8 @@ enum MountSettle {
     Applied,
     /// 失败：错误已写进状态
     Failed,
-    /// 迟到（已判超时）：立刻卸载，不进状态
-    Late(Option<Arc<MountHandle>>),
-    /// 过期（被更晚的操作取代）：句柄直接丢掉（Drop 自带幂等卸载）
-    Stale(Option<Arc<MountHandle>>),
+    /// 迟到或已被新操作取代：锁外卸载，不能把句柄交给当前页面。
+    Discard(Option<Arc<MountHandle>>),
 }
 
 impl Controller {
@@ -362,8 +372,8 @@ impl Controller {
                 }
             };
             (
-                st.phase == Phase::Mounting,
-                st.phase == Phase::Unmounting,
+                st.gen,
+                st.phase,
                 st.phase == Phase::Mounted && st.handle.is_some(),
                 state_text,
                 backend_ok,
@@ -375,8 +385,8 @@ impl Controller {
             )
         };
         let (
-            mounting,
-            unmounting,
+            gen,
+            phase,
             active,
             state_text,
             backend_ok,
@@ -386,9 +396,20 @@ impl Controller {
             read_only,
             zero_cache,
         ) = snapshot;
+        let controller = Arc::downgrade(self);
         self.set_ui_state(move |ui| {
-            ui.set_mounting(mounting);
-            ui.set_unmounting(unmounting);
+            // 工作线程排队的旧快照不能覆盖 UI 线程已同步显示的新操作或已清除的错误。
+            let Some(controller) = controller.upgrade() else {
+                return;
+            };
+            {
+                let st = lock_or_recover(&controller.mount);
+                if st.closing || st.gen != gen || st.phase != phase || st.error != error {
+                    return;
+                }
+            }
+            ui.set_mounting(phase == Phase::Mounting);
+            ui.set_unmounting(phase == Phase::Unmounting);
             ui.set_mount_active(active);
             ui.set_mount_state_text(SharedString::from(state_text));
             ui.set_mount_backend_ok(backend_ok);
@@ -546,11 +567,8 @@ impl Controller {
     fn mount_finished(self: &Arc<Self>, gen: u64, result: Result<Arc<MountHandle>, String>) {
         let settle = {
             let mut st = lock_or_recover(&self.mount);
-            if st.gen != gen {
-                MountSettle::Stale(result.ok())
-            } else if !st.busy || st.phase != Phase::Mounting {
-                // 已经判过超时：句柄不能留，立刻放掉
-                MountSettle::Late(result.ok())
+            if st.closing || st.gen != gen || !st.busy || st.phase != Phase::Mounting {
+                MountSettle::Discard(result.ok())
             } else {
                 st.busy = false;
                 st.busy_since = None;
@@ -586,14 +604,20 @@ impl Controller {
                 self.push_mount_state();
                 self.push_mount_stats();
             }
-            MountSettle::Late(Some(handle)) => {
-                // 迟到的成功：当场卸载，并把这件事告诉用户（否则盘符会莫名消失）
+            MountSettle::Discard(Some(handle)) => {
                 let point = handle.mount_point();
-                let _ = handle.unmount();
-                self.set_mount_error(tf("mount.error_late_unmounted", &[("point", &point)]));
+                let result = handle.unmount().map_err(|e| e.brief());
+                drop(handle);
+                if let Err(error) = &result {
+                    log::warn!("迟到的挂载卸载失败：{error}");
+                }
+                let updated = lock_or_recover(&self.mount).record_late_unmount(gen, &point, result);
+                if updated {
+                    self.refresh_mount_targets();
+                    self.push_mount_state();
+                }
             }
-            MountSettle::Late(None) => self.push_mount_state(),
-            MountSettle::Stale(handle) => drop(handle),
+            MountSettle::Discard(None) => {}
         }
     }
 
@@ -620,7 +644,7 @@ impl Controller {
         let spawned = std::thread::Builder::new()
             .name("tianyi-gui-unmount".into())
             .spawn(move || {
-                let result = handle.unmount().map_err(|e| e.to_string());
+                let result = handle.unmount().map_err(|e| e.brief());
                 drop(handle);
                 c.unmount_finished(gen, result);
                 drop(worker);
@@ -962,6 +986,26 @@ mod tests {
         assert_eq!(options.mount_point, "X:");
         assert!(options.read_only && options.zero_disk_cache);
         assert_eq!(state.options("next".into()).space, Space::Personal);
+    }
+
+    #[test]
+    fn late_unmount_reports_the_actual_result_only_for_the_expired_operation() {
+        let mut state = MountState::default();
+        assert!(state.record_late_unmount(0, "X:", Ok(())));
+        assert!(state.error.contains("X:"));
+        assert!(state.record_late_unmount(0, "X:", Err("driver busy".into())));
+        assert!(state.error.contains("driver busy"));
+        assert!(!state.error.contains("X:"));
+
+        // 旧操作清理期间，新一代即使已回到 Idle，也不能被旧结果覆盖。
+        state.gen += 1;
+        state.error = "new error".into();
+        assert!(!state.record_late_unmount(0, "X:", Ok(())));
+        assert!(!state.record_late_unmount(0, "X:", Err("stale".into())));
+        assert_eq!(state.error, "new error");
+        let _ = state.close();
+        assert!(!state.record_late_unmount(state.gen, "X:", Ok(())));
+        assert_eq!(state.error, "new error");
     }
 
     #[test]
