@@ -1,12 +1,18 @@
 # 验证记录与复测
 
-测试日期为本机 2026-12-26。基线 `c7d5a4a`。最后的生产代码变更为 `8964313`，其后 `399d7ef` 隔离了读取测试的临时目录，未改变生产代码。原始构建日志与截图仅保留在本机忽略的 `target/audit` 下，仓库不包含构建产物。
+测试日期为本机 2026-12-26。基线 `c7d5a4a`。下表的完整工作区结果对应 `399d7ef`。此后 `cb4b6e4` 分离传输控制，`1a336be` 修正了前台连续中断。按用户要求停止了编译，末次工作区测试、严格 Clippy 和完整 Release 复查未完成。末次验证单列如下。
+
+- `1a336be` 的 Windows core 和 CLI 合计 251 项通过，两个包的严格 Clippy、工作区格式、Rust 1.92 全目标检查、纯 CLI Release、纯 CLI 应用测试及其严格 Clippy 通过。
+- 中间的一次 Windows 工作区回归中，`progress_persist_is_debounced` 在 20 ms 时间窗口测试看到 14 次写入，断言最多 2 次。在上述模块复测中通过。并行构建下仍有时序风险，未改动断言。
+- 末次 Linux 交叉检查和纯 CLI 链接通过。Linux 专项 Clippy 重跑时调用了注册表原始 fuser 构建脚本，因宿主为 Windows 退出 101。下文注明通过的 Linux Clippy 是先前使用临时覆盖的阶段结果。
+
+原始构建日志与截图仅保留在本机忽略的 `target/audit` 下，仓库不包含构建产物。
 
 ## Windows x86_64 GNU
 
 本机 MSYS2 UCRT64，Rust/Cargo 1.100.0。所有编译使用 `--locked`。时间单位为秒，取 PowerShell Stopwatch 包围命令的总墙钟时间，含 Cargo 目录锁等待。基线和最终构建有不同缓存、磁盘负载和并行任务，不能据此推断编译或运行速度变好。
 
-| 验证项 | 基线 | 最终结果 |
+| 验证项 | 基线 | 阶段结果 |
 |---|---|---|
 | `cargo fmt --all -- --check` | 1.24 | 通过，最后复查 0.50 |
 | `cargo test --workspace --locked` | 260.58 | 通过，79.63 |
@@ -23,7 +29,7 @@
 
 按测试日志中每个 `test result` 的 passed、failed、ignored 加总，包括集成和文档测试。单独执行的驱动测试不重复计数。
 
-| 包 | 基线通过 | 最终通过 | 验证重点 |
+| 包 | 基线通过 | 阶段通过 | 验证重点 |
 |---|---:|---:|---|
 | app | 19 | 20 | 模式、参数、子进程 JSON / NDJSON、真实命令排队 |
 | cli | 80 | 87 | 历史过滤、中断、状态机、注册表、UTF-8 补全和超时收尾 |
@@ -46,7 +52,7 @@ cargo test --locked -p tianyi-app --no-default-features --features cli
 
 - Windows 纯 CLI 的 Debug、Release、严格 Clippy、应用单元与 CLI 端到端均通过。最后一次独立运行 13 项 CLI 子进程测试全通过。`cargo tree --locked -p tianyi-app --no-default-features --features cli` 无 `slint|winit|arboard|rfd` 命中。
 - `cargo build --locked -p tianyi-app --no-default-features --features gui` 通过。`cargo check --locked -p tianyi-gui --features icon-sheet --all-targets` 通过。`cargo check --locked -p tianyi-mount --no-default-features --all-targets` 通过。启动器在没有任一前端时明确 `compile_error!`，未将此无效组合当作检查项。
-- 在同一机器上分别用两版 `ui_preview` 生成 35 张截图。`tools/visual-diff.ps1 -Noise 0` 严格比对退出 1，34 张逐像素相同。`06-cloud-loading` 有 45 个不同像素，包围盒为 (703,381) 至 (715,393)。同一最终二进制重渲也只有此图变化，96 像素，位置对应动画。按脚本原有默认阈值 60 比较基线与最终版，34 identical、1 noise、0 changed。未修改阈值或基准图。Slint 布局和语言目录无差异。
+- 在同一机器上分别用两版 `ui_preview` 生成 35 张截图。`tools/visual-diff.ps1 -Noise 0` 严格比对退出 1，34 张逐像素相同。`06-cloud-loading` 有 45 个不同像素，包围盒为 (703,381) 至 (715,393)。同一最终二进制重渲也只有此图变化，96 像素，位置对应动画。按脚本原有默认阈值 60 比较基线与阶段版，34 identical、1 noise、0 changed。未修改阈值或基准图。Slint 布局和语言目录无差异。
 - `tools/ui-perf/measure.py` 的注入逻辑在基线和最终结构上检查过。Debug 运行一轮 32 MiB 预览及 128 MiB 本地回环下载，结果通过大小和完成断言。未用这次探针声称吞吐提高。
 
 ## 脚本兼容与多进程压力测试
@@ -64,11 +70,11 @@ python tools/check-queue.py --base target/audit/base-release.exe --current targe
 | Windows Release | 成功退出 | 每轮互异 ID | 逐项一致 | 整轮通过 | 批次中位数 |
 |---|---:|---|---:|---:|---:|
 | 基线 | 40/40 | 2、2、2、2、2 | 10/40 | 0/5 | 225.89 ms |
-| 最终版 | 40/40 | 8、8、8、8、8 | 40/40 | 5/5 | 225.94 ms |
+| 阶段版 | 40/40 | 8、8、8、8、8 | 40/40 | 5/5 | 225.94 ms |
 
-这是调整终端依赖后使用最终 Release 的复测。较早一轮用同一基线得到 11/40，重构版仍为 40/40。实验检验任务登记正确性。中位数包含进程启动及写盘，不含随后的独立查询。旧版丢失记录，写入量不同。并发调度、后台构建和磁盘缓存均会影响结果。不能从中得出速度提升结论。新工作区如无基线程序，可省略 `--base`，或在单独目录从基准提交构建。
+这是调整终端依赖后使用阶段 Release 的复测。较早一轮用同一基线得到 11/40，重构版仍为 40/40。实验检验任务登记正确性。中位数包含进程启动及写盘，不含随后的独立查询。旧版丢失记录，写入量不同。并发调度、后台构建和磁盘缓存均会影响结果。不能从中得出速度提升结论。新工作区如无基线程序，可省略 `--base`，或在单独目录从基准提交构建。
 
-两版 Windows 完整 Release 可执行文件分别为 32,431,104 和 32,502,272 字节。最终独立构建的 Windows 纯 CLI 为 7,405,056 字节。文件大小包含链接结果，不代表工作集或安装包大小。
+两版 Windows 完整 Release 可执行文件分别为 32,431,104 和 32,502,272 字节。该阶段独立构建的 Windows 纯 CLI 为 7,405,056 字节。文件大小包含链接结果，不代表工作集或安装包大小。
 
 ## 最低工具链与失败追踪
 
@@ -102,4 +108,4 @@ cargo clippy --workspace --locked --all-targets -- -D warnings
 
 ## 未验收环境
 
-没有使用真实账号完成密码、验证码、二维码登录及云端读写，没有验证服务端真实限流、远端原地替换、长时间运行、外部 OLE 拖放、Windows 历史映射恢复、原生 Linux FUSE、macOS、ARM64、MSVC、安装包、签名、远程 Actions 或平台发布。真实云吞吐、峰值内存、精确覆盖率与崩溃后文件系统持久性未测量。没有远程推送。
+没有使用真实账号完成密码、验证码、二维码登录及云端读写，没有验证服务端真实限流、远端原地替换、长时间运行、外部 OLE 拖放、Windows 历史映射恢复、原生 Linux FUSE、macOS、ARM64、MSVC、安装包、签名、远程 Actions 或平台发布。真实云吞吐、峰值内存、精确覆盖率与崩溃后文件系统持久性未测量。
