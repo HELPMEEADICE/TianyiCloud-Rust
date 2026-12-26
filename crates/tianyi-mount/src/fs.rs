@@ -482,6 +482,51 @@ mod tests {
         CloudFs::new(backend, Space::Personal, "tester", opts).unwrap()
     }
 
+    /// 自定义 UNC 不写恢复记录，直接启动适配器也不会扫描用户此前的挂载。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "需要 WinFsp 和空闲盘符，仅访问本次模拟卷"]
+    fn isolated_winfsp_reads_and_cross_process_enumeration() {
+        use crate::mount::{drive_type_of, MountHandle, MountOptions, DRIVE_REMOTE};
+        use std::io::Read;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let data = b"0123456789abcdef";
+        let url = runtime.block_on(spawn_range_server(data.to_vec(), true));
+        let cloud = Arc::new(fs_with(MockBackend::new(&url), FsOptions::default()));
+        let options = MountOptions {
+            unc_prefix: Some(format!(r"\MountFixture-{}\Test", std::process::id())),
+            ..Default::default()
+        };
+        let target = options.target().unwrap();
+        let local = target.display();
+        assert!(!crate::mount::drive_in_use(target.drive_letter().unwrap()));
+        assert!(crate::win::netuse::dos_device_target(&local).is_none());
+        let (platform, backend) = crate::win::start(cloud.clone(), &options, &target).unwrap();
+        let handle = MountHandle::new(cloud, platform, options, backend);
+        let root = format!("{local}\\");
+        assert_eq!(drive_type_of(&root), DRIVE_REMOTE);
+        let path = std::path::Path::new(&root).join("a.txt");
+        for _ in 0..3 {
+            let first = std::fs::File::open(&path).unwrap();
+            let mut second = std::fs::File::open(&path).unwrap();
+            drop(first);
+            let mut buf = [0; 16];
+            second.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, data);
+            let listing = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "dir", "/b"])
+                .arg(format!("{root}文档"))
+                .output()
+                .unwrap();
+            assert!(listing.status.success(), "{listing:?}");
+            assert_eq!(String::from_utf8_lossy(&listing.stdout).trim(), "inner.bin");
+        }
+        assert!(std::fs::File::options().write(true).open(path).is_err());
+        handle.unmount().unwrap();
+        assert!(crate::win::netuse::dos_device_target(&local).is_none());
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "需要 WinFsp 和空闲盘符，使用本地模拟云端"]

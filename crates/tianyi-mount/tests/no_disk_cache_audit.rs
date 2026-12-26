@@ -4,12 +4,14 @@
 //! 第三方程序的行为不受我们控制），但能保证**本 crate 自己的代码**里不存在
 //! 这类调用：写文件、临时文件、SQLite 内容缓存、.part 之类。
 //!
-//! 配置持久化（config.json / accounts.json / mounts.json）**不在**审计范围内：
-//! 那是账号与挂载状态，不是云端文件内容，而且由 tianyi-core 的 ConfigStore 统一处理。
+//! 两个适配器也参与审计，只精确识别创建 FUSE 挂载目录与记录 WinFsp 设备目标的现有操作。
+
+use std::path::Path;
 
 /// 被禁止的源码片段：出现即视为「可能在写文件内容」
 const FORBIDDEN: &[(&str, &str)] = &[
     ("File::create", "创建/截断本地文件"),
+    ("File::options", "创建可配置的本地文件句柄"),
     ("OpenOptions", "打开可写文件句柄"),
     ("std::fs::write", "写文件内容"),
     (
@@ -25,49 +27,73 @@ const FORBIDDEN: &[(&str, &str)] = &[
     ("create_dir_all(", "创建缓存目录"),
 ];
 
-/// 被审计的源文件（全部来自本 crate 的实现代码，不含示例与测试）
-const SOURCES: &[(&str, &str)] = &[
-    ("src/lib.rs", include_str!("../src/lib.rs")),
-    ("src/error.rs", include_str!("../src/error.rs")),
-    ("src/fs.rs", include_str!("../src/fs.rs")),
-    ("src/meta.rs", include_str!("../src/meta.rs")),
-    ("src/mount.rs", include_str!("../src/mount.rs")),
-    ("src/paths.rs", include_str!("../src/paths.rs")),
-    ("src/reader.rs", include_str!("../src/reader.rs")),
-    ("src/runtime.rs", include_str!("../src/runtime.rs")),
-    ("src/session.rs", include_str!("../src/session.rs")),
-    ("src/stats.rs", include_str!("../src/stats.rs")),
+// 每个已审核的操作只允许出现一次。新增文件、不同路径、不同内容或重复调用都要重新审核。
+const MOUNT_METADATA: &[(&str, &str)] = &[
+    (
+        "src/fuse_linux.rs",
+        "std::fs::create_dir_all(dir).map_err(|e| {",
+    ),
+    ("src/win/netuse.rs", "use std::fs::File;"),
+    (
+        "src/win/netuse.rs",
+        "use std::os::windows::fs::OpenOptionsExt;",
+    ),
+    ("src/win/netuse.rs", "std::fs::create_dir_all(&dir).ok()?;"),
+    ("src/win/netuse.rs", "File::options()"),
+    (
+        "src/win/netuse.rs",
+        "file.write_all(target.as_bytes()).ok()?;",
+    ),
 ];
 
-#[cfg(windows)]
-const WINDOWS_SOURCES: &[(&str, &str)] = &[
-    ("src/win/mod.rs", include_str!("../src/win/mod.rs")),
-    ("src/win/sys.rs", include_str!("../src/win/sys.rs")),
-];
+fn sources() -> Vec<(String, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut remaining = vec![root.join("src")];
+    let mut files = Vec::new();
+    while let Some(directory) = remaining.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                remaining.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let name = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.push((name, std::fs::read_to_string(path).unwrap()));
+            }
+        }
+    }
+    files
+}
 
 #[test]
 fn crate_sources_never_write_file_contents_to_disk() {
     let mut hits: Vec<String> = Vec::new();
-    // Windows 上多审计 src/win/*。这里刻意写成两段 cfg 而不是
-    // `let mut all` + 条件 extend：后者在 Linux 上会撞 unused_mut，
-    // 而 clippy 是按 -D warnings 跑的。
-    #[cfg(windows)]
-    let all = {
-        let mut all: Vec<(&str, &str)> = SOURCES.to_vec();
-        all.extend_from_slice(WINDOWS_SOURCES);
-        all
-    };
-    #[cfg(not(windows))]
-    let all: Vec<(&str, &str)> = SOURCES.to_vec();
-
-    for (name, text) in all {
-        let code = production_code(text);
-        for (needle, why) in FORBIDDEN {
-            if code.contains(needle) {
-                hits.push(format!("{name}: 出现 {needle:?}（{why}）"));
+    let mut metadata = MOUNT_METADATA.to_vec();
+    for (name, text) in sources() {
+        let code = production_code(&text);
+        for line in code.lines().map(str::trim) {
+            if let Some(i) = metadata
+                .iter()
+                .position(|item| *item == (name.as_str(), line))
+            {
+                metadata.swap_remove(i);
+                continue;
+            }
+            for (needle, why) in FORBIDDEN {
+                if line.contains(needle) {
+                    hits.push(format!("{name}: 出现 {needle:?}（{why}）"));
+                }
             }
         }
     }
+    assert!(
+        metadata.is_empty(),
+        "挂载状态记录实现已变化，请审核 {metadata:?}"
+    );
     assert!(
         hits.is_empty(),
         "零磁盘文件缓存的审计失败：\n{}",
@@ -98,6 +124,10 @@ fn production_code(src: &str) -> String {
 #[test]
 fn audit_list_is_not_empty() {
     // 护栏自身也要有护栏：如果哪天审计清单被删空，这个测试会失败
-    assert!(SOURCES.len() >= 8, "审计源文件清单过短");
+    let files = sources();
+    assert!(files.len() >= 14, "审计源文件清单过短");
+    for name in ["src/reader.rs", "src/win/mod.rs", "src/fuse_linux.rs"] {
+        assert!(files.iter().any(|(path, _)| path == name), "漏扫 {name}");
+    }
     assert!(!FORBIDDEN.is_empty());
 }
