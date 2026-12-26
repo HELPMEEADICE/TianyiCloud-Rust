@@ -1,6 +1,7 @@
 //! 定长 Range 读取和按序写盘，保留暂停恢复时的文件前缀。
 
 mod destination;
+mod prefix;
 use super::{chunk_ranges, chunk_size_or_default, ProgressCallback, BODY_BUDGET};
 use crate::client::TianyiClient;
 use crate::error::{Error, Result};
@@ -11,11 +12,10 @@ pub(super) use destination::part_path_of;
 use destination::DestinationLock;
 use futures::stream::StreamExt;
 use log::{info, warn};
-use std::io::SeekFrom;
+use prefix::Prefix;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 /// 默认下载分片大小：4 MiB
 pub const DEFAULT_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
@@ -59,7 +59,7 @@ pub enum DownloadOutcome {
     Completed,
     /// 用户暂停：`.part` 保留为合法前缀，重新调用即可从该点续传
     Paused,
-    /// 用户取消：`.part` 已删除
+    /// 用户取消：活动下载尝试删除 `.part`
     Canceled,
 }
 
@@ -91,6 +91,10 @@ async fn migrate_legacy(
         return Ok(None);
     };
     if !meta.is_file() || meta.len() == 0 || meta.len() > file_size {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
         return Ok(None);
     }
     let Ok(file) = tokio::fs::File::open(&legacy).await else {
@@ -131,28 +135,14 @@ async fn migrate_legacy(
     Ok(Some(url))
 }
 
-/// 单轮分片下载的结束原因
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RoundEnd {
-    /// 本轮所有分片都写完了
-    Drained,
-    /// 暂停挂起时间较长，直链可能已过期：需要重取直链后从已写位置继续
-    UrlStale,
-    /// 用户暂停
-    Paused,
-    /// 用户取消
-    Canceled,
-}
-
 /// 下载文件（支持暂停 / 恢复 / 取消 / 断点续传）
 ///
 /// 暂停语义：入口处若已经是暂停态，立即返回 [`DownloadOutcome::Paused`]
 /// （不创建任何文件、不联网）。活跃实例在分片边界挂起，保留文件句柄，
 /// 前台暂停或退出应用则返回暂停结果并保留已落盘前缀。
 ///
-/// `.part` 文件名由 `part_path_of` 决定，任何时刻它的内容都是目标文件的
-/// 合法前缀（见 `DownloadRound` 的前缀不变量），因此它的长度可以直接
-/// 作为续传点使用。
+/// `.part` 按偏移顺序写入，长度用于续传。存在可验证 MD5 时，发布前
+/// 校验已有前缀和本次新写入的全部内容。
 pub async fn download(
     client: &TianyiClient,
     file: &FileObject,
@@ -237,77 +227,53 @@ pub(super) async fn download_impl(
         Err(e) => return Err(e.into()),
     }
 
-    let mut part_file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&part_path)
-        .await?;
-    let part_len = part_file.metadata().await?.len();
-    let start = if opts.resume && part_len <= file_size {
-        part_len
-    } else {
-        part_file.set_len(0).await?;
-        0
+    let version = match &source {
+        DownloadSource::Cloud(file) if !file.md5.is_empty() => file.md5.as_str(),
+        _ => "",
     };
-
-    if start == file_size {
-        // 已经完整（同样覆盖 0 字节文件）
-        part_file.flush().await?;
-        drop(part_file);
-        tokio::fs::rename(&part_path, dest_path).await?;
-        progress(file_size);
-        return Ok(DownloadOutcome::Completed);
+    let mut prefix = Prefix::open(&part_path, opts.resume, file_size, version).await?;
+    let result = async {
+        prefix.restore(control).await?;
+        // 空文件和完整断点直接进入同一条校验与发布路径。
+        while prefix.written() < file_size {
+            control.checkpoint().await?;
+            let url = match cached_url.take() {
+                Some(url) => url,
+                None => source.resolve(client).await?,
+            };
+            DownloadRound {
+                client,
+                url: &url,
+                file_size,
+                opts,
+                control,
+                progress: &progress,
+            }
+            .run(&mut prefix)
+            .await?;
+        }
+        control.checkpoint().await
     }
-
-    let mut written = start;
-
-    let (outcome, written) = loop {
-        // 每轮都取一次直链：长时间暂停后旧直链可能已过期
-        let dl_url = match cached_url.take() {
-            Some(url) => url,
-            None => source.resolve(client).await?,
-        };
-        let (end, done) = DownloadRound {
-            client,
-            url: &dl_url,
-            file_size,
-            opts,
-            control,
-            progress: &progress,
-        }
-        .run(&mut part_file, written)
-        .await?;
-        match end {
-            RoundEnd::Drained => break (DownloadOutcome::Completed, done),
-            RoundEnd::Paused => break (DownloadOutcome::Paused, done),
-            RoundEnd::Canceled => break (DownloadOutcome::Canceled, done),
-            RoundEnd::UrlStale => written = done,
-        }
-    };
-
-    part_file.flush().await?;
-    drop(part_file);
-    match outcome {
-        DownloadOutcome::Completed => {
-            tokio::fs::rename(&part_path, dest_path).await?;
+    .await;
+    match result {
+        Ok(()) => {
+            prefix.publish(dest_path, file_size).await?;
             progress(file_size);
             info!("download completed: {} bytes", file_size);
+            Ok(DownloadOutcome::Completed)
         }
-        DownloadOutcome::Paused => {
-            // 暂停：保留 `.part`（它就是合法前缀），下次调用从这里续传
-            info!("download paused: {written} / {file_size} bytes kept in .part");
+        Err(Error::Paused) => {
+            info!("download paused: {} / {file_size} bytes", prefix.written());
+            Ok(DownloadOutcome::Paused)
         }
-        DownloadOutcome::Canceled => {
-            // 取消：临时文件没有保留价值，删掉避免留下垃圾
-            if let Err(e) = tokio::fs::remove_file(&part_path).await {
+        Err(Error::Canceled) => {
+            if let Err(e) = prefix.discard().await {
                 warn!("remove .part after cancel failed: {e}");
             }
-            info!("download canceled: {written} / {file_size} bytes discarded");
+            Ok(DownloadOutcome::Canceled)
         }
+        Err(error) => Err(error),
     }
-    Ok(outcome)
 }
 
 /// 同一轮共用一个直链与限速桶。并发只用于获取分片，buffered 必须按顺序
@@ -322,11 +288,9 @@ struct DownloadRound<'a> {
 }
 
 impl DownloadRound<'_> {
-    async fn run(&self, part_file: &mut tokio::fs::File, start: u64) -> Result<(RoundEnd, u64)> {
-        part_file.seek(SeekFrom::Start(start)).await?;
-        let mut written = start;
+    async fn run(&self, prefix: &mut Prefix<'_>) -> Result<()> {
         let chunk_size = chunk_size_or_default(self.opts.chunk_size).min(BODY_BUDGET);
-        let chunks = chunk_ranges(self.file_size, start, chunk_size);
+        let chunks = chunk_ranges(self.file_size, prefix.written(), chunk_size);
         let mut stream = futures::stream::iter(chunks)
             .map(|(offset, len)| {
                 fetch_chunk(
@@ -341,27 +305,17 @@ impl DownloadRound<'_> {
             .buffered(super::parallel_chunks(self.opts.thread_count, chunk_size));
 
         while let Some(chunk) = stream.next().await {
-            let buf = chunk?;
-            part_file.write_all(&buf).await?;
-            written += buf.len() as u64;
-            // 每片都 flush：把已确认的字节真正交给内核，`.part` 才随时都是合法前缀
-            part_file.flush().await?;
-            // 进度上报“已写入的绝对字节数”，调用方可以直接对时间差求速度
-            (self.progress)(written);
+            prefix.append(&chunk?).await?;
+            (self.progress)(prefix.written());
 
             let parked_at = Instant::now();
-            match self.control.checkpoint().await {
-                Ok(()) => {
-                    if parked_at.elapsed() >= URL_REFRESH_AFTER && written < self.file_size {
-                        return Ok((RoundEnd::UrlStale, written));
-                    }
-                }
-                Err(Error::Canceled) => return Ok((RoundEnd::Canceled, written)),
-                Err(Error::Paused) => return Ok((RoundEnd::Paused, written)),
-                Err(e) => return Err(e),
+            self.control.checkpoint().await?;
+            if parked_at.elapsed() >= URL_REFRESH_AFTER {
+                // 丢弃旧直链下的并发窗口。下一轮只从已确认的偏移继续。
+                break;
             }
         }
-        Ok((RoundEnd::Drained, written))
+        Ok(())
     }
 }
 

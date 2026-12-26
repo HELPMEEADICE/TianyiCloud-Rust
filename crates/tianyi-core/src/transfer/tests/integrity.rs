@@ -128,6 +128,62 @@ async fn rapid_hit_rechecks_size_without_rereading_data() {
 }
 
 #[tokio::test]
+async fn corrupt_complete_prefix_cannot_replace_an_existing_destination() {
+    let mut client = test_client();
+    client.api_base = "http://127.0.0.1:1".into();
+    let dir = tmp_dir("corrupt-prefix");
+    let dest = dir.join("result");
+    let file = crate::FileObject {
+        id: "fixed".into(),
+        size: 5,
+        md5: crypto::md5_hex(b"ready"),
+        ..Default::default()
+    };
+    let part = part_path_of(&dest, &client, &DownloadSource::Cloud(&file), 5);
+    std::fs::write(&dest, b"keep").unwrap();
+    std::fs::write(&part, b"wrong").unwrap();
+    let result = download(
+        &client,
+        &file,
+        &dest,
+        &DownloadOptions::default(),
+        Arc::new(|_| panic!("unexpected progress")),
+        &TransferControl::new(),
+    )
+    .await;
+    assert!(matches!(result, Err(crate::Error::Transfer(_))));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+    assert!(!part.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hard_linked_prefix_is_never_truncated_or_published() {
+    let dir = tmp_dir("hard-linked-prefix");
+    let dest = dir.join("result");
+    let other = dir.join("other");
+    let part = mock_part(&dest, 0);
+    std::fs::write(&other, b"keep").unwrap();
+    std::fs::hard_link(&other, &part).unwrap();
+    let result = download_impl(
+        &test_client(),
+        DownloadSource::Direct("invalid"),
+        0,
+        &dest,
+        &DownloadOptions::default(),
+        Arc::new(|_| panic!("unexpected progress")),
+        &TransferControl::new(),
+    )
+    .await;
+    assert!(matches!(result, Err(crate::Error::Transfer(_))));
+    assert_eq!(std::fs::read(other).unwrap(), b"keep");
+    assert_eq!(std::fs::read(part).unwrap(), b"keep");
+    assert!(!dest.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn complete_prefix_is_published_offline_with_or_without_a_digest() {
     let mut client = test_client();
     client.api_base = "http://127.0.0.1:1".into();
