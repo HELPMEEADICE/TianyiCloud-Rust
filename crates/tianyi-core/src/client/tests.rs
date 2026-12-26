@@ -303,13 +303,14 @@ async fn stale_refresh_cannot_overwrite_new_login_or_another_account() {
 }
 
 pub(crate) async fn scripted_server(
-    bodies: Vec<&'static str>,
+    bodies: Vec<impl AsRef<str> + Send + 'static>,
 ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let handle = tokio::spawn(async move {
         let mut requests = Vec::new();
         for body in bodies {
+            let body = body.as_ref();
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut bytes = vec![];
             while !bytes.ends_with(b"\r\n\r\n") && bytes.len() < 65536 {
@@ -338,6 +339,58 @@ pub(crate) async fn scripted_server(
         requests
     });
     (base, handle)
+}
+
+fn search_page(ids: std::ops::Range<u64>) -> String {
+    let files: Vec<_> = ids
+        .map(|id| {
+            serde_json::json!({
+                "id": id, "name": "same", "size": 1, "md5": "",
+                "lastOpTime": "", "createDate": ""
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "fileListAO": {"count": files.len(), "fileList": files, "folderList": []}
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn full_search_page_keeps_distinct_ids_with_the_same_display_name() {
+    let (base, server) = scripted_server(vec![search_page(1..61), search_page(61..63)]).await;
+    let mut client = test_client();
+    client.api_base = base;
+    let rows = client.search_files("same").await.unwrap();
+    assert_eq!(rows.len(), 62);
+    assert_eq!(rows[59].id, "60");
+    assert_eq!(rows[60].id, "61");
+    let requests = server.await.unwrap();
+    assert!(requests[0].contains("pageNum=1"));
+    assert!(requests[1].contains("pageNum=2"));
+}
+
+#[tokio::test]
+async fn failed_refresh_is_shared_without_replaying_reads_or_poisoning_the_next_round() {
+    let (base, hits) = spawn_mock_server(503, 1, RENEWED).await;
+    let mut client = test_client();
+    client.api_base = base;
+    let ready = tokio::sync::Barrier::new(8);
+    let calls = AtomicUsize::new(0);
+    let results = futures::future::join_all((0..8).map(|_| {
+        client.read_with_refresh(|| async {
+            assert!(calls.fetch_add(1, Ordering::SeqCst) < 8, "unexpected replay");
+            ready.wait().await;
+            Err::<(), _>(Error::Session("expired".into()))
+        })
+    }))
+    .await;
+    assert!(results.iter().all(Result::is_err));
+    assert_eq!(calls.load(Ordering::SeqCst), 8);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    client.refresh_session().await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(client.token().session_key, "renewed");
 }
 
 #[tokio::test]
