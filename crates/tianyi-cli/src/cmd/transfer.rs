@@ -578,6 +578,9 @@ async fn task_resume(r: &mut Runner, id: u64, no_wait: bool) -> CliResult<Output
     }
     if t.status == TaskStatus::Paused {
         r.tasks.try_requeue(id).map_err(task_change_error)?;
+    } else if no_wait {
+        // REPL 可跨多个命令保留本地表，不能用旧快照确认另一进程已删除的行。
+        r.tasks.confirm_pending(id).map_err(task_change_error)?;
     }
     if no_wait {
         let after = get_task(r, id)?;
