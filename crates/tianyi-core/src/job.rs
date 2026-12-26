@@ -13,7 +13,9 @@ use crate::client::TianyiClient;
 use crate::config::AppConfig;
 use crate::error::Error;
 use crate::ratelimit::RateLimiter;
-use crate::task::{ControlState, Task, TaskDirection, TaskScope, TransferControl};
+use crate::task::{
+    ControlState, Task, TaskDirection, TaskManager, TaskScope, TaskStatus, TransferControl,
+};
 use crate::transfer::{
     self, DownloadOptions, DownloadOutcome, ProgressCallback, UploadOptions, UploadOutcome,
 };
@@ -128,10 +130,33 @@ pub enum JobOutcome {
 }
 
 impl JobOutcome {
+    pub fn status(&self) -> TaskStatus {
+        match self {
+            Self::Completed => TaskStatus::Completed,
+            Self::Paused => TaskStatus::Paused,
+            Self::Canceled => TaskStatus::Canceled,
+            Self::Failed(_) => TaskStatus::Failed,
+        }
+    }
+
     /// 是否为「可恢复的中断」（暂停/取消），不是真正的失败
     pub fn is_interrupted(&self) -> bool {
         matches!(self, JobOutcome::Paused | JobOutcome::Canceled)
     }
+}
+
+/// 通过状态机在一次写盘中记录执行结果。返回 false 表示任务不存在或状态已改变，
+/// 迟到的结果不得覆盖取消、删除或暂停后的任务。运行实例归属由调用方在调用前确认。
+pub fn record_outcome(tasks: &TaskManager, id: u64, outcome: &JobOutcome) -> bool {
+    tasks.transition_with(id, outcome.status(), |task| match outcome {
+        JobOutcome::Completed => {
+            task.progress = 100.0;
+            task.bytes_done = task.file_size;
+            task.error = None;
+        }
+        JobOutcome::Failed(message) => task.error = Some(message.clone()),
+        JobOutcome::Paused | JobOutcome::Canceled => {}
+    })
 }
 
 /// 执行一次作业
@@ -297,6 +322,56 @@ mod tests {
         )
         .await;
         assert_eq!(outcome, from_error(&task.check_scope(&client).unwrap_err()));
+    }
+
+    #[test]
+    fn job_results_are_atomic_and_cannot_overwrite_terminal_tasks() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join("tasks.json");
+        let tasks = TaskManager::new(Some(path.clone()));
+        for outcome in [
+            JobOutcome::Paused,
+            JobOutcome::Canceled,
+            JobOutcome::Completed,
+            JobOutcome::Failed("reason".into()),
+        ] {
+            let task = Task::pending(
+                TaskDirection::Download,
+                "file".into(),
+                123,
+                "out".into(),
+                "id".into(),
+            );
+            let id = tasks.enqueue(task).unwrap();
+            assert!(tasks.transition(id, TaskStatus::Running));
+            tasks.set_progress(id, 42, 123, 1_000);
+            let before = tasks.persist_writes();
+            assert!(record_outcome(&tasks, id, &outcome));
+            assert_eq!(tasks.persist_writes(), before + 1);
+            assert!(!record_outcome(
+                &tasks,
+                id,
+                &JobOutcome::Failed("stale".into())
+            ));
+            assert_eq!(tasks.persist_writes(), before + 1);
+            let task = TaskManager::new(Some(path.clone())).get(id).unwrap();
+            assert_eq!(task.status, outcome.status());
+            assert_eq!(task.speed, 0);
+            if outcome == JobOutcome::Completed {
+                assert_eq!(task.progress, 100.0);
+                assert_eq!(task.bytes_done, 123);
+            } else {
+                assert_eq!(task.bytes_done, 42);
+            }
+            if let JobOutcome::Failed(msg) = outcome {
+                assert_eq!(task.error, Some(msg));
+            } else {
+                assert_eq!(task.error, None);
+            }
+            tasks.remove(id);
+            assert!(!record_outcome(&tasks, id, &JobOutcome::Completed));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

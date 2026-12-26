@@ -385,6 +385,16 @@ impl TaskManager {
     ///
     /// 每次成功转换都会立即尝试落盘，失败时保留改动供后续写入。
     pub fn transition(&self, id: u64, to: TaskStatus) -> bool {
+        self.transition_with(id, to, |_| {})
+    }
+
+    /// 与状态一起修改关联字段，只确认一次脏标记，防止状态与进度之间插入并发操作。
+    pub(crate) fn transition_with(
+        &self,
+        id: u64,
+        to: TaskStatus,
+        update: impl FnOnce(&mut Task),
+    ) -> bool {
         {
             let mut guard = self.store.lock();
             let Some(task) = guard.rows.iter_mut().find(|t| t.id == id) else {
@@ -394,6 +404,10 @@ impl TaskManager {
                 return false;
             }
             task.status = to;
+            if to == TaskStatus::Paused || to.is_terminal() {
+                task.speed = 0;
+            }
+            update(task);
             guard.touch(id);
         }
         self.persist_blocking();
