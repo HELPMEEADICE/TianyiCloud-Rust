@@ -11,6 +11,15 @@ use tianyi_core::file;
 use tianyi_core::job;
 use tianyi_core::task::{Task, TaskDirection, TaskStatus, TransferControl};
 use tianyi_core::transfer;
+
+/// 用户发出指令时固定账号和空间。排队和文件锁等待不会改变目标。
+#[derive(Clone)]
+struct TransferSession {
+    client: Arc<TianyiClient>,
+    login: u64,
+    space: u64,
+}
+
 impl Controller {
     pub(super) fn toggle_transfer_panel(self: &Arc<Self>) {
         if let Some(win) = self.ui.upgrade() {
@@ -81,45 +90,89 @@ impl Controller {
         if unique.is_empty() {
             return;
         }
-        let count = unique.len();
-        for path in unique {
-            let task_id = self.tasks.next_id();
-            let is_dir = path.is_dir();
-            let name = path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "file".to_string());
-            // 单文件用 metadata（O(1)）；目录的递归统计搬到 blocking 线程池去做，
-            // 入队时先记 0，算完再回填——绝不在 UI 线程上跑 `read_dir` 递归。
-            let size = if is_dir {
-                0
-            } else {
-                std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+        let tasks = unique
+            .into_iter()
+            .map(|path| {
+                let name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".to_string());
+                Task::pending(TaskDirection::Upload, name, 0, path, folder_id.to_string())
+            })
+            .collect();
+        self.enqueue_tasks(tasks);
+    }
+
+    fn transfer_session(&self) -> Option<TransferSession> {
+        Some(TransferSession {
+            client: self.client()?,
+            login: self.login.current(),
+            space: self.space_gen.load(Ordering::SeqCst),
+        })
+    }
+
+    /// 批量探测文件、分配编号和持锁写盘不占用 UI 或异步工作线程。
+    /// 成功写入后才开始调度，关窗或注销期间完成的批次只保留为已暂停。
+    pub(super) fn enqueue_tasks(
+        self: &Arc<Self>,
+        mut tasks: Vec<Task>,
+    ) -> tokio::task::JoinHandle<()> {
+        let scope = self.transfer_session();
+        let this = Arc::clone(self);
+        self.backend.spawn_blocking(move || {
+            let Some(scope) = scope else {
+                this.notice("error", t("toast.login_required"));
+                return;
             };
-            self.tasks.add(Task {
-                id: task_id,
-                direction: TaskDirection::Upload,
-                file_name: name,
-                file_size: size,
-                local_path: path.clone(),
-                remote_folder_id: folder_id.to_string(),
-                // 先 Pending：拿到任务级并发许可、真正开始传输时才推进到 Running
-                status: TaskStatus::Pending,
-                progress: 0.0,
-                bytes_done: 0,
-                speed: 0,
-                last_done: 0,
-                last_speed_time: 0,
-                error: None,
-                created_at: now_secs(),
-            });
-            if is_dir {
-                self.spawn_dir_size(task_id, path);
+            let Some(direction) = tasks.first().map(|task| task.direction) else {
+                return;
+            };
+            let mut folders = Vec::new();
+            for (index, task) in tasks.iter_mut().enumerate() {
+                if task.direction == TaskDirection::Upload {
+                    if let Ok(meta) = std::fs::metadata(&task.local_path) {
+                        if meta.is_dir() {
+                            folders.push((index, task.local_path.clone()));
+                        } else {
+                            task.file_size = meta.len();
+                        }
+                    }
+                }
             }
-            self.spawn_transfer(task_id);
-        }
-        self.refresh_transfers();
-        self.notice("info", tf("toast.uploads_added", &[("count", &count)]));
+            if this.shutting_down.load(Ordering::SeqCst) || this.login.current() != scope.login {
+                return;
+            }
+            let ids = match this.tasks.enqueue_batch(tasks) {
+                Ok(ids) => ids,
+                Err(e) => {
+                    this.notice("error", tf("error.save_config_failed", &[("e", &e)]));
+                    return;
+                }
+            };
+            for &id in &ids {
+                this.spawn_transfer(id, &scope);
+            }
+            this.dirty.store(true, Ordering::SeqCst);
+            let c = Arc::clone(&this);
+            let count = ids.len();
+            this.set_ui_state(move |_| {
+                if !c.shutting_down.load(Ordering::SeqCst) && c.login.current() == scope.login {
+                    c.refresh_transfers();
+                    let message = match direction {
+                        TaskDirection::Upload => "toast.uploads_added",
+                        TaskDirection::Download => "toast.downloads_added",
+                    };
+                    c.notice("info", tf(message, &[("count", &count)]));
+                }
+            });
+            for (index, path) in folders {
+                if this.shutting_down.load(Ordering::SeqCst) || this.login.current() != scope.login
+                {
+                    break;
+                }
+                this.spawn_dir_size(ids[index], path);
+            }
+        })
     }
 
     /// 目录大小统计：扔进 tokio 的 blocking 线程池，算完回填并置脏
@@ -168,24 +221,27 @@ impl Controller {
     ///
     /// 注意这是**任务级**并发上限，与 `transfer.rs` 内部按 `thread_count` 做的分片级
     /// 并发是两层控制，互不覆盖。
-    pub(super) fn spawn_transfer(self: &Arc<Self>, task_id: u64) {
-        let Some(task) = self.tasks.get(task_id) else {
-            return;
-        };
-        if lock_or_recover(&self.controls).contains_key(&task_id) {
-            return; // 已有存活的控制句柄，说明任务还在跑（可能是暂停挂起或正在排队）
-        }
+    fn spawn_transfer(self: &Arc<Self>, task_id: u64, scope: &TransferSession) {
         let control = TransferControl::new();
-        lock_or_recover(&self.controls).insert(task_id, control.clone());
-        // 在排队前捕获确定的账号和空间，不能在拿到许可后重新读取窗口的选择。
-        let client = self.client();
-        let space = self.space_gen.load(Ordering::SeqCst);
+        {
+            let mut active = lock_or_recover(&self.controls);
+            if self.shutting_down.load(Ordering::SeqCst) || self.login.current() != scope.login {
+                drop(active);
+                self.tasks.transition(task_id, TaskStatus::Paused);
+                return;
+            }
+            let std::collections::hash_map::Entry::Vacant(slot) = active.entry(task_id) else {
+                return;
+            };
+            slot.insert(control.clone());
+        }
+        let scope = scope.clone();
         let permits = Arc::clone(&self.transfer_permits);
         let this = Arc::clone(self);
         self.backend.spawn(async move {
             // acquire_owned：许可的生命周期与这个任务绑定，任务结束（future 被 drop）
             // 时自动归还，不需要手工计数
-            let permit = match Arc::clone(&permits).acquire_owned().await {
+            let permit = match permits.acquire_owned().await {
                 Ok(p) => p,
                 Err(_) => {
                     // 信号量随 runtime 销毁，正常路径走不到；兜底避免任务永远 Pending
@@ -198,33 +254,26 @@ impl Controller {
                     return;
                 }
             };
-            let status = this.tasks.get(task_id).map(|t| t.status);
-            if control.is_canceled()
-                || !matches!(
-                    status,
-                    Some(TaskStatus::Pending) | Some(TaskStatus::Running)
-                )
-            {
-                if !control.is_canceled() && status == Some(TaskStatus::Paused) {
-                    // 排队期间被暂停：摘掉控制句柄，用户点"继续"会走"会话已丢失"的分支
-                    // 重新排队，而不是对着一个从未启动的任务假 Running
-                    lock_or_recover(&this.controls).remove(&task_id);
-                }
-                drop(permit);
+            if control.is_canceled() {
                 return;
             }
-            let _ = this.tasks.transition(task_id, TaskStatus::Running);
-            this.dirty.store(true, Ordering::SeqCst);
-            if let Some(client) = client {
-                this.run_transfer(task, control, client, space).await;
-            } else {
-                this.finish_task(
-                    task_id,
-                    TaskStatus::Failed,
-                    Some(t("state.not_logged_in").to_string()),
-                );
+            let Some(task) = this.tasks.get(task_id) else {
                 lock_or_recover(&this.controls).remove(&task_id);
+                return;
+            };
+            if !matches!(task.status, TaskStatus::Pending | TaskStatus::Running) {
+                lock_or_recover(&this.controls).remove(&task_id);
+                return;
             }
+            if task.status == TaskStatus::Pending
+                && !this.tasks.transition(task_id, TaskStatus::Running)
+            {
+                lock_or_recover(&this.controls).remove(&task_id);
+                return;
+            }
+            this.dirty.store(true, Ordering::SeqCst);
+            this.run_transfer(task, control, scope.client, scope.space)
+                .await;
             // 传输结束（完成/暂停/取消/失败）后把名额让给排队中的任务
             drop(permit);
             this.dirty.store(true, Ordering::SeqCst);
@@ -263,15 +312,10 @@ impl Controller {
             local_path: task.local_path.clone(),
         };
         let job_opts = job::options_for(&cfg, rate);
-        let outcome: Outcome = match job::run(&client, &req, &job_opts, progress, &control).await {
-            job::JobOutcome::Completed => Outcome::Done,
-            job::JobOutcome::Paused => Outcome::Paused,
-            job::JobOutcome::Canceled => Outcome::Canceled,
-            job::JobOutcome::Failed(msg) => Outcome::Failed(msg),
-        };
+        let outcome = job::run(&client, &req, &job_opts, progress, &control).await;
         let shutting_down = self.shutting_down.load(Ordering::SeqCst);
         match outcome {
-            Outcome::Done => {
+            job::JobOutcome::Completed => {
                 if close_safe_status(shutting_down, TaskStatus::Completed).is_none() {
                     return; // 关窗中：写「已完成」会把归一化出来的「已暂停」顶掉
                 }
@@ -304,11 +348,11 @@ impl Controller {
                         Some((space, task.remote_folder_id));
                 }
             }
-            Outcome::Paused => {
+            job::JobOutcome::Paused => {
                 self.tasks.transition(task_id, TaskStatus::Paused);
                 self.tasks.update(task_id, |t| t.speed = 0);
             }
-            Outcome::Canceled => {
+            job::JobOutcome::Canceled => {
                 if close_safe_status(shutting_down, TaskStatus::Canceled).is_none() {
                     return; // 同上：关窗的取消不算用户取消，状态由 begin_close 统一负责
                 }
@@ -316,7 +360,7 @@ impl Controller {
                 lock_or_recover(&self.controls).remove(&task_id);
                 lock_or_recover(&self.rate_samples).remove(&task_id);
             }
-            Outcome::Failed(msg) => {
+            job::JobOutcome::Failed(msg) => {
                 self.finish_task(task_id, TaskStatus::Failed, Some(msg));
                 lock_or_recover(&self.controls).remove(&task_id);
                 lock_or_recover(&self.rate_samples).remove(&task_id);
@@ -417,11 +461,14 @@ impl Controller {
             }
             None => {
                 // 会话已丢失（重启/失败后）：从断点重新开始
+                let Some(scope) = self.transfer_session() else {
+                    return;
+                };
                 self.tasks.update(id, |t| {
                     t.error = None;
                     t.status = TaskStatus::Pending;
                 });
-                self.spawn_transfer(id);
+                self.spawn_transfer(id, &scope);
                 self.notice("info", tf("toast.restarted", &[("name", &task.file_name)]));
                 self.refresh_transfers();
             }
@@ -462,6 +509,9 @@ impl Controller {
     }
 
     pub(super) fn retry_task(self: &Arc<Self>, id: u64) {
+        let Some(scope) = self.transfer_session() else {
+            return;
+        };
         let Some(task) = self.tasks.get(id) else {
             return;
         };
@@ -474,7 +524,7 @@ impl Controller {
             t.last_done = 0;
             t.last_speed_time = 0;
         });
-        self.spawn_transfer(id);
+        self.spawn_transfer(id, &scope);
         self.notice("info", tf("toast.retried", &[("name", &task.file_name)]));
         self.refresh_transfers();
     }
@@ -707,13 +757,6 @@ pub(super) fn close_safe_status(shutting_down: bool, target: TaskStatus) -> Opti
         return Some(target);
     }
     (target == TaskStatus::Paused).then_some(TaskStatus::Paused)
-}
-
-pub(super) enum Outcome {
-    Done,
-    Paused,
-    Canceled,
-    Failed(String),
 }
 
 pub(super) fn to_transfer_entry(t: &Task) -> TransferEntry {

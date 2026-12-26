@@ -241,13 +241,7 @@ impl Controller {
     }
 
     fn with_store(ui: Weak<MainWindow>, backend: Handle, store: ConfigStore) -> Arc<Self> {
-        // 内存态下不配持久化路径：既写不进去，也没必要留下半个任务文件
-        let persist_path = if store.is_persistent() {
-            Some(store.root().join("tasks.json"))
-        } else {
-            None
-        };
-        let tasks = TaskManager::new(persist_path);
+        let tasks = TaskManager::new(store.tasks_path());
         let theme_mode = ThemeMode::parse(
             &store
                 .load_config()
@@ -555,6 +549,7 @@ fn copy_to_clipboard(text: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

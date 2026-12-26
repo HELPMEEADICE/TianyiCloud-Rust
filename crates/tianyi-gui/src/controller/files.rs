@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tianyi_core::file::{self, FileKind};
 use tianyi_core::models::FileObject;
-use tianyi_core::task::{Task, TaskDirection, TaskStatus};
+use tianyi_core::task::{Task, TaskDirection};
 use tianyi_core::Space;
 use tokio::io::{AsyncWriteExt, BufWriter};
 
@@ -779,9 +779,7 @@ impl Controller {
             else {
                 return;
             };
-            self.enqueue_download(f.clone(), dest);
-            self.refresh_transfers();
-            self.notice("info", tf("toast.downloads_added", &[("count", &1)]));
+            self.enqueue_tasks(vec![download_task(f.clone(), dest)]);
             return;
         }
         // 多选：选一个目录，按文件名保存
@@ -795,36 +793,7 @@ impl Controller {
         else {
             return;
         };
-        let count = targets.len();
-        for f in targets {
-            let dest = dir.join(sanitize_file_name(&f.name));
-            self.enqueue_download(f, dest);
-        }
-        self.refresh_transfers();
-        self.notice("info", tf("toast.downloads_added", &[("count", &count)]));
-    }
-
-    fn enqueue_download(self: &Arc<Self>, file: FileObject, dest: PathBuf) {
-        let task_id = self.tasks.next_id();
-        let size = file.size.max(0) as u64;
-        let task = Task {
-            id: task_id,
-            direction: TaskDirection::Download,
-            file_name: file.name,
-            file_size: size,
-            local_path: dest,
-            remote_folder_id: file.id,
-            status: TaskStatus::Pending,
-            progress: 0.0,
-            bytes_done: 0,
-            speed: 0,
-            last_done: 0,
-            last_speed_time: 0,
-            error: None,
-            created_at: now_secs(),
-        };
-        self.tasks.add(task);
-        self.spawn_transfer(task_id);
+        self.enqueue_tasks(download_tasks(targets, &dir));
     }
 
     pub(super) fn rename_selected(self: &Arc<Self>) {
@@ -1516,6 +1485,26 @@ pub(super) async fn download_preview(
     Ok(path)
 }
 
+fn download_task(file: FileObject, dest: PathBuf) -> Task {
+    Task::pending(
+        TaskDirection::Download,
+        file.name,
+        file.size.max(0) as u64,
+        dest,
+        file.id,
+    )
+}
+
+fn download_tasks(files: Vec<FileObject>, dir: &Path) -> Vec<Task> {
+    files
+        .into_iter()
+        .map(|file| {
+            let dest = dir.join(sanitize_file_name(&file.name));
+            download_task(file, dest)
+        })
+        .collect()
+}
+
 /// 需要用户确认后才执行的动作
 ///
 /// 危险操作不直接执行：先落到这里，由 UI 的对话框回传确认或取消。
@@ -2132,6 +2121,7 @@ mod move_selection_tests {
 mod space_tests {
     use super::*;
     use crate::ui_tests::{boot, settle};
+    use tianyi_core::task::TaskStatus;
 
     #[test]
     fn two_download_batches_preserve_search_cursor_and_release_hidden_details() {
@@ -2143,6 +2133,8 @@ mod space_tests {
             runtime.handle().clone(),
             ConfigStore::open_at(root.clone()).unwrap(),
         );
+        let client = TianyiClient::new(AppConfig::default_config(), Default::default());
+        c.install_space(&client, Space::Personal);
         // 占住许可，仅验证选择位置之后的真实入队和视图更新，无网络、无系统对话框。
         let permits = c
             .transfer_permits
@@ -2171,10 +2163,11 @@ mod space_tests {
             c.handle_move_selection(1, true);
             settle();
             assert_eq!(ui.get_selected_count(), 3);
-            for file in c.targets() {
-                let dest = root.join(&file.name);
-                c.enqueue_download(file, dest);
-            }
+            let writes = c.tasks.persist_writes();
+            let pending = c.enqueue_tasks(download_tasks(c.targets(), &root));
+            runtime.block_on(pending).unwrap();
+            assert_eq!(c.tasks.persist_writes(), writes + 1);
+            assert_eq!(lock_or_recover(&c.controls).len(), c.tasks.active_count());
             c.refresh_transfers();
             settle();
             assert_eq!(*lock_or_recover(&c.folder_id), "nested");
