@@ -164,7 +164,7 @@ pub struct Controller {
     /// Shift 范围选择的锚点 id
     selection_anchor: Mutex<String>,
     /// 预览文件按会话和云端文件版本复用，离开账号时回收。
-    previews: Mutex<files::PreviewCache>,
+    previews: Mutex<crate::preview::PreviewCache>,
 
     // ---------------- 排序 ----------------
     /// 0 = 名称，1 = 大小，2 = 修改时间

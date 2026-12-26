@@ -13,6 +13,7 @@ mod controller;
 mod dragout;
 mod i18n;
 mod logging;
+mod preview;
 
 #[cfg(test)]
 mod ui_tests;
