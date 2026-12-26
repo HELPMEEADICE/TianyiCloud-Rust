@@ -1,15 +1,18 @@
 //! 定长 Range 读取和按序写盘，保留暂停恢复时的文件前缀。
 
+mod destination;
 use super::{chunk_ranges, ProgressCallback};
 use crate::client::TianyiClient;
 use crate::error::{Error, Result};
 use crate::models::FileObject;
 use crate::ratelimit::RateLimiter;
 use crate::task::{ControlState, TransferControl};
+pub(super) use destination::part_path_of;
+use destination::DestinationLock;
 use futures::stream::StreamExt;
 use log::{info, warn};
 use std::io::SeekFrom;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -69,11 +72,6 @@ pub fn plan_chunks(file_size: u64, start: u64, chunk_size: u64) -> Vec<(u64, u64
     chunk_ranges(file_size, start, chunk_size).collect()
 }
 
-/// 保留完整文件名，并使用与所有旧 .download.part 都不相交的后缀。
-pub(super) fn part_path_of(dest_path: &Path) -> PathBuf {
-    dest_path.with_added_extension("tianyi.part")
-}
-
 /// 旧版用 with_extension 丢掉扩展名，a.jpg 和 a.txt 共用 a.download.part。
 /// 仅在首次迁移时使用有界 Range 对照旧文件，匹配后原地改名，不复制旧前缀。
 /// 返回协商好的直链，后续真正下载时无需再请求一次。
@@ -81,6 +79,7 @@ async fn migrate_legacy(
     client: &TianyiClient,
     source: &DownloadSource<'_>,
     dest: &Path,
+    new_path: &Path,
     file_size: u64,
     opts: &DownloadOptions,
     control: &TransferControl,
@@ -121,14 +120,13 @@ async fn migrate_legacy(
         }
     }
     control.checkpoint().await?;
-    let new_path = part_path_of(dest);
     let current = tokio::fs::symlink_metadata(&legacy).await?;
     if current.is_file()
         && current.len() == meta.len()
         && current.modified().ok() == meta.modified().ok()
-        && !tokio::fs::try_exists(&new_path).await?
+        && !tokio::fs::try_exists(new_path).await?
     {
-        tokio::fs::rename(&legacy, &new_path).await?;
+        tokio::fs::rename(&legacy, new_path).await?;
     }
     Ok(Some(url))
 }
@@ -165,7 +163,7 @@ pub async fn download(
 ) -> Result<DownloadOutcome> {
     download_impl(
         client,
-        DownloadSource::Cloud(&file.id),
+        DownloadSource::Cloud(file),
         file.size.max(0) as u64,
         dest_path,
         opts,
@@ -176,7 +174,7 @@ pub async fn download(
 }
 
 pub(super) enum DownloadSource<'a> {
-    Cloud(&'a str),
+    Cloud(&'a FileObject),
     #[cfg(test)]
     Direct(&'a str),
 }
@@ -184,7 +182,7 @@ pub(super) enum DownloadSource<'a> {
 impl DownloadSource<'_> {
     async fn resolve(&self, client: &TianyiClient) -> Result<String> {
         match self {
-            Self::Cloud(id) => client.get_download_url(id).await,
+            Self::Cloud(file) => client.get_download_url(&file.id).await,
             #[cfg(test)]
             Self::Direct(url) => Ok((*url).to_owned()),
         }
@@ -207,13 +205,15 @@ pub(super) async fn download_impl(
         ControlState::Running => {}
     }
 
-    let part_path = part_path_of(dest_path);
+    let client = &client.clone_for_transfer();
+    let part_path = part_path_of(dest_path, client, &source, file_size);
     if let Some(parent) = dest_path.parent() {
         if !parent.as_os_str().is_empty() {
             tokio::fs::create_dir_all(parent).await?;
         }
     }
 
+    let _lease = DestinationLock::acquire(dest_path).await?;
     let mut cached_url = None;
     match tokio::fs::symlink_metadata(&part_path).await {
         Ok(meta) if !meta.is_file() => {
@@ -223,7 +223,7 @@ pub(super) async fn download_impl(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if opts.resume {
                 cached_url = match migrate_legacy(
-                    client, &source, dest_path, file_size, opts, control,
+                    client, &source, dest_path, &part_path, file_size, opts, control,
                 )
                 .await
                 {

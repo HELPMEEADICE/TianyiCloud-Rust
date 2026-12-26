@@ -631,7 +631,7 @@ async fn test_download_completes_and_reports_monotonic_progress() {
 
     assert_eq!(outcome, DownloadOutcome::Completed);
     assert_eq!(std::fs::read(&dest).expect("read dest"), data);
-    assert!(!part_path_of(&dest).exists(), ".part 应已重命名");
+    assert!(!mock_part(&dest, size).exists(), ".part 应已重命名");
 
     let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
     assert!(
@@ -700,7 +700,7 @@ async fn test_download_pause_parks_then_resumes() {
 
     // 暂停期间：没有最终文件，`.part` 必须是目标文件的合法前缀
     assert!(!dest.exists(), "暂停不应生成最终文件");
-    let part = part_path_of(&dest);
+    let part = mock_part(&dest, size);
     let prefix = std::fs::read(&part).expect("暂停时应保留 .part");
     assert!(!prefix.is_empty());
     assert_eq!(
@@ -761,7 +761,7 @@ async fn test_download_cancel_discards_part_file() {
     .expect("取消不是错误");
     assert_eq!(outcome, DownloadOutcome::Canceled);
     assert!(!dest.exists(), "取消不应产生最终文件");
-    assert!(!part_path_of(&dest).exists(), "取消必须删除 .part");
+    assert!(!mock_part(&dest, size).exists(), "取消必须删除 .part");
 
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
@@ -777,7 +777,7 @@ async fn test_download_resumes_from_existing_part_prefix() {
     let dest = dir.join("out.bin");
     // 预置 3_000_000 字节的合法前缀（不是 chunk_size 的整数倍）
     let resume_from = 3_000_000u64;
-    std::fs::write(part_path_of(&dest), &data[..resume_from as usize]).expect("写 .part");
+    std::fs::write(mock_part(&dest, size), &data[..resume_from as usize]).expect("写 .part");
 
     let client = test_client();
     let opts = DownloadOptions {
@@ -829,7 +829,7 @@ async fn test_download_without_resume_truncates_part() {
     let dir = tmp_dir("noresume");
     let dest = dir.join("out.bin");
     // 脏临时文件：长度合法但内容是垃圾
-    std::fs::write(part_path_of(&dest), vec![0xFFu8; MIB as usize]).expect("写脏 .part");
+    std::fs::write(mock_part(&dest, size), vec![0xFFu8; MIB as usize]).expect("写脏 .part");
 
     let client = test_client();
     let opts = DownloadOptions {
@@ -918,7 +918,7 @@ async fn test_download_yields_immediately_when_paused_at_entry() {
     .expect("暂停不是错误");
     assert_eq!(outcome, DownloadOutcome::Paused);
     assert!(!dest.exists());
-    assert!(!part_path_of(&dest).exists());
+    assert!(!mock_part(&dest, 1024).exists());
 
     // 入口就是取消态：同样立即返回，且不留下任何文件
     let canceled = TransferControl::new();
@@ -940,7 +940,7 @@ async fn test_download_yields_immediately_when_paused_at_entry() {
     .expect("取消不是错误");
     assert_eq!(outcome, DownloadOutcome::Canceled);
     assert!(!dest.exists());
-    assert!(!part_path_of(&dest).exists());
+    assert!(!mock_part(&dest, 1024).exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1263,8 +1263,8 @@ async fn legacy_prefixes_are_migrated_only_after_comparison() {
     let dest = dir.join("a.bin");
     let legacy = dest.with_extension("download.part");
     let other = dir.join("a.jpg");
-    assert_ne!(part_path_of(&dest), part_path_of(&other));
-    assert_ne!(part_path_of(&dest), legacy);
+    assert_ne!(mock_part(&dest, 9), mock_part(&other, 9));
+    assert_ne!(mock_part(&dest, 9), legacy);
     let opts = DownloadOptions {
         chunk_size: 3,
         ..Default::default()
@@ -1297,7 +1297,7 @@ async fn legacy_prefixes_are_migrated_only_after_comparison() {
             assert_eq!(std::fs::read(&legacy).unwrap(), prefix);
             assert_eq!(seen.lock().unwrap()[0], 3);
         }
-        assert!(!part_path_of(&dest).exists());
+        assert!(!mock_part(&dest, 9).exists());
     }
     server.abort();
     std::fs::remove_dir_all(dir).unwrap();
@@ -1334,7 +1334,47 @@ async fn canceled_migration_keeps_the_legacy_file_intact() {
     server.await.unwrap();
     assert_eq!(result.unwrap(), DownloadOutcome::Canceled);
     assert_eq!(std::fs::read(&legacy).unwrap(), b"abc");
-    assert!(!part_path_of(&dest).exists());
+    assert!(!mock_part(&dest, 6).exists());
     assert!(!dest.exists());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn mock_part(dest: &std::path::Path, size: u64) -> PathBuf {
+    part_path_of(dest, &test_client(), &DownloadSource::Direct("test"), size)
+}
+
+#[test]
+fn resume_paths_are_bound_to_cloud_identity_and_version() {
+    let client = test_client();
+    let dest = PathBuf::from("a".repeat(240));
+    let mut file = crate::FileObject {
+        id: "1".into(),
+        md5: "version-a".into(),
+        ..Default::default()
+    };
+    let part = |file: &crate::FileObject, size| {
+        part_path_of(&dest, &client, &DownloadSource::Cloud(file), size)
+    };
+    client.set_account(|a| a.username = "first".into());
+    let original = part(&file, 3);
+    assert!(original.file_name().unwrap().len() < 100);
+    assert_eq!(original, part(&file, 3));
+    assert_ne!(original, part(&file, 4));
+    file.id = "2".into();
+    assert_ne!(original, part(&file, 3));
+    file.id = "1".into();
+    file.md5 = "version-b".into();
+    assert_ne!(original, part(&file, 3));
+    file.md5 = "version-a".into();
+    client.set_account(|a| a.username = "second".into());
+    assert_ne!(original, part(&file, 3));
+    client.set_account(|a| {
+        a.username = "first".into();
+        a.space_type = "family".into();
+        a.family_id = "one".into();
+    });
+    let family = part(&file, 3);
+    assert_ne!(original, family);
+    client.set_account(|a| a.family_id = "two".into());
+    assert_ne!(family, part(&file, 3));
 }
