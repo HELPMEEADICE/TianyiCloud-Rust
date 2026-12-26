@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::Error;
 use std::collections::HashMap;
@@ -142,11 +141,14 @@ fn token_survives_poisoned_session_lock() {
 
     // 刻意在持锁期间 panic（stderr 里会出现一行 panic 信息），把会话锁真的毒化掉
     let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _guard = client.session.lock().expect("首次取锁");
+        let _guard = client.session.cache.lock().expect("首次取锁");
         panic!("刻意毒化会话锁");
     }));
     assert!(poisoned.is_err(), "panic 应被 catch_unwind 捕获");
-    assert!(client.session.is_poisoned(), "持锁 panic 后锁必须中毒");
+    assert!(
+        client.session.cache.is_poisoned(),
+        "持锁 panic 后锁必须中毒"
+    );
 
     assert_eq!(
         client.token().session_key,
@@ -230,4 +232,167 @@ async fn error_diagnostics_exclude_response_body_and_url() {
         .await
         .unwrap_err();
     assert!(!format!("{error} {error:?}").contains("boom"));
+}
+
+const RENEWED: &str = r#"{"res_code":"0","res_message":"ok","loginName":"offline","keepAlive":10,"sessionKey":"renewed","sessionSecret":"example","familySessionKey":"scope","familySessionSecret":"example"}"#;
+
+#[tokio::test]
+async fn twenty_concurrent_expirations_share_one_exchange_across_spaces() {
+    let (base, hits) = spawn_mock_server(200, 0, RENEWED).await;
+    let mut client = test_client();
+    client.api_base = base;
+    let family = client.for_space(Space::Family);
+    let ready = tokio::sync::Barrier::new(20);
+    let results = futures::future::join_all((0..20).map(|i| {
+        let view = if i % 2 == 0 { &client } else { &family };
+        let ready = &ready;
+        async move {
+            let mut first = true;
+            view.read_with_refresh(|| {
+                let initial = std::mem::take(&mut first);
+                async move {
+                    if initial {
+                        ready.wait().await;
+                        return Err(Error::Session("expired".into()));
+                    }
+                    Ok(view.token().session_key)
+                }
+            })
+            .await
+        }
+    }))
+    .await;
+    assert!(results
+        .iter()
+        .all(|result| result.as_deref().is_ok_and(|s| s == "renewed")));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(!client.is_family() && family.is_family());
+}
+
+#[tokio::test]
+async fn stale_refresh_cannot_overwrite_new_login_or_another_account() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let store = ConfigStore::open_at(dir.clone()).unwrap();
+    let mut account = AccountConfig {
+        username: "first".into(),
+        ..Default::default()
+    };
+    let mut client = TianyiClient::with_store(AppConfig::default(), account.clone(), store.clone());
+    let (base, _) = spawn_mock_server(200, 0, RENEWED).await;
+    client.api_base = base;
+    account.token.session_key = "new-login".into();
+    store
+        .update_accounts(|accounts| {
+            accounts.upsert(account.clone());
+            account.username = "second".into();
+            accounts.upsert(account);
+        })
+        .unwrap();
+    store
+        .update_config(|cfg| cfg.last_account = "second".into())
+        .unwrap();
+    client.refresh_session().await.unwrap();
+    assert_eq!(client.token().session_key, "renewed");
+    assert!(store
+        .load_accounts()
+        .unwrap()
+        .accounts
+        .iter()
+        .all(|a| a.token.session_key == "new-login"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+async fn scripted_server(
+    bodies: Vec<&'static str>,
+) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for body in bodies {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = vec![];
+            while !bytes.ends_with(b"\r\n\r\n") && bytes.len() < 65536 {
+                bytes.push(stream.read_u8().await.unwrap());
+            }
+            let headers = String::from_utf8(bytes).unwrap();
+            let len = headers
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")?
+                        .parse()
+                        .ok()
+                })
+                .unwrap_or(0);
+            let mut form = vec![0; len];
+            stream.read_exact(&mut form).await.unwrap();
+            requests.push(headers + &String::from_utf8(form).unwrap());
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+        requests
+    });
+    (base, handle)
+}
+
+#[tokio::test]
+async fn oauth_rotation_is_followed_by_a_new_signed_session_and_persisted() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let store = ConfigStore::open_at(dir.clone()).unwrap();
+    let account = AccountConfig {
+        username: "offline".into(),
+        token: TokenInfo {
+            access_token: "old".into(),
+            refresh_token: "fixture".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    store
+        .update_accounts(|a| a.upsert(account.clone()))
+        .unwrap();
+    let mut client = TianyiClient::with_store(AppConfig::default(), account, store.clone());
+    let (base, server) = scripted_server(vec![
+        r#"{"errorCode":"UserInvalidOpenToken"}"#,
+        r#"{"accessToken":"next","refreshToken":"rotated"}"#,
+        RENEWED,
+    ])
+    .await;
+    client.api_base = base;
+    client.refresh_session().await.unwrap();
+    let requests = server.await.unwrap();
+    assert!(requests[0].contains("accessToken=old"));
+    assert!(requests[1].starts_with("POST /api/oauth2/refreshToken.do"));
+    assert!(requests[1].contains("refreshToken=fixture"));
+    assert!(requests[2].contains("accessToken=next"));
+    let saved = store.load_accounts().unwrap();
+    let token = &saved.find("offline").unwrap().token;
+    assert_eq!(token.session_key, "renewed");
+    assert_eq!(token.refresh_token, "rotated");
+    assert_eq!(token, &client.token());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn invalid_refresh_body_does_not_replace_the_existing_session_or_replay() {
+    let (base, hits) = spawn_mock_server(200, 0, "{}").await;
+    let mut client = test_client();
+    client.api_base = base;
+    let before = client.token();
+    let mut calls = 0;
+    let result: crate::Result<()> = client
+        .read_with_refresh(|| {
+            calls += 1;
+            async { Err(Error::Session("invalid".into())) }
+        })
+        .await;
+    assert!(result.is_err());
+    assert_eq!(calls, 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(before, client.token());
 }

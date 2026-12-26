@@ -9,8 +9,10 @@ use crate::models::{AccountConfig, TokenInfo};
 mod files;
 mod requests;
 mod session;
+use crate::{ConfigStore, Space};
 use reqwest::Client;
-use std::sync::OnceLock;
+use session::Session;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// 浏览器 UA（天翼云接口对 UA 敏感，降级路径也必须保留）
@@ -87,32 +89,29 @@ pub struct TianyiClient {
     http: Client,
     config: AppConfig,
     account: std::sync::Mutex<AccountConfig>,
-    /// 会话缓存（刷新后更新），内部可变以便并发刷新
-    session: std::sync::Mutex<SessionCache>,
-    /// 上传基地址覆盖（测试用；默认 None 使用 consts::UPLOAD_URL）
+    session: Arc<Session>,
     upload_base: std::sync::Mutex<Option<String>>,
     #[cfg(test)]
     pub(crate) api_base: String,
 }
 
-/// 会话缓存（刷新后更新）
-#[derive(Debug, Clone, Default)]
-struct SessionCache {
-    token: TokenInfo,
-}
-
 impl TianyiClient {
     /// 使用配置和账号创建客户端
     pub fn new(config: AppConfig, account: AccountConfig) -> Self {
-        let http = build_http_client();
-        let session = SessionCache {
-            token: account.token.clone(),
-        };
+        Self::connect(config, account, None)
+    }
+
+    /// 仅已保存账号使用此构造函数。刷新只更新建立会话时的那条凭据。
+    pub fn with_store(config: AppConfig, account: AccountConfig, store: ConfigStore) -> Self {
+        Self::connect(config, account, Some(store))
+    }
+
+    fn connect(config: AppConfig, account: AccountConfig, store: Option<ConfigStore>) -> Self {
         TianyiClient {
-            http,
+            http: build_http_client(),
             config,
+            session: Arc::new(Session::new(&account, store)),
             account: std::sync::Mutex::new(account),
-            session: std::sync::Mutex::new(session),
             upload_base: std::sync::Mutex::new(None),
             #[cfg(test)]
             api_base: consts::API_URL.to_owned(),
@@ -148,24 +147,37 @@ impl TianyiClient {
         lock_or_recover(&self.account)
     }
 
-    /// 获取会话 token
+    /// 当前凭据的快照。账号配置中的 token 只代表初始值。
     pub fn token(&self) -> TokenInfo {
-        lock_or_recover(&self.session).token.clone()
+        self.session.token()
     }
 
-    /// 获取会话 token 引用（调用方需在锁内）
-    fn session_token(&self) -> TokenInfo {
-        lock_or_recover(&self.session).token.clone()
+    /// 构造新的空间视图。同一登录共享刷新结果，空间和家庭 ID 各自独立。
+    pub fn for_space(&self, space: Space) -> Self {
+        let client = self.clone_for_transfer();
+        client.set_account(|a| a.space_type = space.as_str().into());
+        client
+    }
+
+    fn api_url(&self) -> &str {
+        #[cfg(test)]
+        {
+            &self.api_base
+        }
+        #[cfg(not(test))]
+        {
+            consts::API_URL
+        }
     }
 
     /// 判断是否家庭云
     pub fn is_family(&self) -> bool {
-        self.account().is_family()
+        lock_or_recover(&self.account).is_family()
     }
 
     /// 获取家庭云 ID
     pub fn family_id(&self) -> String {
-        self.account().family_id.clone()
+        lock_or_recover(&self.account).family_id.clone()
     }
 
     /// 获取 http 客户端引用（供上传下载复用 cookie）
@@ -190,15 +202,13 @@ impl TianyiClient {
         })
     }
 
-    /// 克隆一个独立客户端实例（供并发任务使用，共享 cookie store）
+    /// 冻结当前账号设置和空间，共用该登录的连接池与会话
     pub fn clone_for_transfer(&self) -> Self {
         TianyiClient {
             http: self.http.clone(),
             config: self.config.clone(),
-            account: std::sync::Mutex::new(self.account().clone()),
-            session: std::sync::Mutex::new(SessionCache {
-                token: self.session_token(),
-            }),
+            account: std::sync::Mutex::new(self.account()),
+            session: Arc::clone(&self.session),
             upload_base: std::sync::Mutex::new(lock_or_recover(&self.upload_base).clone()),
             #[cfg(test)]
             api_base: self.api_base.clone(),

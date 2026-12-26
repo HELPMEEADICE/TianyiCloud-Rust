@@ -7,7 +7,7 @@ use std::collections::HashMap;
 impl TianyiClient {
     /// 对参数进行 AES 加密
     fn encrypt_params(&self, params: &HashMap<String, String>, is_family: bool) -> Result<String> {
-        let tok = self.session_token();
+        let tok = self.token();
         let secret = if is_family {
             tok.family_session_secret.clone()
         } else {
@@ -74,12 +74,12 @@ impl TianyiClient {
     }
 
     fn session_keys_personal(&self) -> (String, String) {
-        let tok = self.session_token();
+        let tok = self.token();
         (tok.session_key.clone(), tok.session_secret.clone())
     }
 
     fn session_keys_family(&self) -> (String, String) {
-        let tok = self.session_token();
+        let tok = self.token();
         (
             tok.family_session_key.clone(),
             tok.family_session_secret.clone(),

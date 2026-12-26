@@ -24,34 +24,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// 云空间：个人云 / 家庭云
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Space {
-    /// 个人云（默认空间）
-    #[default]
-    Personal,
-    /// 家庭云
-    Family,
-}
-
-impl Space {
-    /// 配置与 JSON 里的稳定键名
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Space::Personal => "personal",
-            Space::Family => "family",
-        }
-    }
-
-    /// 解析空间名（大小写与中文别名都接受）
-    pub fn parse(s: &str) -> Option<Space> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "personal" | "cloud" | "个人云" | "个人" => Some(Space::Personal),
-            "family" | "家庭云" | "家庭" => Some(Space::Family),
-            _ => None,
-        }
-    }
-}
+pub use crate::models::Space;
 
 /// 当前会话快照（CLI status / GUI 登录页都可以直接用）
 #[derive(Debug, Clone, Default)]

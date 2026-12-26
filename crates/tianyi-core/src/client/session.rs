@@ -1,97 +1,233 @@
-//! 会话与令牌交换。
+//! 每次登录拥有独立凭据与刷新锁。普通请求只短暂读取快照，不等待其他网络操作。
 use super::{consts, TianyiClient};
-use crate::{crypto, lock_or_recover, AppSessionResp, Error, RespErr, Result, UserSessionResp};
-use std::collections::HashMap;
+use crate::{
+    crypto, lock_or_recover, AccountConfig, ConfigStore, Error, RespErr, Result, TokenInfo,
+    UserSessionResp,
+};
+use serde::Deserialize;
+use std::future::Future;
+use std::sync::Mutex;
+
+#[derive(Default)]
+pub(super) struct Cache {
+    token: TokenInfo,
+    generation: u64,
+    // 同一轮的等待者共享失败，之后的新请求可以再试。
+    failure: Option<bool>,
+}
+
+pub(super) struct Session {
+    pub(super) cache: Mutex<Cache>,
+    refresh: tokio::sync::Mutex<()>,
+    owner: Option<(ConfigStore, String)>,
+}
+
+impl Session {
+    pub(super) fn new(account: &AccountConfig, store: Option<ConfigStore>) -> Self {
+        Self {
+            cache: Mutex::new(Cache {
+                token: account.token.clone(),
+                ..Cache::default()
+            }),
+            refresh: tokio::sync::Mutex::new(()),
+            owner: store.map(|store| (store, account.username.clone())),
+        }
+    }
+
+    pub(super) fn token(&self) -> TokenInfo {
+        lock_or_recover(&self.cache).token.clone()
+    }
+
+    fn generation(&self) -> u64 {
+        lock_or_recover(&self.cache).generation
+    }
+
+    async fn publish(&self, next: TokenInfo) {
+        let previous = {
+            let mut cache = lock_or_recover(&self.cache);
+            if cache.token == next {
+                return;
+            }
+            std::mem::replace(&mut cache.token, next.clone())
+        };
+        let Some((store, username)) = self.owner.clone() else {
+            return;
+        };
+        // 只按创建客户端时绑定的账号写回。另一个进程重新登录或删除账号后，旧响应不得覆盖。
+        let write = tokio::task::spawn_blocking(move || {
+            store.update_accounts(|accounts| {
+                if let Some(account) = accounts.find_mut(&username) {
+                    if account.token == previous {
+                        account.token = next;
+                        return true;
+                    }
+                }
+                false
+            })
+        })
+        .await;
+        match write {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => log::debug!("已保存的凭据已经变更，跳过旧会话回写"),
+            _ => log::warn!("会话凭据回写失败，本次登录仍可使用"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OAuthResponse {
+    access_token: String,
+    refresh_token: String,
+}
 
 impl TianyiClient {
-    /// 会话刷新
+    /// 只对无副作用的操作使用。捕获发起请求时的版本，避免迟到的失效响应触发下一轮刷新。
+    pub async fn read_with_refresh<T, F, Fut>(&self, mut read: F) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let generation = self.session.generation();
+        match read().await {
+            Err(e) if e.is_session_invalid() => {
+                self.refresh_since(generation).await.map_err(|e| {
+                    if e.is_session_invalid() {
+                        Error::Session("会话已失效，请重新登录".into())
+                    } else {
+                        e
+                    }
+                })?;
+                read().await
+            }
+            other => other,
+        }
+    }
+
     pub async fn refresh_session(&self) -> Result<()> {
-        let access_token = self.session_token().access_token;
-        let mut query: Vec<(String, String)> = crypto::client_suffix();
-        query.push(("appId".to_string(), consts::APP_ID.to_string()));
-        query.push(("accessToken".to_string(), access_token));
+        self.refresh_since(self.session.generation()).await
+    }
 
-        let resp = self
-            .http
-            .get(format!("{}/getSessionForPC.action", consts::API_URL))
-            .query(&query)
-            .header(reqwest::header::ACCEPT, "application/json;charset=UTF-8")
-            .send()
-            .await?;
-        let status = resp.status();
-        let body = resp.bytes().await?;
-        let text = String::from_utf8_lossy(&body);
-
-        if !status.is_success() {
-            return Err(Error::Api(format!("refresh session http {status}")));
-        }
-
-        // 检查错误
-        if let Ok(er) = serde_json::from_str::<RespErr>(&text) {
-            if er.has_error() {
-                if er.error_code == consts::USER_INVALID_OPEN_TOKEN
-                    || er.code == consts::USER_INVALID_OPEN_TOKEN
-                {
-                    return self.refresh_token().await;
-                }
-                return Err(Error::from_resp(&er));
+    async fn refresh_since(&self, generation: u64) -> Result<()> {
+        // 唯一跨 await 的锁只串行化同一次登录的令牌交换，普通读不取该锁。
+        let _guard = self.session.refresh.lock().await;
+        {
+            let cache = lock_or_recover(&self.session.cache);
+            if cache.generation != generation {
+                return match cache.failure {
+                    Some(true) => Err(Error::Session("已保存的凭据已失效".into())),
+                    Some(false) => Err(Error::Api("本轮刷新失败，稍后重试".into())),
+                    None => Ok(()),
+                };
             }
         }
+        let result = self.renew_session().await;
+        let mut cache = lock_or_recover(&self.session.cache);
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.failure = result.as_ref().err().map(Error::is_session_invalid);
+        result
+    }
 
-        let us: UserSessionResp =
-            serde_json::from_str(&text).map_err(|e| Error::Api(format!("parse session: {e}")))?;
-        let mut session = lock_or_recover(&self.session);
-        session.token.session_key = us.session_key;
-        session.token.session_secret = us.session_secret;
-        session.token.family_session_key = us.family_session_key;
-        session.token.family_session_secret = us.family_session_secret;
-        session.token.login_name = us.login_name;
+    async fn renew_session(&self) -> Result<()> {
+        let mut token = self.token();
+        let session = match self.exchange_session(&token.access_token).await {
+            Err(e)
+                if e.code_name().is_some_and(|name| {
+                    name.eq_ignore_ascii_case(consts::USER_INVALID_OPEN_TOKEN)
+                }) =>
+            {
+                // OAuth 换到的是 access token，不能拿旧的 sessionKey 重放请求。
+                self.renew_oauth(&mut token).await?;
+                // 若下一跳网络失败，新的 refresh token 仍需保留。
+                self.session.publish(token.clone()).await;
+                self.exchange_session(&token.access_token).await?
+            }
+            other => other?,
+        };
+        if session.session_key.is_empty() || session.session_secret.is_empty() {
+            return Err(Error::Api("刷新响应缺少签名凭据".into()));
+        }
+        token.session_key = session.session_key;
+        token.session_secret = session.session_secret;
+        token.family_session_key = session.family_session_key;
+        token.family_session_secret = session.family_session_secret;
+        token.login_name = session.login_name;
+        self.session.publish(token).await;
         Ok(())
     }
 
-    /// token 刷新
+    async fn exchange_session(&self, access_token: &str) -> Result<UserSessionResp> {
+        let request = self
+            .http
+            .get(format!("{}/getSessionForPC.action", self.api_url()))
+            .query(&crypto::client_suffix())
+            .query(&[("appId", consts::APP_ID), ("accessToken", access_token)]);
+        exchange(request).await
+    }
+
+    /// 兼容只请求 OAuth 令牌的旧入口。与完整会话刷新共用互斥。
     pub async fn refresh_token(&self) -> Result<()> {
-        let refresh_token = self.session_token().refresh_token;
-        let form = [
-            ("clientId", consts::APP_ID),
-            ("refreshToken", &refresh_token),
-            ("grantType", "refresh_token"),
-            ("format", "json"),
-        ];
-
-        let resp = self
-            .http
-            .post(format!("{}/api/oauth2/refreshToken.do", consts::AUTH_URL))
-            .header(reqwest::header::ACCEPT, "application/json;charset=UTF-8")
-            .form(&form)
-            .send()
-            .await?;
-        let body = resp.bytes().await?;
-        let text = String::from_utf8_lossy(&body);
-
-        if let Ok(er) = serde_json::from_str::<RespErr>(&text) {
-            if er.has_error() {
-                // 保留结构化 errorCode：refreshToken 失效时上层据此判定需要重新登录
-                log::warn!("刷新令牌失败");
-                return Err(Error::from_resp(&er));
-            }
+        let mut token = self.token();
+        let _guard = self.session.refresh.lock().await;
+        if self.token().refresh_token != token.refresh_token {
+            return Ok(());
         }
-
-        let tr: AppSessionResp = serde_json::from_str(&text)
-            .map_err(|e| Error::Api(format!("parse token resp: {e}")))?;
-        let mut session = lock_or_recover(&self.session);
-        session.token.access_token = tr.access_token;
-        session.token.refresh_token = tr.refresh_token;
+        token = self.token();
+        self.renew_oauth(&mut token).await?;
+        self.session.publish(token).await;
         Ok(())
     }
 
-    /// keepalive（每 5 分钟调用）
+    async fn renew_oauth(&self, token: &mut TokenInfo) -> Result<()> {
+        if token.refresh_token.is_empty() {
+            return Err(Error::Session("缺少可刷新的登录凭据".into()));
+        }
+        #[cfg(test)]
+        let base = self.api_url();
+        #[cfg(not(test))]
+        let base = consts::AUTH_URL;
+        let request = self
+            .http
+            .post(format!("{base}/api/oauth2/refreshToken.do"))
+            .form(&[
+                ("clientId", consts::APP_ID),
+                ("refreshToken", &token.refresh_token),
+                ("grantType", "refresh_token"),
+                ("format", "json"),
+            ]);
+        let next: OAuthResponse = exchange(request).await?;
+        if next.access_token.is_empty() || next.refresh_token.is_empty() {
+            return Err(Error::Api("令牌响应不完整".into()));
+        }
+        token.access_token = next.access_token;
+        token.refresh_token = next.refresh_token;
+        Ok(())
+    }
+
     pub async fn keep_alive(&self) -> Result<()> {
         self.get_raw(
-            &format!("{}/keepUserSession.action", consts::API_URL),
-            HashMap::new(),
+            &format!("{}/keepUserSession.action", self.api_url()),
+            Default::default(),
         )
         .await
         .map(|_| ())
     }
+}
+
+async fn exchange<T: serde::de::DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T> {
+    let response = request
+        .header(reqwest::header::ACCEPT, "application/json;charset=UTF-8")
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.bytes().await?;
+    if let Ok(error) = serde_json::from_slice::<RespErr>(&body) {
+        if error.has_error() {
+            return Err(Error::from_resp(&error));
+        }
+    }
+    if !status.is_success() {
+        return Err(Error::status(status));
+    }
+    serde_json::from_slice(&body).map_err(|_| Error::Api("无法解析会话响应".into()))
 }
