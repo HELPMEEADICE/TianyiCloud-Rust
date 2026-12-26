@@ -315,8 +315,7 @@ impl TaskManager {
 
     /// 将已暂停或终态的任务重新排队。活动实例未退出或磁盘提交失败时返回 false。
     pub fn requeue(&self, id: u64) -> bool {
-        self.begin_write();
-        match self.store.edit(id, TaskEdit::Requeue) {
+        match self.try_requeue(id) {
             Ok(()) => true,
             Err(e) => {
                 log::warn!("任务 {id} 重新排队失败：{e}");
@@ -325,8 +324,18 @@ impl TaskManager {
         }
     }
 
+    /// 与 [Self::requeue] 相同，区分状态冲突与存储错误。
+    pub fn try_requeue(&self, id: u64) -> Result<()> {
+        self.begin_write();
+        self.store.edit(id, TaskEdit::Requeue)
+    }
+
     /// 需要向调用者确认写入结果时使用。失败不会把本次命令留到下一轮写入。
+    /// 启动传输必须用 [Self::try_start]，由调用方持有返回的执行租约。
     pub fn try_transition(&self, id: u64, to: TaskStatus) -> Result<()> {
+        if to == TaskStatus::Running {
+            return Err(Error::InvalidRequest("启动任务必须先取得执行租约".into()));
+        }
         self.begin_write();
         self.store.edit(id, TaskEdit::Transition(to))
     }

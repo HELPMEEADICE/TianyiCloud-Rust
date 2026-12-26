@@ -576,3 +576,38 @@ fn explicit_edits_report_conflicts_and_never_queue_a_failed_command() {
     memory.try_remove(id).unwrap();
     assert!(memory.get(id).is_none());
 }
+
+#[test]
+fn explicit_requeue_preserves_io_errors_and_running_requires_a_lease() {
+    use tianyi_core::Error;
+
+    let tmp = TempDir::new("requeue");
+    let path = tmp.path().join("tasks.json");
+    let backup = tmp.path().join("backup");
+    let tasks = TaskManager::new(Some(path.clone()));
+    let id = tasks.enqueue(task(0, "requeue")).unwrap();
+    for from in [TaskStatus::Pending, TaskStatus::Paused] {
+        if from == TaskStatus::Paused {
+            tasks.try_transition(id, from).unwrap();
+        }
+        let writes = tasks.persist_writes();
+        assert!(matches!(
+            tasks.try_transition(id, TaskStatus::Running),
+            Err(Error::InvalidRequest(_))
+        ));
+        assert_eq!(tasks.persist_writes(), writes);
+        assert_eq!(tasks.get(id).unwrap().status, from);
+    }
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(matches!(tasks.try_requeue(id), Err(Error::Io(_))));
+    assert_eq!(tasks.get(id).unwrap().status, TaskStatus::Paused);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(backup, &path).unwrap();
+
+    tasks.try_requeue(id).unwrap();
+    let _lease = tasks.try_start(id).unwrap();
+    let peer = TaskManager::new(Some(path));
+    assert!(matches!(peer.try_requeue(id), Err(Error::InvalidRequest(_))));
+    assert_eq!(peer.get(id).unwrap().status, TaskStatus::Running);
+}
