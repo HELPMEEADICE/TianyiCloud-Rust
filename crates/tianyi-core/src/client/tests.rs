@@ -580,6 +580,17 @@ async fn invalid_session_in_a_filename_is_not_an_auth_error() {
 }
 
 #[tokio::test]
+async fn malformed_sizes_are_rejected_before_task_or_mount_projection() {
+    let body = r#"{"fileListAO":{"count":1,"fileList":[{"id":12,"name":"f","size":-1,"md5":"","lastOpTime":"","createDate":""}],"folderList":[]}}"#;
+    let (base, server) = scripted_server(vec![body, body]).await;
+    let mut client = test_client();
+    client.api_base = base;
+    assert!(matches!(client.list_files("9").await, Err(Error::Api(_))));
+    assert!(matches!(client.search_files("x").await, Err(Error::Api(_))));
+    assert_eq!(server.await.unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn listing_and_search_preserve_query_and_id_contracts() {
     const PAGE: &str = r#"{"fileListAO":{"count":2,"fileList":[{"id":"001","name":"f","size":42,"md5":"abc","lastOpTime":"a","createDate":"b"}],"folderList":[{"id":3,"parentId":9,"name":"d","lastOpTime":"c","createDate":"d"}]}}"#;
     let (base, server) = scripted_server(vec![PAGE, PAGE]).await;

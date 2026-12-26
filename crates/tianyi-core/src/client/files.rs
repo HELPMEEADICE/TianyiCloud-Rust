@@ -105,6 +105,9 @@ impl TianyiClient {
             let resp: Cloud189FilesResp = serde_json::from_str(&text)
                 .map_err(|e| Error::Api(crate::error::response_error("listing", &e)))?;
             let page = resp.file_list_ao;
+            if page.file_list.iter().any(|file| file.size < 0) {
+                return Err(Error::Api("目录项包含负文件大小".into()));
+            }
             let finished =
                 page.count == 0 || page.file_list.len() + page.folder_list.len() < page_size;
             let start = all.len();
