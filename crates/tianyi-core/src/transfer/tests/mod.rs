@@ -189,6 +189,7 @@ struct UploadCalls {
     commits: AtomicU64,
     commit_lazy: std::sync::atomic::AtomicBool,
     puts: std::sync::Mutex<Vec<(String, usize)>>,
+    body_md5: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 async fn mock_upload_client(
@@ -238,6 +239,8 @@ async fn mock_upload_client(
                     .to_string();
                 // 读取请求体（PUT 上传分片带有 Content-Length body），避免连接被中止
                 if path.starts_with("/part") {
+                    use md5::Digest;
+
                     let cl = req
                         .lines()
                         .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
@@ -246,19 +249,23 @@ async fn mock_upload_client(
                         .unwrap_or(0);
                     let mut remaining = cl;
                     let mut buf = [0u8; 8192];
+                    let mut digest = Md5::new();
                     while remaining > 0 {
                         let n = sock.read(&mut buf).await.unwrap_or(0);
                         if n == 0 {
                             break;
                         }
+                        digest.update(&buf[..n]);
                         remaining = remaining.saturating_sub(n);
                     }
                     assert_eq!(remaining, 0, "PUT body shorter than Content-Length");
+                    let part = path.split('?').next().unwrap().to_owned();
+                    calls.puts.lock().unwrap().push((part.clone(), cl));
                     calls
-                        .puts
+                        .body_md5
                         .lock()
                         .unwrap()
-                        .push((path.split('?').next().unwrap().to_owned(), cl));
+                        .push((part, hex::encode_upper(digest.finalize())));
                 }
 
                 let mut headers =
@@ -1174,6 +1181,8 @@ async fn test_download_throttled_slower_than_unthrottled() {
 /// 因此读一个分片的耗时 ≥ 分片字节数 / 速率，且读到的内容不变。
 #[tokio::test]
 async fn test_upload_read_is_throttled() {
+    use md5::Digest;
+
     let dir = tmp_dir("upload-throttle");
     let path = dir.join("part.bin");
     let len = 512 * KIB_U;
@@ -1181,9 +1190,17 @@ async fn test_upload_read_is_throttled() {
     std::fs::write(&path, &data).expect("写测试文件");
 
     // 不限速：直通路径
-    let free = read_part_throttled(path.as_path(), 0, len, None, &TransferControl::new())
-        .await
-        .expect("不限速读取");
+    let digest = Md5::digest(&data).into();
+    let free = read_part_throttled(
+        path.as_path(),
+        0..len,
+        len,
+        digest,
+        None,
+        &TransferControl::new(),
+    )
+    .await
+    .expect("不限速读取");
     assert_eq!(free, data);
 
     // 限速 2 MiB/s：512 KiB 至少 250 ms
@@ -1191,8 +1208,9 @@ async fn test_upload_read_is_throttled() {
     let start = std::time::Instant::now();
     let slow = read_part_throttled(
         path.as_path(),
-        0,
+        0..len,
         len,
+        digest,
         rate.as_deref(),
         &TransferControl::new(),
     )
@@ -1208,9 +1226,17 @@ async fn test_upload_read_is_throttled() {
     );
 
     // 非零偏移也要正确：从 64 KiB 处读 64 KiB
-    let tail = read_part_throttled(path.as_path(), KIB_U, KIB_U, None, &TransferControl::new())
-        .await
-        .expect("带偏移读取");
+    let expected = &data[KIB_U as usize..2 * KIB_U as usize];
+    let tail = read_part_throttled(
+        path.as_path(),
+        KIB_U..2 * KIB_U,
+        len,
+        Md5::digest(expected).into(),
+        None,
+        &TransferControl::new(),
+    )
+    .await
+    .expect("带偏移读取");
     assert_eq!(tail, data[KIB_U as usize..2 * KIB_U as usize].to_vec());
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1344,6 +1370,13 @@ async fn memory_source_uses_the_same_multipart_protocol_and_exact_tail() {
     let mut puts = calls.puts.lock().unwrap().clone();
     puts.sort();
     assert_eq!(puts, [("/part1".into(), 5), ("/part2".into(), 4)]);
+    let mut payloads = calls.body_md5.lock().unwrap().clone();
+    payloads.sort();
+    let expected = [
+        (String::from("/part1"), crypto::md5_hex(b"12345")),
+        (String::from("/part2"), crypto::md5_hex(b"6789")),
+    ];
+    assert_eq!(payloads, expected);
     assert_eq!(calls.inits.load(Ordering::SeqCst), 1);
     assert_eq!(calls.commits.load(Ordering::SeqCst), 1);
     let seen = seen.lock().unwrap();

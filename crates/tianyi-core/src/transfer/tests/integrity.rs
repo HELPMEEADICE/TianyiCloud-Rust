@@ -39,6 +39,57 @@ async fn truncated_source_cannot_reach_commit() {
 }
 
 #[tokio::test]
+async fn replaced_or_extended_source_cannot_reach_put_or_commit() {
+    assert_rewritten_tail_is_rejected(b"abcXYZ").await;
+    assert_rewritten_tail_is_rejected(b"abcdefg").await;
+}
+
+#[tokio::test]
+async fn rapid_hit_rechecks_size_without_rereading_data() {
+    struct Extended {
+        size: AtomicU64,
+        reads: AtomicU64,
+    }
+
+    impl UploadSource for Extended {
+        type Reader = &'static [u8];
+
+        fn name(&self) -> &str {
+            "extended"
+        }
+
+        async fn size(&self) -> crate::Result<u64> {
+            Ok(self.size.fetch_add(1, Ordering::SeqCst))
+        }
+
+        async fn open_at(&self, offset: u64) -> crate::Result<Self::Reader> {
+            assert_eq!(offset, 0);
+            assert_eq!(self.reads.fetch_add(1, Ordering::SeqCst), 0);
+            Ok(b"abc")
+        }
+    }
+
+    let (client, calls, server) = mock_upload_client(true).await;
+    let result = upload_source(
+        &client,
+        "0",
+        &Extended {
+            size: AtomicU64::new(3),
+            reads: AtomicU64::new(0),
+        },
+        &UploadOptions::default(),
+        Arc::new(|_| panic!("unexpected progress")),
+        &TransferControl::new(),
+    )
+    .await;
+    server.abort();
+    assert!(matches!(result, Err(crate::Error::Transfer(_))));
+    assert_eq!(calls.inits.load(Ordering::SeqCst), 1);
+    assert!(calls.puts.lock().unwrap().is_empty());
+    assert_eq!(calls.commits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn complete_prefix_is_published_offline_with_or_without_a_digest() {
     let mut client = test_client();
     client.api_base = "http://127.0.0.1:1".into();

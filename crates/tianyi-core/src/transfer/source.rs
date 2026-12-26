@@ -137,28 +137,44 @@ pub(super) async fn compute_md5s<S: UploadSource + ?Sized>(
     })
 }
 
-/// 每 64 KiB 按实际字节记账。PUT 必须带 Content-Length，并发窗口内每片一个缓冲。
+/// PUT 使用实际校验过的同一个缓冲。分段读取时核对摘要，限速时每 64 KiB 记账。
 pub(super) async fn read_part_throttled<S: UploadSource + ?Sized>(
     source: &S,
-    offset: u64,
-    len: u64,
+    range: std::ops::Range<u64>,
+    file_size: u64,
+    expected: [u8; 16],
     rate: Option<&RateLimiter>,
     control: &TransferControl,
 ) -> Result<Vec<u8>> {
-    let mut reader = source.open_at(offset).await?;
+    if range.start > range.end || range.end > file_size {
+        return Err(Error::Transfer("分片超出数据范围".into()));
+    }
+    let len = range.end - range.start;
+    let mut reader = source.open_at(range.start).await?;
     let size = usize::try_from(len).map_err(|_| Error::Transfer("上传分片过大".into()))?;
     let mut buf = Vec::new();
     buf.try_reserve_exact(size)
         .map_err(|e| Error::Transfer(e.to_string()))?;
     buf.resize(size, 0);
-    if let Some(rate) = rate {
-        for segment in buf.chunks_mut(64 * 1024) {
-            control.checkpoint().await?;
-            reader.read_exact(segment).await?;
-            rate.acquire(segment.len() as u64).await;
-        }
+    let step = if rate.is_some() {
+        64 * 1024
     } else {
-        reader.read_exact(&mut buf).await?;
+        1024 * 1024
+    };
+    let mut digest = Md5::new();
+    for segment in buf.chunks_mut(step) {
+        control.checkpoint().await?;
+        reader.read_exact(segment).await?;
+        let bytes = segment.len() as u64;
+        digest.update(segment);
+        if let Some(rate) = rate {
+            rate.acquire(bytes).await;
+        }
+    }
+    // 最后一片还要拒绝追加的数据，包括摘要阶段为空的来源。
+    let actual: [u8; 16] = digest.finalize().into();
+    if actual != expected || (range.end == file_size && reader.read(&mut [0u8; 1]).await? != 0) {
+        return Err(Error::Transfer("上传期间来源内容发生变化".into()));
     }
     Ok(buf)
 }

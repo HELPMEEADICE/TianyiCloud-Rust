@@ -150,6 +150,11 @@ pub(super) async fn upload_in_session<S: UploadSource + ?Sized>(
             info!("rapid upload: remote data exists");
         }
         control.checkpoint().await?;
+        // 秒传不会重读正文，普通上传的末片也可能最先结束。
+        if source.size().await? != plan.size {
+            return Err(Error::Transfer("上传期间来源长度发生变化".into()));
+        }
+        control.checkpoint().await?;
         // 提交只执行一次。服务端已确认时必须报告完成，不能被稍后到达的取消覆盖。
         let commit = commit_multipart_upload(client, &init.upload_file_id, opts.overwrite).await?;
         if !existing && !plan.hashes.piece_sha1s.is_empty() {
@@ -233,7 +238,8 @@ impl<'a, S: UploadSource + ?Sized> UploadPlan<'a, S> {
         control: &TransferControl,
     ) -> Result<u64> {
         let part_no = index + 1;
-        let hash = hex::decode(&self.hashes.parts[index])
+        let mut hash = [0u8; 16];
+        hex::decode_to_slice(&self.hashes.parts[index], &mut hash)
             .map_err(|_| Error::Transfer("无效的分片摘要".into()))?;
         let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, hash);
         let part_info = format!("{part_no}-{b64}");
@@ -247,7 +253,15 @@ impl<'a, S: UploadSource + ?Sized> UploadPlan<'a, S> {
         control.checkpoint().await?;
         let offset = index as u64 * self.part_size;
         let len = self.part_size.min(self.size - offset);
-        let data = read_part_throttled(self.source, offset, len, rate, control).await?;
+        let data = read_part_throttled(
+            self.source,
+            offset..offset + len,
+            self.size,
+            hash,
+            rate,
+            control,
+        )
+        .await?;
         let buf = bytes::Bytes::from(data);
         let mut attempt = 0;
         loop {
