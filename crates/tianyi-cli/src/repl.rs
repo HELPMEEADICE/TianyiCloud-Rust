@@ -92,8 +92,9 @@ impl Completer for ReplHelper {
         _ctx: &rustyline::Context<'_>,
     ) -> rustyline::Result<(usize, Vec<String>)> {
         let start = line[..pos]
-            .rfind(char::is_whitespace)
-            .map(|i| i + 1)
+            .char_indices()
+            .rfind(|&(_, ch)| ch.is_whitespace())
+            .map(|(i, ch)| i + ch.len_utf8())
             .unwrap_or(0);
         let word = &line[start..pos];
         let mut hits: Vec<String> = self
@@ -517,6 +518,20 @@ mod tests {
         assert!(is_exit(&shell_split("exit now please")));
         assert!(!is_exit(&shell_split("logout")));
         assert!(!is_exit(&[]));
+    }
+
+    #[test]
+    fn completion_keeps_utf8_boundaries_after_whitespace() {
+        let history = DefaultHistory::new();
+        let ctx = rustyline::Context::new(&history);
+        let h = helper();
+        for prefix in ["", " ", "中文　", "文件名\u{a0}", "\t"] {
+            let line = format!("{prefix}upl");
+            let (start, hits) = h.complete(&line, line.len(), &ctx).unwrap();
+            assert_eq!(start, prefix.len());
+            assert_eq!(&line[start..], "upl");
+            assert!(hits.iter().any(|w| w == "upload"));
+        }
     }
 
     #[test]
