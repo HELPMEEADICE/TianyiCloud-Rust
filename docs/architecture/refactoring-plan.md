@@ -1,6 +1,6 @@
 # 重构路线与验收条件
 
-工作位置为原仓库的 `refactor/architecture-decoupling` 分支，基线 `c7d5a4a`。保持五个 crate、Edition 2021、MSRV 1.92 和锁文件中既有依赖版本。实际变更与偏差见 [结果](refactoring-summary.md)。
+工作位置为原仓库的 `refactor/architecture-decoupling` 分支，基线 `c7d5a4a`。保持五个 crate、Edition 2021、MSRV 1.92，原计划保持锁定依赖版本。复验 MSRV 后仅调整了 [rustyline](decisions/006-msrv.md)。实际变更与偏差见 [结果](refactoring-summary.md)。
 
 | 次序 | 问题与决策 | 通过条件 |
 |---|---|---|

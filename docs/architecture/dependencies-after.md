@@ -28,7 +28,7 @@ flowchart TD
 | mount | 2 | 1 | 移除 serde_json、bytes 的直接声明，Linux 目标默认启用 fuser |
 | core | 3 | 0 | 移除 tokio-util 的直接声明 |
 
-入度与出度只统计工作区内 7 条边。删除 9 条未使用的直接依赖边不等价于删除 9 个编译产物，传递依赖仍可能引入这些库。Cargo.lock 只删除成员的依赖记录。没有升级 Edition、MSRV 或第三方包版本。
+入度与出度只统计工作区内 7 条边。删除 9 条未使用的直接依赖边不等价于删除 9 个编译产物，传递依赖仍可能引入这些库。依赖清理仅删除成员的依赖记录。随后在实际 Rust 1.92 门禁中发现基线依赖不兼容，单独将 rustyline 从 19.0.0 调整为 18.0.1，增加对已有 cfg-if 的引用。其他已解析版本、Edition 和 MSRV 不变。见 [ADR 006](decisions/006-msrv.md)。
 
 ```mermaid
 flowchart LR

@@ -60,3 +60,4 @@ sequenceDiagram
 - [随机访问来源、断点和任务兼容性](decisions/003-transfer.md)
 - [挂载与平台退出](decisions/004-mount.md)
 - [配置事务与界面结果归属](decisions/005-ownership.md)
+- [Rust 1.92 与终端依赖兼容性](decisions/006-msrv.md)
