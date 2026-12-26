@@ -183,9 +183,9 @@ pub struct Controller {
     /// 活跃任务的控制句柄（暂停/继续/取消都走这里）
     controls: Mutex<HashMap<u64, TransferControl>>,
     /// 进度脏标记：由后台线程置位，UI 定时器消费
-    dirty: Arc<AtomicBool>,
+    dirty: AtomicBool,
     /// 进度节流：task_id -> (最后采样字节, 最后采样时间 ms)
-    rate_samples: Arc<Mutex<HashMap<u64, (u64, u64)>>>,
+    rate_samples: Mutex<HashMap<u64, (u64, u64)>>,
     /// 任务级并发许可：拿到许可才真正开始传输，拿不到就停在 Pending 排队
     transfer_permits: Arc<tokio::sync::Semaphore>,
     /// 上次推给 UI 的传输快照（增量刷新的判据）
@@ -270,8 +270,8 @@ impl Controller {
             login: Arc::default(),
             tasks: Arc::new(tasks),
             controls: Mutex::new(HashMap::new()),
-            dirty: Arc::new(AtomicBool::new(false)),
-            rate_samples: Arc::new(Mutex::new(HashMap::new())),
+            dirty: AtomicBool::new(false),
+            rate_samples: Mutex::new(HashMap::new()),
             transfer_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TRANSFERS)),
             last_snapshot: Mutex::new(Vec::new()),
             pending_upload_refresh: Mutex::default(),

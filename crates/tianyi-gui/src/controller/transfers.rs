@@ -229,9 +229,12 @@ impl Controller {
         self.backend.spawn(async move {
             // acquire_owned：许可的生命周期与这个任务绑定，任务结束（future 被 drop）
             // 时自动归还，不需要手工计数
-            let permit = match permits.acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => {
+            let permit = loop {
+                if control.checkpoint().await.is_err() {
+                    this.release_transfer(task_id, &control);
+                    return;
+                }
+                let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
                     // 关窗由 begin_close 统一暂停。调度器异常关闭时也保留可恢复的任务。
                     if this.release_transfer(task_id, &control)
                         && !this.shutting_down.load(Ordering::SeqCst)
@@ -241,30 +244,37 @@ impl Controller {
                         this.notice("error", t("error.scheduler_closed"));
                     }
                     return;
+                };
+                // 排队期间暂停的任务释放名额，等待原控制器唤醒，保留已选空间。
+                if control.state() == ControlState::Running {
+                    break permit;
                 }
             };
             if control.is_canceled()
                 || this.shutting_down.load(Ordering::SeqCst)
                 || this.login.current() != scope.login
             {
+                this.release_transfer(task_id, &control);
                 return;
             }
+            let tasks = Arc::clone(&this.tasks);
+            let claim = tokio::task::spawn_blocking(move || tasks.try_start(task_id)).await;
+            let Ok(Ok(lease)) = claim else {
+                if this.release_transfer(task_id, &control) {
+                    this.dirty.store(true, Ordering::SeqCst);
+                    if let Ok(Err(error)) = claim {
+                        this.notice("error", error.to_string());
+                    }
+                }
+                return;
+            };
             let Some(task) = this.tasks.get(task_id) else {
                 this.release_transfer(task_id, &control);
                 return;
             };
-            if !matches!(task.status, TaskStatus::Pending | TaskStatus::Running) {
-                this.release_transfer(task_id, &control);
-                return;
-            }
-            if task.status == TaskStatus::Pending
-                && !this.tasks.transition(task_id, TaskStatus::Running)
-            {
-                this.release_transfer(task_id, &control);
-                return;
-            }
             this.dirty.store(true, Ordering::SeqCst);
             this.run_transfer(task, control, scope).await;
+            drop(lease);
             // 传输结束（完成/暂停/取消/失败）后把名额让给排队中的任务
             drop(permit);
             this.dirty.store(true, Ordering::SeqCst);
@@ -278,7 +288,7 @@ impl Controller {
         scope: TransferSession,
     ) {
         let task_id = task.id;
-        let progress = self.progress_callback(task_id, task.file_size);
+        let progress = self.progress_callback(task_id, task.file_size, control.clone());
         let cfg = self
             .store
             .load_config()
@@ -345,7 +355,7 @@ impl Controller {
         });
     }
 
-    /// 取消后可以立即重试同一个任务。旧作业只可移除自己的控制句柄，不能改写新作业。
+    /// 旧作业只可移除自己的控制句柄，不能改写新作业。
     pub(super) fn release_transfer(&self, id: u64, control: &TransferControl) -> bool {
         let mut active = lock_or_recover(&self.controls);
         if !active
@@ -360,20 +370,25 @@ impl Controller {
     }
 
     /// 进度回调：只写任务表 + 置脏，UI 刷新交给定时器节流
-    fn progress_callback(&self, task_id: u64, total: u64) -> transfer::ProgressCallback {
-        let tasks = Arc::clone(&self.tasks);
-        let dirty = Arc::clone(&self.dirty);
-        let samples = Arc::clone(&self.rate_samples);
-        let control = lock_or_recover(&self.controls).get(&task_id).cloned();
+    pub(super) fn progress_callback(
+        self: &Arc<Self>,
+        task_id: u64,
+        total: u64,
+        control: TransferControl,
+    ) -> transfer::ProgressCallback {
+        let owner = Arc::downgrade(self);
         Arc::new(move |done: u64| {
-            if control
-                .as_ref()
-                .is_some_and(|c| c.state() != ControlState::Running)
+            let Some(this) = owner.upgrade() else { return };
+            let active = lock_or_recover(&this.controls);
+            if control.state() != ControlState::Running
+                || !active
+                    .get(&task_id)
+                    .is_some_and(|current| current.same_transfer(&control))
             {
                 return;
             }
             let now = now_millis();
-            let mut guard = lock_or_recover(&samples);
+            let mut guard = lock_or_recover(&this.rate_samples);
             let last_ms = guard.get(&task_id).map(|(_, ms)| *ms).unwrap_or(0);
             // 200ms 采样窗口：既算瞬时速度，也避免高频写盘与 UI 抖动
             if now.saturating_sub(last_ms) < TICK_MS {
@@ -381,10 +396,8 @@ impl Controller {
             }
             guard.insert(task_id, (done, now));
             drop(guard);
-            if tasks.get(task_id).map(|t| t.status) == Some(TaskStatus::Running) {
-                tasks.set_progress(task_id, done, total, now);
-                dirty.store(true, Ordering::SeqCst);
-            }
+            this.tasks.set_progress(task_id, done, total, now);
+            this.dirty.store(true, Ordering::SeqCst);
         })
     }
 
@@ -426,8 +439,15 @@ impl Controller {
         let control = lock_or_recover(&self.controls).get(&id).cloned();
         match control {
             Some(ctl) => {
-                // 会话仍在：唤醒挂起的传输
-                self.tasks.transition(id, TaskStatus::Running);
+                let ready = if self.tasks.is_running_here(id) {
+                    self.tasks.transition(id, TaskStatus::Running)
+                } else {
+                    self.tasks.requeue(id)
+                };
+                if !ready {
+                    self.refresh_transfers();
+                    return;
+                }
                 ctl.resume();
                 self.notice("info", tf("toast.resumed", &[("name", &task.file_name)]));
                 self.refresh_transfers();
@@ -437,10 +457,10 @@ impl Controller {
                 let Some(scope) = self.restart_session(&task) else {
                     return;
                 };
-                self.tasks.update(id, |t| {
-                    t.error = None;
-                    t.status = TaskStatus::Pending;
-                });
+                if !self.tasks.requeue(id) {
+                    self.refresh_transfers();
+                    return;
+                }
                 self.spawn_transfer(id, &scope);
                 self.notice("info", tf("toast.restarted", &[("name", &task.file_name)]));
                 self.refresh_transfers();
@@ -466,7 +486,10 @@ impl Controller {
             self.shutting_down.load(Ordering::SeqCst),
             TaskStatus::Canceled,
         ) {
-            self.tasks.transition(id, status);
+            if !self.tasks.transition(id, status) {
+                self.refresh_transfers();
+                return;
+            }
         }
         lock_or_recover(&self.rate_samples).remove(&id);
         self.notice("info", tf("toast.canceled", &[("name", &task.file_name)]));
@@ -483,15 +506,10 @@ impl Controller {
         let Some(scope) = self.restart_session(&task) else {
             return;
         };
-        self.tasks.update(id, |t| {
-            t.status = TaskStatus::Pending;
-            t.progress = 0.0;
-            t.bytes_done = 0;
-            t.speed = 0;
-            t.error = None;
-            t.last_done = 0;
-            t.last_speed_time = 0;
-        });
+        if !self.tasks.requeue(id) {
+            self.refresh_transfers();
+            return;
+        }
         self.spawn_transfer(id, &scope);
         self.notice("info", tf("toast.retried", &[("name", &task.file_name)]));
         self.refresh_transfers();

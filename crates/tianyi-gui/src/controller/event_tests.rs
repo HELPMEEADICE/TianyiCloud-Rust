@@ -172,6 +172,11 @@ fn restart_rejects_other_accounts_and_spaces_before_changing_the_queue() {
         assert_eq!(c.tasks.get(paused).unwrap().status, TaskStatus::Pending);
         assert_eq!(c.tasks.get(failed).unwrap().status, TaskStatus::Pending);
         assert_eq!(lock_or_recover(&c.controls).len(), 2);
+        c.pause_task(paused);
+        assert_eq!(c.tasks.get(paused).unwrap().status, TaskStatus::Paused);
+        c.resume_task(paused);
+        assert_eq!(c.tasks.get(paused).unwrap().status, TaskStatus::Pending);
+        assert!(!c.tasks.is_running_here(paused));
         c.begin_close();
         drop(permits);
     });
@@ -196,6 +201,8 @@ fn stale_worker_cannot_clear_a_retry_and_logout_pauses_the_active_task() {
         let retry = TransferControl::new();
         lock_or_recover(&c.controls).insert(id, retry.clone());
         lock_or_recover(&c.rate_samples).insert(id, (72, 400));
+        c.progress_callback(id, 100, first.clone())(99);
+        assert_eq!(c.tasks.get(id).unwrap().bytes_done, 0);
         assert!(!c.release_transfer(id, &first));
         assert!(lock_or_recover(&c.controls)
             .get(&id)
