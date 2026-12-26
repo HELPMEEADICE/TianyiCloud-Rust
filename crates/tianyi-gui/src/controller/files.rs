@@ -207,6 +207,7 @@ impl Controller {
         *lock_or_recover(&self.pending_confirm) = None;
         *lock_or_recover(&self.previews) = PreviewCache::default();
         self.set_ui_state(|ui| {
+            ui.set_dialog_open(false);
             ui.set_file_list(slint::ModelRc::default());
             ui.set_selected_count(0);
             ui.set_selection_index(-1);
@@ -796,6 +797,23 @@ impl Controller {
         self.enqueue_tasks(download_tasks(targets, &dir));
     }
 
+    pub(super) fn create_folder(self: &Arc<Self>) {
+        let Some(client) = self.client() else { return };
+        let folder_id = lock_or_recover(&self.folder_id).clone();
+        let name = t("state.default_folder_name");
+        let this = Arc::clone(self);
+        self.backend.spawn(async move {
+            let result = client.create_folder(&folder_id, name).await;
+            this.finish_file_change(client, move |c, _| match result {
+                Ok(_) => {
+                    c.notice("success", t("toast.folder_created"));
+                    c.refresh_files();
+                }
+                Err(e) => c.notice("error", tf("error.create_folder_failed", &[("e", &e)])),
+            });
+        });
+    }
+
     pub(super) fn rename_selected(self: &Arc<Self>) {
         let targets = self.targets();
         if targets.len() != 1 {
@@ -829,17 +847,19 @@ impl Controller {
         let Some(client) = self.client() else { return };
         let this = Arc::clone(self);
         self.backend.spawn(async move {
-            match client.rename(&file, &new_name).await {
-                Ok(_) => {
-                    this.set_ui_state(|ui| ui.set_renaming_id(SharedString::default()));
-                    this.notice("success", tf("toast.renamed", &[("name", &new_name)]));
-                    this.refresh_files();
+            let result = client.rename(&file, &new_name).await;
+            this.finish_file_change(client, move |c, ui| {
+                if ui.get_renaming_id().as_str() == file.id {
+                    ui.set_renaming_id(SharedString::default());
                 }
-                Err(e) => {
-                    this.set_ui_state(|ui| ui.set_renaming_id(SharedString::default()));
-                    this.notice("error", tf("error.rename_failed", &[("e", &e)]));
+                match result {
+                    Ok(()) => {
+                        c.notice("success", tf("toast.renamed", &[("name", &new_name)]));
+                        c.refresh_files();
+                    }
+                    Err(e) => c.notice("error", tf("error.rename_failed", &[("e", &e)])),
                 }
-            }
+            });
         });
     }
 
@@ -857,32 +877,8 @@ impl Controller {
     }
 
     pub(super) fn copy_selected(self: &Arc<Self>) {
-        let targets = self.targets();
-        if targets.is_empty() {
-            return;
-        }
         let dst = lock_or_recover(&self.folder_id).clone();
-        let Some(client) = self.client() else { return };
-        let count = targets.len();
-        let this = Arc::clone(self);
-        self.backend.spawn(async move {
-            let mut failed = Vec::new();
-            for f in targets {
-                if let Err(e) = client.copy_to(&f, &dst).await {
-                    failed.push(format!("{}: {e}", f.name));
-                }
-            }
-            if failed.is_empty() {
-                this.notice("success", tf("toast.copied_items", &[("count", &count)]));
-                this.refresh_files();
-            } else {
-                this.notice(
-                    "error",
-                    tf("error.copy_partial_failed", &[("list", &failed.join("；"))]),
-                );
-                this.refresh_files();
-            }
-        });
+        self.change_files(self.targets(), BatchChange::CopyTo(dst));
     }
 
     pub(super) fn move_selected_up(self: &Arc<Self>) {
@@ -891,32 +887,13 @@ impl Controller {
             let Some(depth) = stack.len().checked_sub(1) else {
                 return;
             };
-            folder_at_depth(&stack, depth).unwrap().to_owned()
+            // depth 由当前栈长度计算，根目录由 folder_at_depth(0) 处理。
+            let Some(parent) = folder_at_depth(&stack, depth) else {
+                return;
+            };
+            parent.to_owned()
         };
-        let targets = self.targets();
-        if targets.is_empty() {
-            return;
-        }
-        let Some(client) = self.client() else { return };
-        let count = targets.len();
-        let this = Arc::clone(self);
-        self.backend.spawn(async move {
-            let mut failed = Vec::new();
-            for f in targets {
-                if let Err(e) = client.move_to(&f, &parent_id).await {
-                    failed.push(format!("{}: {e}", f.name));
-                }
-            }
-            if failed.is_empty() {
-                this.notice("success", tf("toast.moved_items", &[("count", &count)]));
-            } else {
-                this.notice(
-                    "error",
-                    tf("error.move_partial_failed", &[("list", &failed.join("；"))]),
-                );
-            }
-            this.refresh_files();
-        });
+        self.change_files(self.targets(), BatchChange::MoveTo(parent_id));
     }
 
     /// 删除：先弹出应用内确认对话框（同步的 rfd::MessageDialog 会阻塞 UI 线程），
@@ -964,35 +941,48 @@ impl Controller {
         let action = lock_or_recover(&self.pending_confirm).take();
         self.set_ui_state(|ui| ui.set_dialog_open(false));
         match action {
-            Some(PendingConfirm::DeleteFiles(targets)) => self.perform_delete(targets),
+            Some(PendingConfirm::DeleteFiles(targets)) => {
+                self.change_files(targets, BatchChange::Delete)
+            }
             None => {}
         }
     }
 
-    fn perform_delete(self: &Arc<Self>, targets: Vec<FileObject>) {
+    fn change_files(self: &Arc<Self>, targets: Vec<FileObject>, change: BatchChange) {
+        if targets.is_empty() {
+            return;
+        }
         let Some(client) = self.client() else { return };
         let count = targets.len();
+        if matches!(change, BatchChange::Delete) {
+            self.set_status(tf("status.deleting", &[("count", &count)]));
+        }
+        let (done, partial) = change.messages();
         let this = Arc::clone(self);
-        self.set_status(tf("status.deleting", &[("count", &count)]));
         self.backend.spawn(async move {
-            let mut failed = Vec::new();
-            for f in targets {
-                if let Err(e) = client.delete(&f).await {
-                    failed.push(format!("{}: {e}", f.name));
+            let failed = apply_changes(&targets, |file| change.apply(&client, file)).await;
+            this.finish_file_change(client, move |c, _| {
+                if failed.is_empty() {
+                    c.notice("success", tf(done, &[("count", &count)]));
+                } else {
+                    c.notice("error", tf(partial, &[("list", &failed.join("；"))]));
                 }
+                c.refresh_files();
+            });
+        });
+    }
+
+    /// 写请求发出后不能盲目重试。在 UI 线程再次核对账号和空间，避免迟到通知或刷新。
+    pub(super) fn finish_file_change(
+        self: &Arc<Self>,
+        client: Arc<TianyiClient>,
+        update: impl FnOnce(&Arc<Self>, &MainWindow) + Send + 'static,
+    ) {
+        let this = Arc::clone(self);
+        self.set_ui_state(move |ui| {
+            if this.current_client(&client) {
+                update(&this, ui);
             }
-            if failed.is_empty() {
-                this.notice("success", tf("toast.deleted", &[("count", &count)]));
-            } else {
-                this.notice(
-                    "error",
-                    tf(
-                        "error.delete_partial_failed",
-                        &[("list", &failed.join("；"))],
-                    ),
-                );
-            }
-            this.refresh_files();
         });
     }
 
@@ -1282,6 +1272,47 @@ impl Controller {
         self.set_status(tf("status.opened", &[("name", &name)]));
         true
     }
+}
+
+enum BatchChange {
+    CopyTo(String),
+    MoveTo(String),
+    Delete,
+}
+
+impl BatchChange {
+    async fn apply(&self, client: &TianyiClient, file: &FileObject) -> tianyi_core::Result<()> {
+        match self {
+            Self::CopyTo(dst) => client.copy_to(file, dst).await,
+            Self::MoveTo(dst) => client.move_to(file, dst).await,
+            Self::Delete => client.delete(file).await,
+        }
+    }
+
+    fn messages(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::CopyTo(_) => ("toast.copied_items", "error.copy_partial_failed"),
+            Self::MoveTo(_) => ("toast.moved_items", "error.move_partial_failed"),
+            Self::Delete => ("toast.deleted", "error.delete_partial_failed"),
+        }
+    }
+}
+
+/// 每个目标按选择顺序执行一次。部分失败不影响后续目标，不重放已提交的写请求。
+async fn apply_changes<'a, F>(
+    files: &'a [FileObject],
+    mut send: impl FnMut(&'a FileObject) -> F,
+) -> Vec<String>
+where
+    F: std::future::Future<Output = tianyi_core::Result<()>>,
+{
+    let mut failed = Vec::new();
+    for file in files {
+        if let Err(error) = send(file).await {
+            failed.push(format!("{}: {error}", file.name));
+        }
+    }
+    failed
 }
 
 fn download_tasks(files: Vec<FileObject>, dir: &Path) -> Vec<Task> {
@@ -1789,6 +1820,30 @@ mod space_tests {
     use super::*;
     use crate::ui_tests::{boot, settle};
     use tianyi_core::task::TaskStatus;
+
+    #[tokio::test]
+    async fn batch_writes_continue_in_order_without_replaying_failed_requests() {
+        let targets = ["a", "b", "c", "d"].map(|id| FileObject {
+            id: id.into(),
+            name: format!("{id}.txt"),
+            ..Default::default()
+        });
+        let mut attempts = Vec::new();
+        let failed = apply_changes(&targets, |file| {
+            attempts.push(file.id.clone());
+            std::future::ready(if file.id == "a" || file.id == "c" {
+                Err(tianyi_core::Error::Api("offline".into()))
+            } else {
+                Ok(())
+            })
+        })
+        .await;
+        assert_eq!(attempts, ["a", "b", "c", "d"]);
+        assert_eq!(
+            failed,
+            ["a.txt: api error: offline", "c.txt: api error: offline"]
+        );
+    }
 
     #[test]
     fn two_download_batches_preserve_search_cursor_and_release_hidden_details() {

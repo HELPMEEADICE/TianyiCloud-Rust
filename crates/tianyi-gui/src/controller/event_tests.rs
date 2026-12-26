@@ -45,7 +45,11 @@ fn file_events_preserve_selection_until_logout_and_cancel_pending_delete() {
         assert!(lock_or_recover(&c.pending_confirm).is_none());
         assert_eq!(ui.get_selected_count(), 1);
         assert!(ui.get_file_list().row_data(0).unwrap().selected);
+        ui.invoke_delete_selected();
+        assert!(ui.get_dialog_open());
         ui.invoke_logout();
+        assert!(!ui.get_dialog_open());
+        assert!(lock_or_recover(&c.pending_confirm).is_none());
         assert!(!ui.get_logged_in());
         assert_eq!(ui.get_selected_count(), 0);
         assert_eq!(ui.get_file_list().row_count(), 0);
@@ -106,6 +110,11 @@ fn captured_views_survive_space_changes_and_reject_late_callbacks_after_logout()
         assert!(!c.current_client(&personal));
         assert!(!c.current_client(&family));
         assert!(c.current_client(&next));
+        c.finish_file_change(Arc::clone(&next), |_, ui| {
+            ui.set_status_text("new view".into())
+        });
+        c.finish_file_change(personal, |_, ui| ui.set_status_text("old view".into()));
+        assert_eq!(ui.get_status_text(), "new view");
         ui.invoke_logout();
         assert!(!c.current_client(&next));
     });

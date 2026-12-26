@@ -49,22 +49,6 @@ impl Controller {
         self.upload_paths(paths, &folder_id);
     }
 
-    pub(super) fn create_folder(self: &Arc<Self>) {
-        let Some(client) = self.client() else { return };
-        let folder_id = lock_or_recover(&self.folder_id).clone();
-        let name = t("state.default_folder_name");
-        let this = Arc::clone(self);
-        self.backend.spawn(async move {
-            match client.create_folder(&folder_id, name).await {
-                Ok(_) => {
-                    this.notice("success", t("toast.folder_created"));
-                    this.refresh_files();
-                }
-                Err(e) => this.notice("error", tf("error.create_folder_failed", &[("e", &e)])),
-            }
-        });
-    }
-
     /// 批量上传本地路径到指定云端目录
     pub fn upload_paths(self: &Arc<Self>, paths: Vec<PathBuf>, folder_id: &str) {
         if self.client().is_none() {

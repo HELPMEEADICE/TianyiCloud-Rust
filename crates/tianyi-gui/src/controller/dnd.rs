@@ -56,16 +56,16 @@ impl Controller {
         };
         let Some(client) = self.client() else { return };
         let folder_id = folder_id.to_string();
-        let name = src.name.clone();
         let this = Arc::clone(self);
         self.backend.spawn(async move {
-            match client.move_to(&file, &folder_id).await {
-                Ok(_) => {
-                    this.notice("success", tf("toast.moved", &[("name", &name)]));
-                    this.refresh_files();
+            let result = client.move_to(&file, &folder_id).await;
+            this.finish_file_change(client, move |c, _| match result {
+                Ok(()) => {
+                    c.notice("success", tf("toast.moved", &[("name", &src.name)]));
+                    c.refresh_files();
                 }
-                Err(e) => this.notice("error", tf("error.move_failed", &[("e", &e)])),
-            }
+                Err(e) => c.notice("error", tf("error.move_failed", &[("e", &e)])),
+            });
         });
     }
 
