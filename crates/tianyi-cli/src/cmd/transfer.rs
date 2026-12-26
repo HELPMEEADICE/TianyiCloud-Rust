@@ -36,9 +36,94 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 一次成功登记的回执。仅登记时没有执行结果，前台执行保留真实终态。
+struct Submission {
+    task_id: u64,
+    size: u64,
+    outcome: Option<JobOutcome>,
+}
+
+impl Submission {
+    fn fields(&self) -> Value {
+        json!({
+            "task_id": self.task_id,
+            "size": self.size,
+            "status": self.outcome.as_ref().map_or("pending", outcome_status),
+            "queued_only": self.outcome.is_none(),
+        })
+    }
+
+    /// 上传和递归下载的失败详情都要包含已经处理的项目及失败项本身。
+    fn append(self, items: &mut Vec<Value>, name: String, local: Option<&Path>) -> CliResult<()> {
+        let mut row = self.fields();
+        row["name"] = Value::String(name);
+        if let Some(path) = local {
+            row["local_path"] = Value::String(path.display().to_string());
+        }
+        items.push(row);
+        if let Some(JobOutcome::Failed(msg)) = self.outcome {
+            let mut details = json!({ "task_id": self.task_id });
+            details["items"] = Value::Array(std::mem::take(items));
+            return Err(CliError::new(ErrorCode::RemoteApi, msg).with_details(details));
+        }
+        Ok(())
+    }
+
+    /// 单文件下载使用扁平信封，失败也只报告任务号与目标路径。
+    fn single_download(self, remote: &str, local: &Path) -> CliResult<Output> {
+        let local = local.display().to_string();
+        if let Some(JobOutcome::Failed(msg)) = self.outcome {
+            let details = json!({ "task_id": self.task_id, "local_path": local });
+            return Err(CliError::new(ErrorCode::RemoteApi, msg).with_details(details));
+        }
+        let size = file::format_size(self.size);
+        let human = format!("下载完成：{remote} → {local}（{size}）\n");
+        let mut data = self.fields();
+        data["direction"] = json!("download");
+        data["remote"] = json!(remote);
+        data["local_path"] = Value::String(local);
+        Ok(Output::new(data, human))
+    }
+}
+
+/// 下载先准备目标目录。--no-wait 和前台模式共用登记路径，只有后者启动执行实例。
+async fn submit(r: &mut Runner, task: Task, no_wait: bool) -> CliResult<Submission> {
+    if task.direction == TaskDirection::Download {
+        let parent = task.local_path.parent();
+        if let Some(parent) = parent.filter(|p| !p.as_os_str().is_empty()) {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+    }
+    let size = task.file_size;
+    let (task_id, request) = add_task(r, task).await?;
+    let outcome = if no_wait {
+        None
+    } else {
+        Some(run_job(r, request, task_id, size).await?)
+    };
+    Ok(Submission {
+        task_id,
+        size,
+        outcome,
+    })
+}
+
+async fn transfer_config(r: &Runner) -> CliResult<tianyi_core::config::AppConfig> {
+    let store = r.ctx.service.store().clone();
+    let cfg = tokio::task::spawn_blocking(move || store.load_config())
+        .await
+        .map_err(|_| CliError::new(ErrorCode::Internal, "读取传输配置的工作线程异常退出"))??;
+    Ok(cfg)
+}
+
 /// 上传
 pub async fn upload(r: &mut Runner, args: UploadArgs) -> CliResult<Output> {
-    let (sources, dst) = args.split();
+    let recursive = args.recursive;
+    let no_wait = args.no_wait;
+    // 尾部位置参数是否为云端目录需要检查本地路径是否存在。
+    let (sources, dst) = tokio::task::spawn_blocking(move || args.split())
+        .await
+        .map_err(|_| CliError::new(ErrorCode::Internal, "解析上传路径的工作线程异常退出"))?;
     if sources.is_empty() {
         return Err(CliError::usage("至少需要一个本地文件或目录"));
     }
@@ -48,29 +133,9 @@ pub async fn upload(r: &mut Runner, args: UploadArgs) -> CliResult<Output> {
     };
     // 先解析目标目录：不存在就整体失败，不产生任何半途任务
     let folder_id = r.ctx.service.resolve_dir(&remote_dir).await?;
-
-    let mut items: Vec<Value> = Vec::new();
+    let mut items = Vec::with_capacity(sources.len());
     for src in sources {
-        let meta = tokio::fs::metadata(&src).await.map_err(|e| {
-            CliError::new(
-                ErrorCode::NotFound,
-                format!("本地路径不存在或不可读：{}（{e}）", src.display()),
-            )
-        })?;
-        if meta.is_dir() && !args.recursive {
-            return Err(CliError::usage(format!(
-                "{} 是目录，上传目录需要显式 --recursive",
-                src.display()
-            )));
-        }
-        let size = if meta.is_dir() {
-            let path = src.clone();
-            tokio::task::spawn_blocking(move || tianyi_core::cloudpath::dir_size(&path))
-                .await
-                .map_err(|_| CliError::new(ErrorCode::Internal, "统计上传目录的工作线程异常退出"))?
-        } else {
-            meta.len()
-        };
+        let size = upload_size(&src, recursive).await?;
         let name = src
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -82,193 +147,163 @@ pub async fn upload(r: &mut Runner, args: UploadArgs) -> CliResult<Output> {
             src,
             folder_id.clone(),
         );
-        let (task_id, req) = add_task(r, task).await?;
-        if args.no_wait {
-            items.push(json!({
-                "task_id": task_id,
-                "name": name,
-                "size": size,
-                "status": "pending",
-                "queued_only": true,
-            }));
-            continue;
-        }
-        let outcome = run_job(r, req, task_id, size).await?;
-        items.push(json!({
-            "task_id": task_id,
-            "name": name,
-            "size": size,
-            "status": outcome_status(&outcome),
-            "queued_only": false,
-        }));
-        if let JobOutcome::Failed(msg) = outcome {
-            return Err(
-                CliError::new(ErrorCode::RemoteApi, msg).with_details(json!({
-                    "items": items,
-                    "task_id": task_id,
-                })),
-            );
-        }
+        submit(r, task, no_wait)
+            .await?
+            .append(&mut items, name, None)?;
     }
-    let human = render_transfer_human("上传", &items, &remote_dir.display());
-    Ok(Output::new(
-        json!({
-            "direction": "upload",
-            "remote_dir": remote_dir.display(),
-            "items": items,
-        }),
-        human,
-    ))
+    let remote = remote_dir.display();
+    let human = render_transfer_human("上传", &items, &remote);
+    let mut data = json!({ "direction": "upload", "remote_dir": remote });
+    data["items"] = Value::Array(items);
+    Ok(Output::new(data, human))
+}
+
+async fn upload_size(src: &Path, recursive: bool) -> CliResult<u64> {
+    let meta = tokio::fs::metadata(src).await.map_err(|e| {
+        CliError::new(
+            ErrorCode::NotFound,
+            format!("本地路径不存在或不可读：{}（{e}）", src.display()),
+        )
+    })?;
+    if !meta.is_dir() {
+        return Ok(meta.len());
+    }
+    if !recursive {
+        return Err(CliError::usage(format!(
+            "{} 是目录，上传目录需要显式 --recursive",
+            src.display()
+        )));
+    }
+    let path = src.to_owned();
+    tokio::task::spawn_blocking(move || tianyi_core::cloudpath::dir_size(&path))
+        .await
+        .map_err(|_| CliError::new(ErrorCode::Internal, "统计上传目录的工作线程异常退出"))
 }
 
 /// 下载
 pub async fn download(r: &mut Runner, args: DownloadArgs) -> CliResult<Output> {
     let remote = r.ctx.resolve_path(&args.remote)?;
     let obj = r.ctx.service.resolve_object(&remote).await?;
-    let target = args.to.clone().or(args.local.clone());
-    let cfg = r.ctx.service.store().load_config()?;
-    let default_dir: PathBuf = cfg.download_dir.clone();
+    let remote = remote.display();
+    let target = args.to.or(args.local);
+    let default_dir = transfer_config(r).await?.download_dir;
 
-    let mut items: Vec<Value> = Vec::new();
-    if obj.is_dir {
-        if !args.recursive {
-            return Err(CliError::usage(format!(
-                "{} 是目录，下载目录需要显式 --recursive",
-                remote.display()
-            )));
-        }
-        let root: PathBuf = match &target {
-            Some(p) => p.clone(),
-            None => default_dir.join(tianyi_core::cloudpath::sanitize_file_name(&obj.name)),
+    if !obj.is_dir {
+        let local = match target {
+            Some(p) => {
+                let hint = p.to_string_lossy().ends_with(['/', '\\']);
+                if hint || tokio::fs::metadata(&p).await.is_ok_and(|m| m.is_dir()) {
+                    local_child(&p, &obj.name)
+                } else {
+                    p
+                }
+            }
+            None => local_child(&default_dir, &obj.name),
         };
-        let files = r.ctx.service.walk_files(&obj.id).await?;
-        if files.is_empty() {
-            return Ok(Output::new(
-                json!({
-                    "direction": "download",
-                    "remote": remote.display(),
-                    "local_root": root.display().to_string(),
-                    "items": [],
-                }),
-                format!("目录为空，没有下载任何文件：{}\n", remote.display()),
-            ));
-        }
-        for (rel, file_obj) in files {
-            let local = join_rel(&root, &rel);
-            if let Some(parent) = local.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let size = file_obj.size.max(0) as u64;
-            let mut task = Task::pending_download(&file_obj, local.clone());
-            task.file_name.clone_from(&rel);
-            let (task_id, req) = add_task(r, task).await?;
-            if args.no_wait {
-                items.push(json!({
-                    "task_id": task_id,
-                    "name": rel,
-                    "local_path": local.display().to_string(),
-                    "size": size,
-                    "status": "pending",
-                    "queued_only": true,
-                }));
-                continue;
-            }
-            let outcome = run_job(r, req, task_id, size).await?;
-            items.push(json!({
-                "task_id": task_id,
-                "name": rel,
-                "local_path": local.display().to_string(),
-                "size": size,
-                "status": outcome_status(&outcome),
-                "queued_only": false,
-            }));
-            if let JobOutcome::Failed(msg) = outcome {
-                return Err(
-                    CliError::new(ErrorCode::RemoteApi, msg).with_details(json!({
-                        "items": items,
-                        "task_id": task_id,
-                    })),
-                );
-            }
-        }
-        let human = render_transfer_human("下载", &items, &root.display().to_string());
-        return Ok(Output::new(
-            json!({
-                "direction": "download",
-                "remote": remote.display(),
-                "local_root": root.display().to_string(),
-                "items": items,
-            }),
-            human,
-        ));
+        let task = Task::pending_download(&obj, local.clone());
+        return submit(r, task, args.no_wait)
+            .await?
+            .single_download(&remote, &local);
     }
-
-    // 单文件
-    let local = match target {
-        Some(p) => {
-            let is_dir_hint = p.is_dir()
-                || p.to_string_lossy().ends_with('/')
-                || p.to_string_lossy().ends_with('\\');
-            if is_dir_hint {
-                std::fs::create_dir_all(&p)?;
-                local_child(&p, &obj.name)
-            } else {
-                p
-            }
-        }
-        None => {
-            std::fs::create_dir_all(&default_dir)?;
-            local_child(&default_dir, &obj.name)
-        }
-    };
-    if let Some(parent) = local.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if !args.recursive {
+        return Err(CliError::usage(format!(
+            "{remote} 是目录，下载目录需要显式 --recursive"
+        )));
     }
-    let size = obj.size.max(0) as u64;
-    let (task_id, req) = add_task(r, Task::pending_download(&obj, local.clone())).await?;
-    let queued = args.no_wait;
-    let outcome = if queued {
-        None
+    let root = target.unwrap_or_else(|| local_child(&default_dir, &obj.name));
+    let files = r.ctx.service.walk_files(&obj.id).await?;
+    let mut items = Vec::with_capacity(files.len());
+    for (rel, file_obj) in files {
+        let local = join_rel(&root, &rel);
+        let mut task = Task::pending_download(&file_obj, local.clone());
+        task.file_name.clone_from(&rel);
+        submit(r, task, args.no_wait)
+            .await?
+            .append(&mut items, rel, Some(&local))?;
+    }
+    let root = root.display().to_string();
+    let human = if items.is_empty() {
+        format!("目录为空，没有下载任何文件：{remote}\n")
     } else {
-        Some(run_job(r, req, task_id, size).await?)
+        render_transfer_human("下载", &items, &root)
     };
-    let status = match &outcome {
-        Some(o) => outcome_status(o),
-        None => "pending",
-    };
-    let data = json!({
-        "direction": "download",
-        "remote": remote.display(),
-        "local_path": local.display().to_string(),
-        "size": size,
-        "task_id": task_id,
-        "status": status,
-        "queued_only": queued,
-    });
-    if let Some(JobOutcome::Failed(msg)) = outcome {
-        return Err(CliError::new(ErrorCode::RemoteApi, msg).with_details(
-            json!({ "task_id": task_id, "local_path": local.display().to_string() }),
-        ));
-    }
-    let human = format!(
-        "下载完成：{} → {}（{}）\n",
-        remote.display(),
-        local.display(),
-        file::format_size(size)
-    );
+    let mut data = json!({ "direction": "download", "remote": remote, "local_root": root });
+    data["items"] = Value::Array(items);
     Ok(Output::new(data, human))
 }
 
+#[test]
+fn batch_output_preserves_queued_rows_and_partial_failure() {
+    let mut items = Vec::new();
+    let queued = Submission {
+        task_id: 7,
+        size: 3,
+        outcome: None,
+    };
+    queued.append(&mut items, "项目 A".into(), None).unwrap();
+    assert_eq!(
+        items[0],
+        json!({
+            "name": "项目 A", "task_id": 7, "size": 3, "status": "pending", "queued_only": true,
+        })
+    );
+    assert_eq!(
+        render_transfer_human("上传", &items, "/"),
+        "上传结束：成功 0 项，共 1 项（目标 /）\n注意：1 项只是登记为等待中，没有任何进程在传；用 task resume <id> 启动\n"
+    );
+    let failure = Submission {
+        task_id: 8,
+        size: 4,
+        outcome: Some(JobOutcome::Failed("failed".into())),
+    };
+    let first = items[0].clone();
+    let err = failure
+        .append(&mut items, "文档/a".into(), Some(Path::new("out")))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RemoteApi);
+    assert_eq!(
+        err.details.unwrap(),
+        json!({
+            "task_id": 8,
+            "items": [first, {
+                "task_id": 8, "name": "文档/a", "size": 4, "local_path": "out",
+                "status": "failed", "queued_only": false,
+            }],
+        })
+    );
+}
+
+#[test]
+fn single_download_keeps_its_flat_success_and_error_fields() {
+    let submission = |outcome| Submission {
+        task_id: 4,
+        size: 16,
+        outcome,
+    };
+    let render = |outcome| submission(outcome).single_download("/a", Path::new("out"));
+    let out = render(Some(JobOutcome::Completed)).unwrap();
+    assert_eq!(out.human, "下载完成：/a → out（16 B）\n");
+    assert_eq!(
+        out.data,
+        json!({
+            "direction": "download", "remote": "/a", "local_path": "out",
+            "size": 16, "task_id": 4, "status": "completed", "queued_only": false,
+        })
+    );
+    let queued = render(None).unwrap();
+    assert_eq!(queued.data["status"], "pending");
+    assert_eq!(queued.data["queued_only"], true);
+    let err = render(Some(JobOutcome::Failed("failed".into()))).unwrap_err();
+    assert_eq!(err.code, ErrorCode::RemoteApi);
+    let details = json!({ "task_id": 4, "local_path": "out" });
+    assert_eq!(err.details.unwrap(), details);
+}
+
 fn render_transfer_human(verb: &str, items: &[Value], target: &str) -> String {
-    let ok = items
-        .iter()
-        .filter(|v| v["status"] == json!("completed"))
-        .count();
+    let ok = items.iter().filter(|v| v["status"] == "completed").count();
     let queued = items
         .iter()
-        .filter(|v| v["queued_only"] == json!(true))
+        .filter(|v| v["queued_only"].as_bool() == Some(true))
         .count();
     let mut out = format!(
         "{verb}结束：成功 {ok} 项，共 {} 项（目标 {}）\n",
