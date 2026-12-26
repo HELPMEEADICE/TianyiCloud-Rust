@@ -26,6 +26,7 @@ use self::mount::MountState;
 use self::session::{degrade_message, ConfigStore};
 use self::transfers::TransferSnapshot;
 use crate::app::{DirectLink, MainWindow, Theme};
+use crate::backend::LatestRequest;
 use crate::i18n::{t, tf};
 use slint::{ComponentHandle, SharedString, Weak};
 use std::collections::HashMap;
@@ -156,8 +157,8 @@ pub struct Controller {
     /// 当前实际显示的行（目录内容或搜索结果），供选择/操作解析
     visible_rows: Mutex<Arc<Vec<FileObject>>>,
     /// 目录加载 / 搜索 / 空间切换的版本号
-    dir_gen: AtomicU64,
-    search_gen: AtomicU64,
+    directory: LatestRequest,
+    search: LatestRequest,
     space_gen: AtomicU64,
 
     // ---------------- 选择 ----------------
@@ -178,7 +179,7 @@ pub struct Controller {
     pending_confirm: Mutex<Option<PendingConfirm>>,
 
     // ---------------- 登录 ----------------
-    login_gen: Arc<AtomicU64>,
+    login: Arc<LatestRequest>,
 
     // ---------------- 传输 ----------------
     tasks: Arc<TaskManager>,
@@ -268,8 +269,8 @@ impl Controller {
             path_stack: Mutex::new(Vec::new()),
             dir_rows: Mutex::default(),
             visible_rows: Mutex::default(),
-            dir_gen: AtomicU64::new(0),
-            search_gen: AtomicU64::new(0),
+            directory: LatestRequest::default(),
+            search: LatestRequest::default(),
             space_gen: AtomicU64::new(0),
             selected_ids: Mutex::default(),
             selection_anchor: Mutex::new(String::new()),
@@ -277,7 +278,7 @@ impl Controller {
             sort_key: Mutex::new(0),
             sort_asc: Mutex::new(true),
             pending_confirm: Mutex::new(None),
-            login_gen: Arc::new(AtomicU64::new(0)),
+            login: Arc::default(),
             tasks: Arc::new(tasks),
             controls: Mutex::new(HashMap::new()),
             dirty: Arc::new(AtomicBool::new(false)),
@@ -406,7 +407,7 @@ impl Controller {
         let text: String = text.into();
         let kind = kind.to_string();
         if kind == "error" {
-            log::warn!("notice(error): {text}");
+            log::warn!("GUI 操作失败，已显示错误提示（操作分类 {action:?}）");
         }
         let slot = Arc::clone(&self.notice_slot);
         self.set_ui_state(move |ui| {
@@ -648,7 +649,6 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::time::Duration;
-    use tianyi_core::lock_or_recover;
     use tianyi_core::models::FileObject;
     use tianyi_core::task::{Task, TaskDirection, TaskStatus};
 

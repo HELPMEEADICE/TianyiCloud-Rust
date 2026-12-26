@@ -338,9 +338,9 @@ impl Controller {
     /// keep_selection=true → 视为刷新：保留选中项与列表内容
     /// keep_selection=false → 视为目录切换：清空选择，重新进入加载态
     pub(super) fn load_dir(self: &Arc<Self>, keep_selection: bool) {
-        let gen = self.dir_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen = self.directory.invalidate();
         // 任何目录加载都会终止搜索结果
-        let search_gen = self.search_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let search_gen = self.search.invalidate();
         if !keep_selection {
             self.set_selection(Vec::new());
         }
@@ -373,10 +373,10 @@ impl Controller {
             },
         );
 
-        self.backend.spawn(async move {
+        self.directory.spawn(gen, &self.backend, async move {
             match client.list_files(&folder_id).await {
                 Ok(mut files) => {
-                    if this.dir_gen.load(Ordering::SeqCst) != gen {
+                    if this.directory.current() != gen {
                         return; // 已被更新的请求取代
                     }
                     let sort = this.sort_key_pair();
@@ -384,13 +384,13 @@ impl Controller {
                     let c = Arc::clone(&this);
                     this.set_ui_state(move |ui| {
                         // 排序和等待 UI 期间可能已经切换目录、退出账号或发起搜索。
-                        if c.dir_gen.load(Ordering::SeqCst) != gen {
+                        if c.directory.current() != gen {
                             return;
                         }
                         if sort != c.sort_key_pair() {
                             c.sorted_rows(&mut files);
                         }
-                        if search_gen != c.search_gen.load(Ordering::SeqCst) && ui.get_searching() {
+                        if search_gen != c.search.current() && ui.get_searching() {
                             *lock_or_recover(&c.dir_rows) = Arc::new(files);
                             return;
                         }
@@ -405,7 +405,7 @@ impl Controller {
                 Err(e) => {
                     let c = Arc::clone(&this);
                     this.set_ui_state(move |ui| {
-                        if c.dir_gen.load(Ordering::SeqCst) == gen && !ui.get_searching() {
+                        if c.directory.current() == gen && !ui.get_searching() {
                             let msg = tf("error.load_dir_failed", &[("e", &e)]);
                             c.set_file_error(msg.clone());
                             c.set_list_state("error", &msg);
@@ -418,9 +418,7 @@ impl Controller {
 
     /// 取消在途加载（加载态上的"取消"入口）
     ///
-    /// 不新增"取消网络请求"的机制：两颗代数各加一次，在途结果回来时
-    /// `load_dir` / `search_changed` 里的 `*_gen.load() != gen` 判定就把它丢掉，
-    /// 走的是既有的丢结果路径。列表状态就地归一，用户不必再对着转圈等下去。
+    /// 停止旧请求，同时作废已投递到事件循环的响应。
     ///
     /// **搜索态是例外**：此时的"取消"按钮实际语义是"退出搜索"，只归一 `list-state`
     /// 会留下 `searching == true` + 0 行，界面于是落到「没有找到匹配的文件」——
@@ -443,8 +441,8 @@ impl Controller {
             self.notice("info", t("toast.search_exited"));
             return;
         }
-        self.dir_gen.fetch_add(1, Ordering::SeqCst);
-        self.search_gen.fetch_add(1, Ordering::SeqCst);
+        self.directory.invalidate();
+        self.search.invalidate();
         let count = lock_or_recover(&self.visible_rows).len();
         self.set_list_state(
             cancelled_list_state(count),
@@ -560,8 +558,8 @@ impl Controller {
 
         *lock_or_recover(&self.space) = space.clone();
         let gen = self.space_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        self.dir_gen.fetch_add(1, Ordering::SeqCst);
-        self.search_gen.fetch_add(1, Ordering::SeqCst);
+        self.directory.invalidate();
+        self.search.invalidate();
         *lock_or_recover(&self.folder_id) = ROOT_FOLDER_ID.to_string();
         lock_or_recover(&self.path_stack).clear();
         self.clear_entries();
@@ -1174,7 +1172,7 @@ impl Controller {
             self.clear_search();
             return;
         }
-        let gen = self.search_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen = self.search.invalidate();
         let Some(client) = self.client() else { return };
         let this = Arc::clone(self);
         self.set_selection(Vec::new());
@@ -1182,21 +1180,21 @@ impl Controller {
             ui.set_searching(true);
         });
         self.set_list_state("loading", t("status.searching"));
-        // 去抖已在 UI 侧完成；这里只做乱序丢弃
-        self.backend.spawn(async move {
-            if this.search_gen.load(Ordering::SeqCst) != gen {
+        // UI 做输入去抖，控制器取消被后续输入替代的搜索
+        self.search.spawn(gen, &self.backend, async move {
+            if this.search.current() != gen {
                 return;
             }
             match client.search_files(&keyword).await {
                 Ok(mut files) => {
-                    if this.search_gen.load(Ordering::SeqCst) != gen {
+                    if this.search.current() != gen {
                         return;
                     }
                     let sort = this.sort_key_pair();
                     sort_files(&mut files, sort.0, sort.1);
                     let c = Arc::clone(&this);
                     this.set_ui_state(move |ui| {
-                        if c.search_gen.load(Ordering::SeqCst) != gen {
+                        if c.search.current() != gen {
                             return;
                         }
                         if sort != c.sort_key_pair() {
@@ -1217,7 +1215,7 @@ impl Controller {
                 Err(e) => {
                     let c = Arc::clone(&this);
                     this.set_ui_state(move |_| {
-                        if c.search_gen.load(Ordering::SeqCst) == gen {
+                        if c.search.current() == gen {
                             let msg = tf("error.search_failed", &[("e", &e)]);
                             c.set_file_error(msg.clone());
                             c.set_list_state("error", &msg);
@@ -1231,7 +1229,7 @@ impl Controller {
 
     pub(super) fn clear_search(self: &Arc<Self>) {
         // 让任何在途搜索失效，并恢复当前目录内容
-        self.search_gen.fetch_add(1, Ordering::SeqCst);
+        self.search.invalidate();
         let dir = lock_or_recover(&self.dir_rows).clone();
         let rows = Self::rows_for_display(&dir, None);
         let count = rows.len();

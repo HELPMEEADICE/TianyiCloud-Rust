@@ -5,7 +5,7 @@ use crate::app::{MainWindow, Theme};
 use crate::backend::invoke_ui;
 use slint::{ComponentHandle, SharedString, Weak};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tianyi_core::api::{self, LoginNotifier};
 use tianyi_core::client::TianyiClient;
@@ -28,12 +28,6 @@ fn signed_in_account(
     }
 }
 
-/// 只允许当前尝试在 UI 线程提交一次，同时使排队中的二维码和验证码回调失效。
-fn accept_login(live: &AtomicU64, gen: u64) -> bool {
-    live.compare_exchange(gen, gen + 1, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
-}
-
 /// 登录通知器（向 UI 推送验证码 / 二维码状态）
 ///
 /// 携带 generation：切换登录方式或刷新二维码后，旧会话的回调不会再写入 UI。
@@ -41,13 +35,13 @@ struct AppNotifier {
     ui: Weak<MainWindow>,
     /// 本次登录会话的序号
     gen: u64,
-    /// 控制器的 login_gen，序号不一致说明会话已被刷新/取消
-    live: Arc<AtomicU64>,
+    /// 控制器的 login，序号不一致说明会话已被刷新/取消
+    live: Arc<LatestRequest>,
 }
 
 impl AppNotifier {
     fn is_current(&self) -> bool {
-        self.live.load(Ordering::SeqCst) == self.gen
+        self.live.current() == self.gen
     }
 
     /// 回调排队期间也可能已切换到另一种登录方式。
@@ -55,7 +49,7 @@ impl AppNotifier {
         let live = self.live.clone();
         let gen = self.gen;
         invoke_ui(&self.ui, move |win| {
-            if live.load(Ordering::SeqCst) == gen {
+            if live.current() == gen {
                 apply(win);
             }
         });
@@ -370,7 +364,7 @@ impl Controller {
     // ==================================================================
     pub(super) fn handle_switch_mode(self: &Arc<Self>, qr: bool) {
         // 切换模式会终止正在进行的二维码轮询与密码登录结果回填
-        let gen = self.login_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen = self.login.invalidate();
         self.set_ui_state(move |ui| {
             ui.set_qr_mode(qr);
             ui.set_login_error(SharedString::default());
@@ -391,7 +385,7 @@ impl Controller {
     }
 
     pub(super) fn handle_qr_login(self: &Arc<Self>) {
-        let gen = self.login_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen = self.login.invalidate();
         self.set_ui_state(|ui| {
             ui.set_qr_image(slint::Image::default());
             ui.set_login_error(SharedString::default());
@@ -404,30 +398,12 @@ impl Controller {
 
     fn spawn_qr_login(self: &Arc<Self>, gen: u64) {
         let this = Arc::clone(self);
-        let live = Arc::clone(&self.login_gen);
+        let live = Arc::clone(&self.login);
         let ui = self.ui.clone();
-        self.backend.spawn(async move {
+        self.login.spawn(gen, &self.backend, async move {
             let notifier = AppNotifier { ui, gen, live };
-            let http = match reqwest::Client::builder().cookie_store(true).build() {
-                Ok(c) => c,
-                Err(e) => {
-                    this.login_failed(gen, tf("error.network_init_failed", &[("e", &e)]));
-                    return;
-                }
-            };
-            let dummy = TianyiClient::new(AppConfig::default_config(), AccountConfig::default());
-            match api::login_by_qrcode(&dummy, &http, &notifier).await {
-                Ok(param) => match api::poll_qr_login(&http, &param, &notifier).await {
-                    Ok(session) => {
-                        if this.login_gen.load(Ordering::SeqCst) != gen {
-                            return; // 已被刷新/切换模式取代
-                        }
-                        let token = api::token_from_session(&session);
-                        let username = session.login_name.clone();
-                        this.on_login_success(gen, username, token, true);
-                    }
-                    Err(e) => this.login_failed(gen, e.to_string()),
-                },
+            match api::authenticate_qr(&notifier, None).await {
+                Ok((name, token)) => this.on_login_success(gen, name, token, true),
                 Err(e) => this.login_failed(gen, e.to_string()),
             }
         });
@@ -452,16 +428,17 @@ impl Controller {
             });
             return;
         }
-        let gen = self.login_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen = self.login.invalidate();
         self.set_ui_state(|ui| {
             ui.set_login_loading(true);
             ui.set_login_error(SharedString::default());
         });
         let this = Arc::clone(self);
-        self.backend.spawn(async move {
-            let client = Arc::new(TianyiClient::new(
+        self.login.spawn(gen, &self.backend, async move {
+            let client = Arc::new(TianyiClient::with_store(
                 this.store.load_config().unwrap_or_default(),
                 acc,
+                this.store.clone(),
             ));
             // 刷新结果保存在客户端的会话缓存中。先保留局部客户端，避免旧请求
             // 提前替换当前账号，也避免从磁盘重建客户端时丢弃已刷新的凭据。
@@ -505,7 +482,7 @@ impl Controller {
     }
 
     fn login_failed(&self, gen: u64, msg: String) {
-        if self.login_gen.load(Ordering::SeqCst) != gen {
+        if self.login.current() != gen {
             return;
         }
         let state = if msg.contains("过期") {
@@ -518,9 +495,9 @@ impl Controller {
         } else {
             msg
         };
-        let live = self.login_gen.clone();
+        let live = self.login.clone();
         self.set_ui_state(move |ui| {
-            if live.load(Ordering::SeqCst) != gen {
+            if live.current() != gen {
                 return;
             }
             ui.set_login_loading(false);
@@ -545,7 +522,7 @@ impl Controller {
             });
             return;
         }
-        let gen = self.login_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen = self.login.invalidate();
         self.set_ui_state(|ui| {
             ui.set_login_loading(true);
             ui.set_login_error(SharedString::default());
@@ -556,41 +533,16 @@ impl Controller {
         let notifier = AppNotifier {
             ui,
             gen,
-            live: Arc::clone(&self.login_gen),
+            live: Arc::clone(&self.login),
         };
         let username = username.trim().to_string();
         let password = password.to_string();
         let captcha = captcha.to_string();
 
-        self.backend.spawn(async move {
-            let http = match reqwest::Client::builder().cookie_store(true).build() {
-                Ok(c) => c,
-                Err(e) => {
-                    this.login_failed(gen, tf("error.network_init_failed", &[("e", &e)]));
-                    return;
-                }
-            };
-            let client = TianyiClient::new(AppConfig::default_config(), AccountConfig::default());
-            let cap = if captcha.is_empty() {
-                None
-            } else {
-                Some(captcha.as_str())
-            };
-            match api::login_by_password(&client, &http, &username, &password, cap, &notifier).await
-            {
-                Ok(session) => {
-                    // 用户可能已经切换到扫码或退出，过期结果直接丢弃
-                    if this.login_gen.load(Ordering::SeqCst) != gen {
-                        return;
-                    }
-                    let token = api::token_from_session(&session);
-                    let uname = if session.login_name.is_empty() {
-                        username
-                    } else {
-                        session.login_name
-                    };
-                    this.on_login_success(gen, uname, token, save);
-                }
+        self.login.spawn(gen, &self.backend, async move {
+            let cap = (!captcha.is_empty()).then_some(captcha.as_str());
+            match api::authenticate_password(&username, &password, cap, &notifier).await {
+                Ok((name, token)) => this.on_login_success(gen, name, token, save),
                 Err(e) => this.login_failed(gen, e.to_string()),
             }
         });
@@ -603,23 +555,29 @@ impl Controller {
         token: TokenInfo,
         persist: bool,
     ) {
+        if self.login.current() != gen {
+            return;
+        }
         let seed = self
             .store
             .load_accounts()
             .ok()
             .and_then(|accounts| accounts.find(&username).cloned());
-        let client = Arc::new(TianyiClient::new(
-            self.store.load_config().unwrap_or_default(),
-            signed_in_account(seed, username, token),
-        ));
-        self.queue_login(gen, client, persist);
+        let account = signed_in_account(seed, username, token);
+        let cfg = self.store.load_config().unwrap_or_default();
+        let client = if persist {
+            TianyiClient::with_store(cfg, account, self.store.clone())
+        } else {
+            TianyiClient::new(cfg, account)
+        };
+        self.queue_login(gen, Arc::new(client), persist);
     }
 
     /// 密码、扫码和快速登录都在 UI 线程核验代际后才更新账号和目录。
     fn queue_login(self: &Arc<Self>, gen: u64, client: Arc<TianyiClient>, persist: bool) {
         let this = Arc::clone(self);
         self.set_ui_state(move |ui| {
-            if !accept_login(&this.login_gen, gen) {
+            if this.shutting_down.load(Ordering::SeqCst) || !this.login.accept(gen) {
                 return;
             }
             let account = client.account();
@@ -658,30 +616,34 @@ impl Controller {
     /// 跨进程文件锁可能阻塞，写入留在后台。持锁再核代际，避免退出后恢复 last_account。
     fn save_login(self: &Arc<Self>, gen: u64, account: AccountConfig) {
         let this = Arc::clone(self);
-        self.backend.spawn(async move {
+        self.backend.spawn_blocking(move || {
             let username = account.username.clone();
             if let Err(e) = this.store.update_accounts(|accounts| {
-                if this.login_gen.load(Ordering::SeqCst) == gen {
-                    accounts.upsert(account);
+                if this.login.current() == gen {
+                    // 在写锁内合并，保留 CLI 在登录期间更新的排序、空间等偏好。
+                    let prior = accounts.find(&username).cloned();
+                    accounts.upsert(signed_in_account(prior, username.clone(), account.token));
                 }
             }) {
                 log::warn!("save accounts: {e}");
                 return;
             }
-            let _ = this.store.update_config(|cfg| {
-                if this.login_gen.load(Ordering::SeqCst) == gen {
+            if let Err(e) = this.store.update_config(|cfg| {
+                if this.login.current() == gen {
                     cfg.last_account = username;
                 }
-            });
+            }) {
+                log::warn!("保存最近使用的账号失败：{e}");
+            }
             this.refresh_saved_accounts();
         });
     }
 
     pub(super) fn logout(self: &Arc<Self>) {
         // 终止进行中的登录与传输
-        self.login_gen.fetch_add(1, Ordering::SeqCst);
-        self.dir_gen.fetch_add(1, Ordering::SeqCst);
-        self.search_gen.fetch_add(1, Ordering::SeqCst);
+        self.login.invalidate();
+        self.directory.invalidate();
+        self.search.invalidate();
         self.space_gen.fetch_add(1, Ordering::SeqCst);
         // 排队任务还没进入 run_transfer，取消控制句柄后不会自行更新状态。
         // 释放旧句柄，避免下次继续时唤醒一个已取消的等待者。
@@ -803,15 +765,15 @@ mod tests {
 
     #[test]
     fn queued_login_cannot_override_a_new_attempt_or_logout() {
-        let live = AtomicU64::new(10);
-        let quick = live.load(Ordering::SeqCst);
-        let qr = live.fetch_add(1, Ordering::SeqCst) + 1;
-        assert!(!accept_login(&live, quick));
-        assert!(accept_login(&live, qr));
-        assert!(!accept_login(&live, qr));
-        let password = live.fetch_add(1, Ordering::SeqCst) + 1;
-        live.fetch_add(1, Ordering::SeqCst); // 已退出
-        assert!(!accept_login(&live, password));
+        let live = LatestRequest::default();
+        let quick = live.current();
+        let qr = live.invalidate();
+        assert!(!live.accept(quick));
+        assert!(live.accept(qr));
+        assert!(!live.accept(qr));
+        let password = live.invalidate();
+        live.invalidate(); // 已退出
+        assert!(!live.accept(password));
     }
 
     #[test]

@@ -633,6 +633,9 @@ impl Controller {
         if self.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.login.abort();
+        self.directory.invalidate();
+        self.search.invalidate();
         self.transfer_permits.close();
         {
             let controls = lock_or_recover(&self.controls);
