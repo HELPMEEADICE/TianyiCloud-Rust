@@ -175,34 +175,24 @@ const SPEED_SAMPLE_WINDOW_MS: u64 = 200;
 ///
 /// 下载每 4 MiB 回调一次进度，10 MiB/s 的网络下就是每秒两三次「整表序列化 + fsync」，
 /// 而这些字节数只是「重启后还能显示多少」的近似值——丢最后一秒完全可接受。
-/// 代价：进程被强杀时最多回退一秒的进度。
-///
-/// 实际生效的是 [`TaskManager`] 上的实例字段，生产路径永远取本常量；只有测试会把它
-/// 换成几十毫秒，好让去抖断言不必真的等一秒（墙钟长等待在多测试并行时是偶发红的源头）。
+/// 锁竞争、I/O 失败或后台线程池繁忙时实际写入可能更晚。
 const PROGRESS_PERSIST_INTERVAL: Duration = Duration::from_millis(1000);
 
 /// 任务管理器。所有修改与对应的脏标记在同一内存锁内完成。
 pub struct TaskManager {
     store: Arc<TableStore>,
-    progress_interval: Duration,
     last_attempt: Mutex<Option<Instant>>,
+    progress_writer: Arc<tokio::sync::Semaphore>,
 }
 
 impl TaskManager {
     pub fn new(persist_path: Option<PathBuf>) -> Self {
         let tm = TaskManager {
             store: Arc::new(TableStore::new(persist_path)),
-            progress_interval: PROGRESS_PERSIST_INTERVAL,
             last_attempt: Mutex::new(None),
+            progress_writer: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         tm.mark_interrupted_as_paused();
-        tm
-    }
-
-    #[cfg(test)]
-    fn new_with_persist_interval(persist_path: Option<PathBuf>, interval: Duration) -> Self {
-        let mut tm = Self::new(persist_path);
-        tm.progress_interval = interval;
         tm
     }
 
@@ -305,6 +295,11 @@ impl TaskManager {
     /// 在 Tokio 内使用阻塞线程池，其他环境同步写。排队、锁竞争或写入失败
     /// 都可能推迟持久化。退出时用 [`TaskManager::flush_progress`] 检查收尾结果。
     pub fn set_progress(&self, id: u64, bytes_done: u64, total_size: u64, now_ms: u64) {
+        self.set_progress_at(id, bytes_done, total_size, now_ms, Instant::now());
+    }
+
+    // 速度采样时间由调用者给出。写盘调度只看单调时间，不受系统时钟校正影响。
+    fn set_progress_at(&self, id: u64, bytes_done: u64, total_size: u64, now_ms: u64, at: Instant) {
         {
             let mut guard = self.store.lock();
             let Some(t) = guard.rows.iter_mut().find(|t| t.id == id) else {
@@ -332,7 +327,7 @@ impl TaskManager {
             t.progress = crate::file::percent(done, total_size);
             guard.touch(id);
         }
-        self.note_progress();
+        self.note_progress(at);
     }
 
     /// 启动恢复：把所有 `Running` 任务降级为 `Paused`
@@ -440,20 +435,30 @@ impl TaskManager {
     }
 
     /// 仅进度写盘去抖。时间戳记录尝试而非成功，避免持续故障导致每片都重试。
-    fn note_progress(&self) {
+    fn note_progress(&self, at: Instant) {
         if !self.store.persistent() {
             return;
         }
-        {
+        // 阻塞池排队与实际写入共用唯一许可。若上一轮仍未完成，保留脏标记，
+        // 由下一次回调、状态转换或关窗时的同步 flush 一起提交。
+        let permit = {
             let mut last = crate::lock_or_recover(&self.last_attempt);
-            if last.is_some_and(|time| time.elapsed() < self.progress_interval) {
+            let interval = PROGRESS_PERSIST_INTERVAL;
+            if last.is_some_and(|time| at.saturating_duration_since(time) < interval) {
                 return;
             }
-            *last = Some(Instant::now());
-        }
+            let Ok(permit) = Arc::clone(&self.progress_writer).try_acquire_owned() else {
+                return;
+            };
+            *last = Some(at);
+            permit
+        };
         if tokio::runtime::Handle::try_current().is_ok() {
             let store = Arc::clone(&self.store);
-            drop(tokio::task::spawn_blocking(move || store.persist()));
+            drop(tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                store.persist();
+            }));
         } else {
             self.store.persist();
         }
@@ -1088,11 +1093,7 @@ mod tests {
     /// 读的是「实际写了几次文件」而不是某个内部标志位；磁盘内容另用重新加载校验，两条腿
     /// 都要站住。
     ///
-    /// 时间语义拆成两半，各自选合适的间隔，谁都不再靠「机器别太忙」：
-    /// - **间隔内不写**（高频 100 次回调、flush）用生产默认 1000ms：它只要求「两次相邻
-    ///   调用落在同一个间隔里」，1 秒余量足够，不会因为被调度器抢占一下就红；
-    /// - **跨过阈值必须写**用注入的 20ms 间隔 + `sleep(60ms)`：`sleep` 只会睡过头、不会
-    ///   提前醒，所以这条与负载和时钟跳变都无关，长等待也从 1050ms 降到 60ms。
+    /// 以最近一次写入尝试为起点，显式传入生产窗口内、截止前 1ns、恰好截止的单调时间。
     #[test]
     fn progress_persist_is_debounced() {
         // ---- 间隔内：生产默认 1000ms ----
@@ -1102,7 +1103,8 @@ mod tests {
         window.add(sample_task(id, TaskStatus::Running));
         let before = window.persist_writes();
         // 刚落过一次盘，紧接着的进度只进内存
-        window.set_progress(id, 150 * 1024, 200 * 1024, 9_100);
+        let at = crate::lock_or_recover(&window.last_attempt).unwrap();
+        window.set_progress_at(id, 150 * 1024, 200 * 1024, 9_100, at);
         assert_eq!(window.persist_writes(), before, "间隔内的进度不应写盘");
         assert_eq!(
             window.get(id).expect("task").bytes_done,
@@ -1130,28 +1132,30 @@ mod tests {
             "flush 之后磁盘上必须是新进度"
         );
 
-        // ---- 跨过阈值：注入 20ms 间隔 ----
-        const INTERVAL: Duration = Duration::from_millis(20);
+        // ---- 跨过生产窗口阈值 ----
         let fast_path = tmp_json("debounce-threshold");
-        let fast = TaskManager::new_with_persist_interval(Some(fast_path.clone()), INTERVAL);
+        let fast = TaskManager::new(Some(fast_path.clone()));
         let fast_id = fast.next_id();
         fast.add(sample_task(fast_id, TaskStatus::Running));
         let base = fast.persist_writes();
 
-        // 100 次高频回调（下载里就是 400 MiB 的传输量）：最多写两次
+        // 100 次回调均在同一窗口内，速度采样独立推进。
+        let start = crate::lock_or_recover(&fast.last_attempt).unwrap();
+        let deadline = start + PROGRESS_PERSIST_INTERVAL;
+        let inside = deadline - Duration::from_nanos(1);
         for i in 0..100u64 {
-            fast.set_progress(fast_id, i * 1024, 100 * 1024, 1_000 + i * 50);
+            fast.set_progress_at(fast_id, i * 1024, 100 * 1024, 1_000 + i * 50, inside);
         }
-        let rapid = fast.persist_writes() - base;
-        assert!(rapid <= 2, "一个间隔窗口内最多写两次，实际 {rapid} 次");
+        assert_eq!(fast.persist_writes(), base, "截止前不能写盘");
         // 内存里的进度一次都没丢
         assert_eq!(fast.get(fast_id).expect("task").bytes_done, 99 * 1024);
 
-        // 等过 3 个注入间隔后，下一次进度必须立刻落盘
-        std::thread::sleep(INTERVAL * 3);
+        // 到达截止时刻，下一次进度必须立刻落盘。
         let before = fast.persist_writes();
-        fast.set_progress(fast_id, 100 * 1024, 100 * 1024, 9_000);
+        fast.set_progress_at(fast_id, 100 * 1024, 100 * 1024, 9_000, deadline);
         assert_eq!(fast.persist_writes() - before, 1, "跨过间隔后必须写盘");
+        let loaded = TaskManager::new(Some(fast_path.clone()));
+        assert_eq!(loaded.get(fast_id).unwrap().bytes_done, 100 * 1024);
 
         // 没有持久化路径时无事可写
         assert!(
@@ -1161,6 +1165,32 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(window_path.parent().expect("dir"));
         let _ = std::fs::remove_dir_all(fast_path.parent().expect("dir"));
+    }
+
+    #[tokio::test]
+    async fn progress_writes_coalesce_while_the_worker_is_busy() {
+        let path = tmp_json("progress-worker");
+        let tasks = TaskManager::new(Some(path.clone()));
+        let id = tasks.enqueue(queued("busy")).unwrap();
+        let before = tasks.persist_writes();
+        let start = crate::lock_or_recover(&tasks.last_attempt).unwrap();
+        let busy = tasks.progress_writer.try_acquire().unwrap();
+        for i in 1..=32 {
+            let at = start + PROGRESS_PERSIST_INTERVAL * i;
+            tasks.set_progress_at(id, u64::from(i), 42, 1000, at);
+        }
+        assert_eq!(tasks.persist_writes(), before);
+        assert_eq!(tasks.get(id).unwrap().bytes_done, 32);
+        assert_eq!(*crate::lock_or_recover(&tasks.last_attempt), Some(start));
+        drop(busy);
+
+        tasks.set_progress_at(id, 33, 42, 1100, start + PROGRESS_PERSIST_INTERVAL * 32);
+        // 许可在真正完成写盘后才归还，不靠 sleep 猜测阻塞线程何时运行。
+        let _done = tasks.progress_writer.acquire().await.unwrap();
+        assert_eq!(tasks.persist_writes(), before + 1);
+        let loaded = TaskManager::new(Some(path.clone()));
+        assert_eq!(loaded.get(id).unwrap().bytes_done, 33);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     /// 损坏的 tasks.json 不 panic、不留死档：改名留档后按空表启动
