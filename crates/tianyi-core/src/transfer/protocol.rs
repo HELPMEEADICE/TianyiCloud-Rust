@@ -35,8 +35,8 @@ pub async fn init_multipart_upload(
     };
 
     let text = client.get_json_encrypted(&url, params, is_family).await?;
-    let v: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| Error::Api(format!("parse init: {e}")))?;
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| Error::Api(crate::error::response_error("init", &e)))?;
     let data = &v["data"];
     let upload_file_id = data["uploadFileId"].as_str().unwrap_or("").to_string();
     if upload_file_id.is_empty() {
@@ -68,8 +68,8 @@ pub async fn get_multi_upload_urls(
     };
 
     let text = client.get_json_encrypted(&url, params, is_family).await?;
-    let v: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| Error::Api(format!("parse urls: {e}")))?;
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| Error::Api(crate::error::response_error("urls", &e)))?;
 
     let upload_urls = v["uploadUrls"]
         .as_object()
@@ -183,8 +183,8 @@ pub async fn commit_multipart_upload(
     };
 
     let text = client.get_json_encrypted(&url, params, is_family).await?;
-    let v: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| Error::Api(format!("parse commit: {e}")))?;
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| Error::Api(crate::error::response_error("commit", &e)))?;
     let f = &v["file"];
     if f["userFileId"].as_str().unwrap_or("").is_empty() {
         return Err(Error::Api("commitMultiUploadFile: no file".into()));

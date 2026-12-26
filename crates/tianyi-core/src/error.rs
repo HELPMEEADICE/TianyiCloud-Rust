@@ -147,6 +147,16 @@ pub fn safe_message(message: &str) -> String {
         .collect()
 }
 
+/// serde 类型错误可能携带完整字段值。远程响应只报告来源和出错位置。
+pub(crate) fn response_error(source: &str, error: &serde_json::Error) -> String {
+    format!(
+        "无法解析 {source} 响应（{:?}，第 {} 行第 {} 列）",
+        error.classify(),
+        error.line(),
+        error.column()
+    )
+}
+
 impl Error {
     pub(crate) fn status(status: reqwest::StatusCode) -> Self {
         Self::HttpStatus {

@@ -539,3 +539,13 @@ async fn listing_and_search_preserve_query_and_id_contracts() {
         }
     }
 }
+
+#[tokio::test]
+async fn malformed_listing_does_not_echo_private_field_values() {
+    let (base, _) = spawn_mock_server(200, 0, r#"{"fileListAO":{"count":"private-value"}}"#).await;
+    let mut client = test_client();
+    client.api_base = base;
+    let err = client.list_files("9").await.unwrap_err();
+    assert!(matches!(err, Error::Api(_)));
+    assert!(!err.to_string().contains("private-value"));
+}

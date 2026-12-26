@@ -158,8 +158,8 @@ async fn init_login_param(
         .send()
         .await?;
     let text = resp.text().await?;
-    let conf: EncryptConfResp =
-        serde_json::from_str(&text).map_err(|e| Error::Login(format!("parse encryptConf: {e}")))?;
+    let conf: EncryptConfResp = serde_json::from_str(&text)
+        .map_err(|e| Error::Login(crate::error::response_error("encryptConf", &e)))?;
 
     let pre = &conf.data.pre;
     let rsa_user = crypto::rsa_encrypt(&conf.data.pub_key, username)?;
@@ -325,8 +325,8 @@ async fn password_session(
         .send()
         .await?;
     let text = resp.text().await?;
-    let login: LoginResp =
-        serde_json::from_str(&text).map_err(|e| Error::Login(format!("parse login: {e}")))?;
+    let login: LoginResp = serde_json::from_str(&text)
+        .map_err(|e| Error::Login(crate::error::response_error("login", &e)))?;
 
     if login.to_url.is_empty() {
         return Err(Error::Login(format!(
@@ -351,10 +351,34 @@ async fn get_session(http: &reqwest::Client, redirect_url: &str) -> Result<AppSe
         .send()
         .await?;
     let text = resp.text().await?;
-    let token: AppSessionResp =
-        serde_json::from_str(&text).map_err(|e| Error::Login(format!("parse session: {e}")))?;
+    parse_session(&text)
+}
+
+fn parse_session(text: &str) -> Result<AppSessionResp> {
+    let token: AppSessionResp = serde_json::from_str(text).map_err(|e| {
+        // 错误响应可能只有错误码和消息，不含成功时的会话字段。
+        if let Ok(error) = serde_json::from_str::<crate::models::RespErr>(text) {
+            if [
+                &error.res_message,
+                &error.error_code,
+                &error.msg,
+                &error.code,
+                &error.message,
+                &error.error_msg,
+            ]
+            .iter()
+            .any(|value| value.contains("LoginRespIsNull"))
+                || error.res_code.as_ref().and_then(|code| code.as_str()) == Some("LoginRespIsNull")
+            {
+                return Error::Login("getSession failed: LoginRespIsNull".into());
+            }
+        }
+        Error::Login(crate::error::response_error("session", &e))
+    })?;
     if token.has_error() || token.session_key.is_empty() {
-        let msg = if text.contains("LoginRespIsNull") {
+        let msg = if token.res_message.contains("LoginRespIsNull")
+            || token.res_code.as_ref().and_then(|code| code.as_str()) == Some("LoginRespIsNull")
+        {
             "LoginRespIsNull".to_owned()
         } else if token.res_message.is_empty() {
             "missing session key".to_owned()
@@ -432,8 +456,8 @@ async fn get_qr_uuid(http: &reqwest::Client) -> Result<QRParam> {
         .send()
         .await?;
     let text = resp.text().await?;
-    let v: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| Error::Login(format!("parse uuid: {e}")))?;
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| Error::Login(crate::error::response_error("uuid", &e)))?;
 
     Ok(QRParam {
         lt: base.lt,
@@ -489,8 +513,8 @@ pub async fn check_qr_status(
         .send()
         .await?;
     let text = resp.text().await?;
-    let v: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| Error::Login(format!("parse qr status: {e}")))?;
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| Error::Login(crate::error::response_error("qr status", &e)))?;
 
     // 可能返回 result:-103（参数错误）或 status
     let status = v["status"].as_i64().unwrap_or_else(|| {
@@ -619,5 +643,21 @@ mod tests {
         let (name, token) = login_result(response, "alias").unwrap();
         assert_eq!(name, "canonical");
         assert_eq!(token.login_name, name);
+    }
+
+    #[test]
+    fn short_session_errors_reach_qr_fallback_without_echoing_private_values() {
+        let error = parse_session(r#"{"res_code":-1,"res_message":"LoginRespIsNull"}"#)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("LoginRespIsNull"));
+        for body in [
+            r#"{"accessToken":{"bad":"private-value"}}"#,
+            r#"{"sessionKey":"LoginRespIsNull","loginName":false}"#,
+            r#""private-value""#,
+        ] {
+            let error = parse_session(body).err().unwrap().to_string();
+            assert!(!error.contains("private-value") && !error.contains("LoginRespIsNull"));
+        }
     }
 }

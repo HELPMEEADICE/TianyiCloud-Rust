@@ -102,7 +102,7 @@ impl TianyiClient {
             params.insert("pageNum".into(), number.to_string());
             let text = self.signed_get_json(&url, &params, family).await?;
             let resp: Cloud189FilesResp = serde_json::from_str(&text)
-                .map_err(|e| Error::Api(format!("parse listing: {e}")))?;
+                .map_err(|e| Error::Api(crate::error::response_error("listing", &e)))?;
             let page = resp.file_list_ao;
             let finished =
                 page.count == 0 || page.file_list.len() + page.folder_list.len() < page_size;
@@ -133,8 +133,8 @@ impl TianyiClient {
         };
 
         let text = self.signed_get_json(&url, &params, is_family).await?;
-        let resp: DownloadUrlResp =
-            serde_json::from_str(&text).map_err(|e| Error::Api(format!("parse dl url: {e}")))?;
+        let resp: DownloadUrlResp = serde_json::from_str(&text)
+            .map_err(|e| Error::Api(crate::error::response_error("dl url", &e)))?;
         let mut dl = resp.file_download_url;
         dl = dl.replace("&amp;", "&");
         if dl.starts_with("http://") {
@@ -162,11 +162,11 @@ impl TianyiClient {
             format!("{base}/createFolder.action")
         };
         let text = self.signed_get_json_once(&url, &params, is_family).await?;
-        let resp: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| Error::Api(format!("parse folder: {e}")))?;
+        let resp: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| Error::Api(crate::error::response_error("folder", &e)))?;
         // 与目录列表共用 ID 解析规则，避免数字 ID 被当成空的下级 parentFolderId。
         let id: Cloud189Id = serde_json::from_value(resp["id"].clone())
-            .map_err(|e| Error::Api(format!("创建文件夹「{name}」返回的 ID 无效: {e}")))?;
+            .map_err(|e| Error::Api(crate::error::response_error("新建目录 ID", &e)))?;
         let id = id.as_string();
         if id.trim().is_empty() {
             return Err(Error::Api(format!("创建文件夹「{name}」返回了空 ID")));
@@ -201,8 +201,8 @@ impl TianyiClient {
 
         let url = format!("{}/batch/createBatchTask.action", self.api_url());
         let text = self.signed_post_form(&url, &form, is_family).await?;
-        let resp: CreateBatchTaskResp =
-            serde_json::from_str(&text).map_err(|e| Error::Api(format!("parse task: {e}")))?;
+        let resp: CreateBatchTaskResp = serde_json::from_str(&text)
+            .map_err(|e| Error::Api(crate::error::response_error("task", &e)))?;
         Ok(resp.task_id)
     }
 
@@ -216,7 +216,7 @@ impl TianyiClient {
         let url = format!("{}/batch/checkBatchTask.action", self.api_url());
         let text = self.signed_post_form(&url, &form, is_family).await?;
         let resp: BatchTaskStateResp = serde_json::from_str(&text)
-            .map_err(|e| Error::Api(format!("parse task state: {e}")))?;
+            .map_err(|e| Error::Api(crate::error::response_error("task state", &e)))?;
         Ok(resp)
     }
 
@@ -302,8 +302,8 @@ impl TianyiClient {
     pub async fn get_capacity(&self) -> Result<CapacityResp> {
         let url = format!("{}/portal/getUserSizeInfo.action", self.api_url());
         let text = self.signed_get_json(&url, &HashMap::new(), false).await?;
-        let resp: CapacityResp =
-            serde_json::from_str(&text).map_err(|e| Error::Api(format!("parse capacity: {e}")))?;
+        let resp: CapacityResp = serde_json::from_str(&text)
+            .map_err(|e| Error::Api(crate::error::response_error("capacity", &e)))?;
         Ok(resp)
     }
 
@@ -312,7 +312,7 @@ impl TianyiClient {
         let url = format!("{}/family/manage/getFamilyList.action", self.api_url());
         let text = self.signed_get_json(&url, &HashMap::new(), true).await?;
         let resp: FamilyListResp = serde_json::from_str(&text)
-            .map_err(|e| Error::Api(format!("parse family list: {e}")))?;
+            .map_err(|e| Error::Api(crate::error::response_error("family list", &e)))?;
         Ok(resp.family_info_resp)
     }
 
