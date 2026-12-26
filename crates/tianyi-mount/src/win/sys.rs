@@ -328,11 +328,6 @@ pub struct Api {
     pub dll_path: String,
 }
 
-// SAFETY: 函数指针指向 DLL 中的代码，DLL 被 Windows 引用计数持有，
-// 进程存活期间一直有效；跨线程调用是 WinFsp 设计的正常用法。
-unsafe impl Send for Api {}
-unsafe impl Sync for Api {}
-
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
 /// 取（并缓存）WinFsp 函数表；未安装时返回可诊断的错误信息
@@ -385,26 +380,33 @@ fn registry_install_dir() -> Option<String> {
 }
 
 fn load() -> Result<Api, String> {
+    use windows_sys::Win32::Foundation::FreeLibrary;
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
     let candidates = dll_candidates();
     let mut last_err = String::new();
     for path in &candidates {
         let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: wide 是调用期间存活、以 NUL 结束的 UTF-16 路径。
         let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
         if handle.is_null() {
             last_err = format!("无法加载 {path}");
             continue;
         }
-        // 句柄永不释放：进程生命周期内一直需要这些函数指针
-        let handle = std::mem::ManuallyDrop::new(handle);
+        // 仅在全部符号解析成功后保留 DLL 引用，API 的静态函数指针依赖它。
         macro_rules! sym {
             ($name:literal, $ty:ty) => {{
                 let mut name: Vec<u8> = $name.as_bytes().to_vec();
                 name.push(0);
-                match unsafe { GetProcAddress(*handle, name.as_ptr()) } {
+                // SAFETY: handle 来自上方成功加载的 DLL，name 是已终止的 ASCII 符号。
+                match unsafe { GetProcAddress(handle, name.as_ptr()) } {
+                    // SAFETY: 每个导出名称与对应的 WinFsp 2.x system ABI 签名成对声明。
                     Some(f) => unsafe { std::mem::transmute_copy::<_, $ty>(&f) },
-                    None => return Err(format!("WinFsp DLL 缺少导出函数 {}（{path}）", $name)),
+                    None => {
+                        // SAFETY: 这次加载拥有一个引用，解析未结束，没有指针发布给调用方。
+                        unsafe { FreeLibrary(handle); }
+                        return Err(format!("WinFsp DLL 缺少导出函数 {}（{path}）", $name));
+                    }
                 }
             }};
         }
@@ -454,30 +456,41 @@ pub unsafe fn from_wide(ptr: PWSTR) -> String {
 /// 返回的 Vec 前 104 字节是定长头，之后是 UTF-16 名字（不含结尾 0，
 /// 与 Size 字段的定义一致）。
 pub fn make_dir_info(info: &FileInfo, name: &str) -> Vec<u8> {
-    let name_utf16: Vec<u16> = name.encode_utf16().collect();
-    // Size 只覆盖"定长头 + 名字"（不含结尾 0），这是内核解析名字长度的依据；
-    // 条目之间按 8 字节对齐填充零，与 WinFsp 的 FSP_FSCTL_DEFAULT_ALIGN_UP 一致。
-    let exact = DIR_INFO_NAME_OFFSET + name_utf16.len() * 2;
-    let padded = (exact + 7) & !7usize;
-    let mut buf = vec![0u8; padded];
-    let head = DirInfo {
-        Size: exact as u16,
-        FileInfo: *info,
-        NextOffset: 0,
-        Padding: [0; 16],
-    };
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            &head as *const DirInfo as *const u8,
-            buf.as_mut_ptr(),
-            DIR_INFO_NAME_OFFSET,
-        );
+    let mut buf = vec![0u8; dir_info_slot_len(name)];
+    if !write_dir_info(&mut buf, info, name) {
+        return Vec::new();
     }
-    let bytes: &[u8] = unsafe {
-        std::slice::from_raw_parts(name_utf16.as_ptr() as *const u8, name_utf16.len() * 2)
-    };
-    buf[DIR_INFO_NAME_OFFSET..DIR_INFO_NAME_OFFSET + bytes.len()].copy_from_slice(bytes);
     buf
+}
+
+/// 只写有定义的字段，保留 Size 和 FileInfo 之间的 6 个填充字节为零。
+pub(super) fn write_dir_info(slot: &mut [u8], info: &FileInfo, name: &str) -> bool {
+    const INFO_OFFSET: usize = std::mem::offset_of!(DirInfo, FileInfo);
+    const _: () = assert!(INFO_OFFSET == 8);
+    const _: () = assert!(INFO_OFFSET + size_of::<FileInfo>() <= DIR_INFO_NAME_OFFSET);
+    let exact = DIR_INFO_NAME_OFFSET + name.encode_utf16().count() * 2;
+    if slot.len() < exact || exact > u16::MAX as usize {
+        return false;
+    }
+    slot.fill(0);
+    slot[..2].copy_from_slice(&(exact as u16).to_le_bytes());
+    // SAFETY: FileInfo 的 4 个 u32 和 7 个 u64 正好占 72 字节，无内部填充。
+    // 已校验目标长度。字节切片没有 FileInfo 对齐保证，因此用 write_unaligned。
+    unsafe {
+        slot.as_mut_ptr()
+            .add(INFO_OFFSET)
+            .cast::<FileInfo>()
+            .write_unaligned(*info);
+    }
+    for (chunk, unit) in slot[DIR_INFO_NAME_OFFSET..exact]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(name.encode_utf16())
+    {
+        chunk.copy_from_slice(&unit.to_le_bytes());
+    }
+    true
 }
 
 /// 一个目录条目在客户端缓冲里占用的字节数（含 8 字节对齐填充）
@@ -507,7 +520,10 @@ mod tests {
             ..Default::default()
         };
         let buf = make_dir_info(&info, "测试.txt");
-        let head = unsafe { &*(buf.as_ptr() as *const DirInfo) };
+        // SAFETY: 完整的定长头已初始化，字节数组无对齐保证。
+        assert!(buf.len() >= size_of::<DirInfo>());
+        let head = unsafe { buf.as_ptr().cast::<DirInfo>().read_unaligned() };
+        assert_eq!(&buf[2..8], &[0; 6]);
         assert_eq!(
             head.Size as usize,
             DIR_INFO_NAME_OFFSET + "测试.txt".encode_utf16().count() * 2
@@ -526,6 +542,20 @@ mod tests {
         assert!(buf[DIR_INFO_NAME_OFFSET + name_bytes.len()..]
             .iter()
             .all(|b| *b == 0));
+    }
+
+    #[test]
+    fn directory_slot_does_not_touch_neighbors_or_need_alignment() {
+        let name = "文件📄";
+        let size = dir_info_slot_len(name);
+        let mut storage = vec![0xaa; size + 2];
+        let info = FileInfo::default();
+        assert!(!write_dir_info(&mut storage[..100], &info, name));
+        assert!(storage.iter().all(|v| *v == 0xaa));
+        assert!(write_dir_info(&mut storage[1..=size], &info, name));
+        assert_eq!(&storage[1..=size], make_dir_info(&info, name));
+        assert_eq!(storage[0], 0xaa);
+        assert_eq!(storage[size + 1], 0xaa);
     }
 
     #[test]

@@ -78,10 +78,11 @@ macro_rules! host {
     };
 }
 
-/// 打开句柄的上下文（由 WinFsp 通过 FileContext 原样保管）
+/// 成功的 Open/Create 各移交一个 Box 的所有权。UserContext2 保证按打开实例区分，
+/// WinFsp 在最后一个使用它的回调结束后调用一次 Close。其余回调只在调用期间借用。
+/// 所有输出指针由驱动提供独占的有效空间，长度由对应的 ABI 参数或固定结构体指定。
 struct OpenContext {
     entry: Entry,
-    segments: Vec<String>,
 }
 
 /// 把内部错误映射成 NTSTATUS
@@ -123,10 +124,15 @@ where
     match std::panic::catch_unwind(f) {
         Ok(s) => s,
         Err(_) => {
-            log::error!("WinFsp 回调内部 panic（已拦截，未跨越 FFI 边界）");
+            protect_void(|| log::error!("WinFsp 回调内部 panic（已拦截，未跨越 FFI 边界）"));
             STATUS_ACCESS_DENIED
         }
     }
+}
+
+fn protect_void(f: impl FnOnce() + std::panic::UnwindSafe) {
+    // Cleanup/Close 等回调没有返回值，异常时不能再调用可能导致本次异常的日志设施。
+    let _ = std::panic::catch_unwind(f);
 }
 
 fn file_info_of(entry: &Entry) -> FileInfo {
@@ -168,6 +174,9 @@ unsafe extern "system" fn cb_get_volume_info(
 ) -> NTSTATUS {
     protect(|| {
         let host = host! { fs };
+        if info.is_null() {
+            return STATUS_INVALID_PARAMETER;
+        }
         let (total, free) =
             block_on_timeout(CALLBACK_TIMEOUT, async { host.cloud.capacity().await })
                 .unwrap_or((0, 0));
@@ -204,6 +213,10 @@ unsafe extern "system" fn cb_open(
 ) -> NTSTATUS {
     protect(|| {
         let host = host! { fs };
+        if file_name.is_null() || file_context.is_null() || file_info.is_null() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        // SAFETY: WinFsp 的 FileName 在本次回调期间为以 NUL 结尾的 UTF-16。
         let raw = unsafe { from_wide(file_name) };
         let segments = match paths::split_remote_path(&raw) {
             Ok(s) => s,
@@ -230,7 +243,7 @@ unsafe extern "system" fn cb_open(
         }
         unsafe {
             *file_info = file_info_of(&entry);
-            *file_context = Box::into_raw(Box::new(OpenContext { entry, segments })) as PVOID;
+            *file_context = Box::into_raw(Box::new(OpenContext { entry })) as PVOID;
         }
         STATUS_SUCCESS
     })
@@ -251,55 +264,36 @@ unsafe extern "system" fn cb_create(
     file_context: *mut PVOID,
     file_info: *mut FileInfo,
 ) -> NTSTATUS {
-    protect(|| {
-        let host = host! { fs };
-        let raw = unsafe { from_wide(file_name) };
-        let segments = match paths::split_remote_path(&raw) {
-            Ok(s) => s,
-            Err(e) => return ntstatus(&e),
-        };
-        if granted_access & FILE_WRITE_ACCESS_MASK != 0
-            || create_options & FILE_DELETE_ON_CLOSE != 0
-        {
-            return STATUS_ACCESS_DENIED;
-        }
-        let entry = match block_on_timeout(CALLBACK_TIMEOUT, host.cloud.resolve(&segments)) {
-            Ok(Ok(e)) => e,
-            Ok(Err(Error::NotFound(_))) => return STATUS_OBJECT_NAME_NOT_FOUND,
-            Ok(Err(e)) => return ntstatus(&e),
-            Err(_) => return STATUS_IO_TIMEOUT,
-        };
-        if create_options & FILE_DIRECTORY_FILE != 0 && !entry.is_dir {
-            return STATUS_NOT_A_DIRECTORY;
-        }
-        if create_options & FILE_NON_DIRECTORY_FILE != 0 && entry.is_dir {
-            return STATUS_FILE_IS_A_DIRECTORY;
-        }
-        unsafe {
-            *file_info = file_info_of(&entry);
-            *file_context = Box::into_raw(Box::new(OpenContext { entry, segments })) as PVOID;
-        }
-        STATUS_SUCCESS
-    })
+    // SAFETY: 两个 WinFsp 回调的路径、访问掩码、上下文与文件属性输出具有相同契约。
+    // 只读卷只允许打开已有对象，不通过这里向云端发出任何创建请求。
+    unsafe {
+        cb_open(
+            fs,
+            file_name,
+            create_options,
+            granted_access,
+            file_context,
+            file_info,
+        )
+    }
 }
 
 unsafe extern "system" fn cb_cleanup(
     _fs: *mut FspFileSystem,
     _file_context: PVOID,
-    file_name: PWSTR,
+    _file_name: PWSTR,
     flags: u32,
 ) {
     if flags & FSP_CLEANUP_DELETE != 0 {
-        let name = unsafe { from_wide(file_name) };
-        log::warn!("只读挂载收到删除请求（已忽略）：{name}");
+        protect_void(|| log::warn!("只读挂载收到删除请求（已忽略）"));
     }
 }
 
 unsafe extern "system" fn cb_close(_fs: *mut FspFileSystem, file_context: PVOID) {
-    if file_context.is_null() {
-        return;
+    if !file_context.is_null() {
+        // SAFETY: 最终的 Close 独占回收该次打开移交的 Box，参见 OpenContext。
+        protect_void(|| drop(unsafe { Box::from_raw(file_context.cast::<OpenContext>()) }));
     }
-    drop(unsafe { Box::from_raw(file_context as *mut OpenContext) });
 }
 
 unsafe extern "system" fn cb_read(
@@ -311,11 +305,12 @@ unsafe extern "system" fn cb_read(
     bytes_transferred: *mut ULONG,
 ) -> NTSTATUS {
     protect(|| {
-        if file_context.is_null() || buffer.is_null() {
+        if file_context.is_null() || buffer.is_null() || bytes_transferred.is_null() {
             return STATUS_INVALID_PARAMETER;
         }
         unsafe { *bytes_transferred = 0 };
-        let ctx = unsafe { &*(file_context as *const OpenContext) };
+        // SAFETY: OpenContext 尚未被 Close 回收，本次仅共享借用。
+        let ctx = unsafe { &*file_context.cast::<OpenContext>() };
         if ctx.entry.is_dir {
             return STATUS_INVALID_PARAMETER;
         }
@@ -382,7 +377,8 @@ unsafe extern "system" fn cb_get_file_info(
         if file_context.is_null() || file_info.is_null() {
             return STATUS_INVALID_PARAMETER;
         }
-        let ctx = unsafe { &*(file_context as *const OpenContext) };
+        // SAFETY: OpenContext 尚未被 Close 回收，本次仅共享借用。
+        let ctx = unsafe { &*file_context.cast::<OpenContext>() };
         unsafe { *file_info = file_info_of(&ctx.entry) };
         STATUS_SUCCESS
     })
@@ -485,12 +481,13 @@ unsafe extern "system" fn cb_read_directory(
             return STATUS_INVALID_PARAMETER;
         }
         unsafe { *bytes_transferred = 0 };
-        let ctx = unsafe { &*(file_context as *const OpenContext) };
+        // SAFETY: OpenContext 尚未被 Close 回收，本次仅共享借用。
+        let ctx = unsafe { &*file_context.cast::<OpenContext>() };
         if !ctx.entry.is_dir {
             return STATUS_INVALID_PARAMETER;
         }
         let host = host! { fs };
-        let listing = match block_on_timeout(CALLBACK_TIMEOUT, host.cloud.list_dir(&ctx.segments)) {
+        let listing = match block_on_timeout(CALLBACK_TIMEOUT, host.cloud.listing(&ctx.entry.id)) {
             Ok(Ok(l)) => l,
             Ok(Err(e)) => return ntstatus(&e),
             Err(_) => return STATUS_IO_TIMEOUT,
@@ -515,16 +512,28 @@ unsafe extern "system" fn cb_read_directory(
         };
 
         let capacity = length as usize;
-        let out = unsafe { std::slice::from_raw_parts_mut(buffer as *mut u8, capacity) };
+        // 一个 255 UTF-16 单元的名字连同定长头按 8 字节对齐。每次回调只复用一个栈缓冲。
+        let mut record = [0u8; DIR_INFO_NAME_OFFSET + 256 * 2];
         let mut written = 0usize;
         for entry in listing.entries.iter().skip(start_at) {
             let slot = dir_info_slot_len(&entry.name);
-            if written + slot > capacity {
+            if slot > capacity - written {
                 break;
             }
-            let info = file_info_of(entry);
-            let raw = make_dir_info(&info, &entry.name);
-            out[written..written + raw.len()].copy_from_slice(&raw);
+            if slot > record.len()
+                || !write_dir_info(&mut record[..slot], &file_info_of(entry), &entry.name)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            // SAFETY: WinFsp 提供 length 字节的输出区；当前条目及对齐填充均已初始化，
+            // 且总写入量不超过 length。栈缓冲和驱动输出区不重叠。
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    record.as_ptr(),
+                    buffer.cast::<u8>().add(written),
+                    slot,
+                );
+            }
             written += slot;
         }
         unsafe { *bytes_transferred = written as ULONG };
@@ -533,7 +542,7 @@ unsafe extern "system" fn cb_read_directory(
 }
 
 unsafe extern "system" fn cb_dispatcher_stopped(_fs: *mut FspFileSystem, normally: BOOLEAN) {
-    log::info!("WinFsp dispatcher 已停止（normal={normally}）");
+    protect_void(|| log::info!("WinFsp dispatcher 已停止（normal={normally}）"));
 }
 
 fn build_volume_params(label: &str, unc_prefix: &str) -> VolumeParams {
@@ -577,44 +586,43 @@ fn build_volume_params(label: &str, unc_prefix: &str) -> VolumeParams {
     params
 }
 
-fn build_interface() -> &'static FileSystemInterface {
-    Box::leak(Box::new(FileSystemInterface {
-        GetVolumeInfo: Some(cb_get_volume_info),
-        SetVolumeLabel: Some(cb_set_volume_label),
-        GetSecurityByName: None,
-        Create: Some(cb_create),
-        Open: Some(cb_open),
-        Overwrite: Some(cb_overwrite),
-        Cleanup: Some(cb_cleanup),
-        Close: Some(cb_close),
-        Read: Some(cb_read),
-        Write: Some(cb_write),
-        Flush: Some(cb_flush),
-        GetFileInfo: Some(cb_get_file_info),
-        SetBasicInfo: Some(cb_set_basic_info),
-        SetFileSize: Some(cb_set_file_size),
-        CanDelete: Some(cb_can_delete),
-        Rename: Some(cb_rename),
-        GetSecurity: Some(cb_get_security),
-        SetSecurity: Some(cb_set_security),
-        ReadDirectory: Some(cb_read_directory),
-        ResolveReparsePoints: None,
-        GetReparsePoint: None,
-        SetReparsePoint: None,
-        DeleteReparsePoint: None,
-        GetStreamInfo: None,
-        GetDirInfoByName: None,
-        Control: None,
-        SetDelete: Some(cb_set_delete),
-        CreateEx: None,
-        OverwriteEx: None,
-        GetEa: None,
-        SetEa: None,
-        Obsolete0: None,
-        DispatcherStopped: Some(cb_dispatcher_stopped),
-        Reserved: [None; 31],
-    }))
-}
+// 所有卷使用同一张只读回调表。卷实例由 host_of 区分，表的生命周期覆盖全部 dispatcher。
+static INTERFACE: FileSystemInterface = FileSystemInterface {
+    GetVolumeInfo: Some(cb_get_volume_info),
+    SetVolumeLabel: Some(cb_set_volume_label),
+    GetSecurityByName: None,
+    Create: Some(cb_create),
+    Open: Some(cb_open),
+    Overwrite: Some(cb_overwrite),
+    Cleanup: Some(cb_cleanup),
+    Close: Some(cb_close),
+    Read: Some(cb_read),
+    Write: Some(cb_write),
+    Flush: Some(cb_flush),
+    GetFileInfo: Some(cb_get_file_info),
+    SetBasicInfo: Some(cb_set_basic_info),
+    SetFileSize: Some(cb_set_file_size),
+    CanDelete: Some(cb_can_delete),
+    Rename: Some(cb_rename),
+    GetSecurity: Some(cb_get_security),
+    SetSecurity: Some(cb_set_security),
+    ReadDirectory: Some(cb_read_directory),
+    ResolveReparsePoints: None,
+    GetReparsePoint: None,
+    SetReparsePoint: None,
+    DeleteReparsePoint: None,
+    GetStreamInfo: None,
+    GetDirInfoByName: None,
+    Control: None,
+    SetDelete: Some(cb_set_delete),
+    CreateEx: None,
+    OverwriteEx: None,
+    GetEa: None,
+    SetEa: None,
+    Obsolete0: None,
+    DispatcherStopped: Some(cb_dispatcher_stopped),
+    Reserved: [None; 31],
+};
 
 /// 启动 WinFsp 挂载
 ///
@@ -632,7 +640,6 @@ pub fn start(
     let mount_point = format!("{}:", letter as char);
     let unc = options.effective_unc(cloud.username());
     let params = build_volume_params(cloud.label(), &unc);
-    let interface = build_interface();
 
     let stop = Arc::new((Mutex::new(false), Condvar::new()));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<std::result::Result<(), String>>();
@@ -642,12 +649,14 @@ pub fn start(
     let thread = std::thread::Builder::new()
         .name("tianyi-mount-winfsp".into())
         .spawn(move || {
+            // SAFETY: 该工作线程独占 fs，从成功创建开始负责回收。函数表和回调表静态
+            // 存活；停止 dispatcher 后才注销宿主，最后删除 fs，之后不再解引用。
             unsafe {
                 let mut fs: *mut FspFileSystem = std::ptr::null_mut();
                 let status = (api.create)(
                     to_wide("WinFsp.Net").as_ptr() as PWSTR,
                     &params,
-                    interface,
+                    &INTERFACE,
                     &mut fs,
                 );
                 if status != STATUS_SUCCESS || fs.is_null() {
@@ -763,6 +772,13 @@ pub fn is_mounted(mount_point: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn callback_guards_contain_panics() {
+        assert_eq!(protect(|| panic!("test status")), STATUS_ACCESS_DENIED);
+        protect_void(|| panic!("test cleanup"));
+    }
 
     #[test]
     fn file_context_is_per_open_descriptor() {
