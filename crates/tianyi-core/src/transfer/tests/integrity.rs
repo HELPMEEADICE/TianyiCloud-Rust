@@ -1,5 +1,113 @@
 use super::*;
 
+async fn denied_range(status: u16) -> (String, tokio::task::JoinHandle<Option<(u64, u64)>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(sock.read_u8().await.unwrap());
+            assert!(request.len() < 65536);
+        }
+        let response = format!("HTTP/1.1 {status} Denied\r\nContent-Length: 0\r\n\r\n");
+        sock.write_all(response.as_bytes()).await.unwrap();
+        parse_range_header(&String::from_utf8_lossy(&request))
+    });
+    (url, server)
+}
+
+#[tokio::test]
+async fn expired_link_resumes_only_missing_bytes_with_the_same_checksum() {
+    let (old, denied) = denied_range(403).await;
+    let (fresh, server) = spawn_range_server(b"abcdef".to_vec(), false).await;
+    let links = std::sync::Mutex::new([old, fresh].into());
+    let digest = crypto::md5_hex(b"abcdef");
+    let source = DownloadSource::Rotating(&links, &digest);
+    let dir = tmp_dir("renew-link");
+    let dest = dir.join("out");
+    let client = test_client();
+    let part = part_path_of(&dest, &client, &source, 6);
+    std::fs::write(&part, b"abc").unwrap();
+    let outcome = download_impl(
+        &client,
+        source,
+        6,
+        &dest,
+        &DownloadOptions::default(),
+        Arc::new(|n| assert_eq!(n, 6)),
+        &TransferControl::new(),
+    )
+    .await
+    .unwrap();
+    server.abort();
+    assert_eq!(denied.await.unwrap(), Some((3, 5)));
+    assert!(links.lock().unwrap().is_empty());
+    assert_eq!(outcome, DownloadOutcome::Completed);
+    assert_eq!(std::fs::read(dest).unwrap(), b"abcdef");
+    assert!(!part.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn unchanged_link_or_not_found_is_never_replayed() {
+    let dir = tmp_dir("no-link-replay");
+    let dest = dir.join("out");
+    for status in [403, 404] {
+        let (url, server) = denied_range(status).await;
+        let links = std::sync::Mutex::new([url.clone(), url].into());
+        let error = download_impl(
+            &test_client(),
+            DownloadSource::Rotating(&links, ""),
+            3,
+            &dest,
+            &DownloadOptions::default(),
+            Arc::new(|_| panic!("unexpected progress")),
+            &TransferControl::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.http_status(), Some(status));
+        assert_eq!(server.await.unwrap(), Some((0, 2)));
+        assert_eq!(links.lock().unwrap().len(), usize::from(status == 404));
+        assert!(!dest.exists());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn repeated_denial_never_requests_a_third_link() {
+    let (old, first) = denied_range(401).await;
+    let (fresh, second) = denied_range(403).await;
+    let links = std::sync::Mutex::new([old, fresh, "unused".into()].into());
+    let source = DownloadSource::Rotating(&links, "");
+    let dir = tmp_dir("renew-denied");
+    let dest = dir.join("out");
+    let client = test_client();
+    let part = part_path_of(&dest, &client, &source, 6);
+    std::fs::write(&part, b"abc").unwrap();
+    let error = download_impl(
+        &client,
+        source,
+        6,
+        &dest,
+        &DownloadOptions::default(),
+        Arc::new(|_| panic!("unexpected progress")),
+        &TransferControl::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.http_status(), Some(403));
+    assert_eq!(first.await.unwrap(), Some((3, 5)));
+    assert_eq!(second.await.unwrap(), Some((3, 5)));
+    assert_eq!(links.lock().unwrap().len(), 1);
+    assert_eq!(std::fs::read(part).unwrap(), b"abc");
+    assert!(!dest.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn ignored_range_must_report_a_consistent_whole_file_length() {
     let (url, server) = spawn_range_server(b"abcdef".to_vec(), true).await;

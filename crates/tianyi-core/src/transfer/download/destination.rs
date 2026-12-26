@@ -44,6 +44,8 @@ pub(in crate::transfer) fn part_path_of(
         }
         #[cfg(test)]
         DownloadSource::Direct(_) => ("file-id", ""),
+        #[cfg(test)]
+        DownloadSource::Rotating(_, digest) => ("file-id", *digest),
     };
     let tag = digest(
         dest,

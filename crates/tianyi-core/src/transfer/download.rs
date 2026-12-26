@@ -74,52 +74,56 @@ pub fn plan_chunks(file_size: u64, start: u64, chunk_size: u64) -> Vec<(u64, u64
 
 /// 旧版用 with_extension 丢掉扩展名，a.jpg 和 a.txt 共用 a.download.part。
 /// 仅在首次迁移时使用有界 Range 对照旧文件，匹配后原地改名，不复制旧前缀。
-/// 返回协商好的直链，后续真正下载时无需再请求一次。
+/// 与后续分片共用同一条直链和刷新预算。
 async fn migrate_legacy(
-    client: &TianyiClient,
-    source: &DownloadSource<'_>,
+    link: &mut DownloadLink<'_>,
     dest: &Path,
     new_path: &Path,
     file_size: u64,
     opts: &DownloadOptions,
     control: &TransferControl,
-) -> Result<Option<String>> {
+) -> Result<()> {
     use tokio::io::AsyncReadExt;
 
     let legacy = dest.with_extension("download.part");
     let Ok(meta) = tokio::fs::symlink_metadata(&legacy).await else {
-        return Ok(None);
+        return Ok(());
     };
     if !meta.is_file() || meta.len() == 0 || meta.len() > file_size {
-        return Ok(None);
+        return Ok(());
     }
     #[cfg(unix)]
     if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
-        return Ok(None);
+        return Ok(());
     }
     let Ok(file) = tokio::fs::File::open(&legacy).await else {
-        return Ok(None);
+        return Ok(());
     };
     let file = file.into_std().await;
     if file.try_lock().is_err() {
-        return Ok(None);
+        return Ok(());
     }
     let mut reader = tokio::fs::File::from_std(file);
-    control.checkpoint().await?;
-    let mut url = source.resolve(client).await?;
+    let client = link.client;
     let mut buffer = vec![0u8; 64 * 1024];
     for (offset, len) in chunk_ranges(meta.len(), 0, DEFAULT_CHUNK_SIZE) {
         let parked = Instant::now();
         control.checkpoint().await?;
         if parked.elapsed() >= URL_REFRESH_AFTER {
-            url = source.resolve(client).await?;
+            link.current.clear();
         }
-        let bytes = fetch_chunk(client, &url, offset, len, file_size, opts.rate.as_deref()).await?;
+        let bytes = loop {
+            let url = link.get().await?;
+            match fetch_chunk(client, url, offset, len, file_size, opts.rate.as_deref()).await {
+                Ok(bytes) => break bytes,
+                Err(error) => link.renew(error, control).await?,
+            }
+        };
         for segment in bytes.chunks(buffer.len()) {
             control.checkpoint().await?;
             let local = &mut buffer[..segment.len()];
             if reader.read_exact(local).await.is_err() || local != segment {
-                return Ok(Some(url));
+                return Ok(());
             }
         }
     }
@@ -132,7 +136,7 @@ async fn migrate_legacy(
     {
         tokio::fs::rename(&legacy, new_path).await?;
     }
-    Ok(Some(url))
+    Ok(())
 }
 
 /// 下载文件（支持暂停 / 恢复 / 取消 / 断点续传）
@@ -163,10 +167,15 @@ pub async fn download(
     .await
 }
 
+#[cfg(test)]
+type TestLinks = std::sync::Mutex<std::collections::VecDeque<String>>;
+
 pub(super) enum DownloadSource<'a> {
     Cloud(&'a FileObject),
     #[cfg(test)]
     Direct(&'a str),
+    #[cfg(test)]
+    Rotating(&'a TestLinks, &'a str),
 }
 
 impl DownloadSource<'_> {
@@ -175,7 +184,44 @@ impl DownloadSource<'_> {
             Self::Cloud(file) => client.get_download_url(&file.id).await,
             #[cfg(test)]
             Self::Direct(url) => Ok((*url).to_owned()),
+            #[cfg(test)]
+            Self::Rotating(links, _) => links
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| Error::Transfer("unexpected link request".into())),
         }
+    }
+}
+
+/// 旧前缀验证和所有下载轮次共用一个刷新预算，只有 Range GET 能消耗它。
+struct DownloadLink<'a> {
+    client: &'a TianyiClient,
+    source: &'a DownloadSource<'a>,
+    current: String,
+    renewed: bool,
+}
+
+impl DownloadLink<'_> {
+    async fn get(&mut self) -> Result<&str> {
+        if self.current.is_empty() {
+            self.current = self.source.resolve(self.client).await?;
+        }
+        Ok(&self.current)
+    }
+
+    async fn renew(&mut self, error: Error, control: &TransferControl) -> Result<()> {
+        if self.renewed || !matches!(error.http_status(), Some(401 | 403)) {
+            return Err(error);
+        }
+        control.checkpoint().await?;
+        let next = self.source.resolve(self.client).await?;
+        if next.is_empty() || next == self.current {
+            return Err(error);
+        }
+        self.renewed = true;
+        self.current = next;
+        control.checkpoint().await
     }
 }
 
@@ -204,31 +250,33 @@ pub(super) async fn download_impl(
     }
 
     let _lease = DestinationLock::acquire(dest_path).await?;
-    let mut cached_url = None;
-    match tokio::fs::symlink_metadata(&part_path).await {
+    let mut link = DownloadLink {
+        client,
+        source: &source,
+        current: String::new(),
+        renewed: false,
+    };
+    let missing = match tokio::fs::symlink_metadata(&part_path).await {
         Ok(meta) if !meta.is_file() => {
             return Err(Error::Transfer("下载临时路径不是普通文件".into()))
         }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if opts.resume {
-                cached_url = match migrate_legacy(
-                    client, &source, dest_path, &part_path, file_size, opts, control,
-                )
-                .await
-                {
-                    Ok(url) => url,
-                    Err(Error::Paused) => return Ok(DownloadOutcome::Paused),
-                    Err(Error::Canceled) => return Ok(DownloadOutcome::Canceled),
-                    Err(e) => return Err(e),
-                };
-            }
-        }
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
         Err(e) => return Err(e.into()),
+    };
+    if missing && opts.resume {
+        match migrate_legacy(&mut link, dest_path, &part_path, file_size, opts, control).await {
+            Ok(()) => {}
+            Err(Error::Paused) => return Ok(DownloadOutcome::Paused),
+            Err(Error::Canceled) => return Ok(DownloadOutcome::Canceled),
+            Err(e) => return Err(e),
+        }
     }
 
     let version = match &source {
         DownloadSource::Cloud(file) if !file.md5.is_empty() => file.md5.as_str(),
+        #[cfg(test)]
+        DownloadSource::Rotating(_, digest) => *digest,
         _ => "",
     };
     let mut prefix = Prefix::open(&part_path, opts.resume, file_size, version).await?;
@@ -237,20 +285,19 @@ pub(super) async fn download_impl(
         // 空文件和完整断点直接进入同一条校验与发布路径。
         while prefix.written() < file_size {
             control.checkpoint().await?;
-            let url = match cached_url.take() {
-                Some(url) => url,
-                None => source.resolve(client).await?,
-            };
-            DownloadRound {
+            let round = DownloadRound {
                 client,
-                url: &url,
+                url: link.get().await?,
                 file_size,
                 opts,
                 control,
                 progress: &progress,
+            };
+            // 正常轮次至少写入一个分片。被拒绝时整轮在途请求已释放，最多额外重开一次。
+            match round.run(&mut prefix).await {
+                Ok(()) => link.current.clear(),
+                Err(error) => link.renew(error, control).await?,
             }
-            .run(&mut prefix)
-            .await?;
         }
         control.checkpoint().await
     }
