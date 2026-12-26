@@ -410,46 +410,22 @@ pub(super) async fn fetch_chunk_once(
     file_size: u64,
     rate: Option<&RateLimiter>,
 ) -> Result<Vec<u8>> {
-    let end = offset.saturating_add(len); // 不含
-    let range = format!("bytes={}-{}", offset, end.saturating_sub(1));
+    let end = offset
+        .checked_add(len)
+        .filter(|&n| len > 0 && n <= file_size)
+        .ok_or_else(|| Error::Transfer("下载分片超出文件范围".into()))?;
+    let range = format!("bytes={offset}-{}", end - 1);
     let mut resp = client
         .http_client()
         .get(dl_url)
         .header(reqwest::header::RANGE, &range)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
         .await?;
-    let status = resp.status();
-    if status != reqwest::StatusCode::PARTIAL_CONTENT && status != reqwest::StatusCode::OK {
-        return Err(Error::HttpStatus {
-            status: status.as_u16(),
-            body: "download chunk".into(),
-        });
-    }
-    if status == reqwest::StatusCode::PARTIAL_CONTENT {
-        let headers = resp.headers();
-        // 保留兼容旧端点的无 Content-Range 206。存在该字段时必须唯一且与请求窗口一致。
-        if let Some(value) = headers.get(reqwest::header::CONTENT_RANGE) {
-            let (from, to, total) = value
-                .to_str()
-                .ok()
-                .and_then(parse_content_range)
-                .ok_or_else(|| Error::Transfer("无效的 Content-Range".into()))?;
-            if headers
-                .get_all(reqwest::header::CONTENT_RANGE)
-                .iter()
-                .count()
-                != 1
-                || from != offset
-                || to != end - 1
-                || total.is_some_and(|n| n != file_size)
-            {
-                return Err(Error::Transfer("Content-Range 与请求分片不符".into()));
-            }
-        }
-    }
+    validate_response(&resp, offset..end, file_size)?;
 
     // 200 可能是整个文件。逐块跳过前缀，窗口收满即停止，避免缓存整包。
-    let full = status == reqwest::StatusCode::OK;
+    let full = resp.status() == reqwest::StatusCode::OK;
     let mut skip = if full { offset } else { 0 };
     let size = usize::try_from(len).map_err(|_| Error::Transfer(format!("分片过大: {len}")))?;
     let mut buf = Vec::new();
@@ -463,7 +439,9 @@ pub(super) async fn fetch_chunk_once(
         skip -= discard;
         let data = &piece[discard as usize..];
         let remaining = size - buf.len();
-        if !full && data.len() > remaining {
+        if (!full && data.len() > remaining)
+            || data.len() as u64 > file_size - offset - buf.len() as u64
+        {
             return Err(Error::Transfer(format!("分片长度超过预期 {len}")));
         }
         buf.extend_from_slice(&data[..remaining.min(data.len())]);
@@ -478,6 +456,57 @@ pub(super) async fn fetch_chunk_once(
         )));
     }
     Ok(buf)
+}
+
+/// 服务端可以忽略 Range，但响应头必须与其声明的整包或分片语义一致。
+fn validate_response(
+    response: &reqwest::Response,
+    requested: std::ops::Range<u64>,
+    file_size: u64,
+) -> Result<()> {
+    use reqwest::header::{CONTENT_ENCODING, CONTENT_RANGE};
+    use reqwest::StatusCode;
+
+    let expected = match response.status() {
+        StatusCode::PARTIAL_CONTENT => requested,
+        StatusCode::OK => 0..file_size,
+        status => {
+            return Err(Error::HttpStatus {
+                status: status.as_u16(),
+                body: "download chunk".into(),
+            })
+        }
+    };
+    let headers = response.headers();
+    if headers
+        .get_all(CONTENT_ENCODING)
+        .iter()
+        .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err(Error::Transfer("下载正文不是原始字节".into()));
+    }
+    if response
+        .content_length()
+        .is_some_and(|size| size != expected.end - expected.start)
+    {
+        return Err(Error::Transfer("下载响应长度与文件范围不符".into()));
+    }
+    // 保留旧端点缺失此头的兼容路径。若存在，字段必须唯一且范围必须完整吻合。
+    if let Some(value) = headers.get(CONTENT_RANGE) {
+        let (from, to, total) = value
+            .to_str()
+            .ok()
+            .and_then(parse_content_range)
+            .ok_or_else(|| Error::Transfer("无效的 Content-Range".into()))?;
+        if headers.get_all(CONTENT_RANGE).iter().count() != 1
+            || from != expected.start
+            || to != expected.end - 1
+            || total.is_some_and(|n| n != file_size)
+        {
+            return Err(Error::Transfer("Content-Range 与请求分片不符".into()));
+        }
+    }
+    Ok(())
 }
 
 /// 解析 206 Content-Range 的闭区间。总长为 * 时保留未知，调用方按自身策略决定是否接受。

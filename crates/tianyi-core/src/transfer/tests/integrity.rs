@@ -1,5 +1,43 @@
 use super::*;
 
+#[tokio::test]
+async fn ignored_range_must_report_a_consistent_whole_file_length() {
+    let (url, server) = spawn_range_server(b"abcdef".to_vec(), true).await;
+    for expected_size in [5, 7] {
+        let result = fetch_chunk_once(&test_client(), &url, 2, 3, expected_size, None).await;
+        assert!(matches!(result, Err(crate::Error::Transfer(_))));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn invalid_windows_are_rejected_before_network_io() {
+    for (offset, len) in [(2, 0), (4, 3), (u64::MAX, 1)] {
+        let result = fetch_chunk_once(&test_client(), "invalid", offset, len, 6, None).await;
+        assert!(matches!(result, Err(crate::Error::Transfer(_))));
+    }
+}
+
+#[tokio::test]
+async fn compressed_or_misplaced_whole_responses_cannot_be_sliced_as_plain_bytes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for header in ["Content-Encoding: gzip", "Content-Range: bytes 1-5/6"] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0; 1024];
+            let _ = sock.read(&mut req).await.unwrap();
+            let body = format!("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n{header}\r\n\r\nabcdef");
+            sock.write_all(body.as_bytes()).await.unwrap();
+        });
+        let result = fetch_chunk_once(&test_client(), &url, 2, 3, 6, None).await;
+        server.await.unwrap();
+        assert!(matches!(result, Err(crate::Error::Transfer(_))));
+    }
+}
+
 /// 单路上传的进度回调位于两个分片之间，确定性地改变第二片的来源。
 async fn assert_rewritten_tail_is_rejected(replacement: &'static [u8]) {
     let (client, calls, server) = mock_upload_client(false).await;
