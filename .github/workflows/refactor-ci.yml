@@ -56,7 +56,7 @@ jobs:
         with:
           key: refactor-focused
       - name: Core, native mount and headless CLI
-        run: cargo test --workspace --exclude tianyi-gui --no-default-features --features tianyi-app/cli,tianyi-mount/fuse --locked
+        run: cargo test --workspace --exclude tianyi-gui --no-default-features --features tianyi-app/cli,tianyi-mount/fuse --locked --no-fail-fast
       - name: Headless Clippy
         if: "!cancelled()"
         run: cargo clippy --workspace --exclude tianyi-gui --no-default-features --features tianyi-app/cli,tianyi-mount/fuse --all-targets --locked -- -D warnings
@@ -85,7 +85,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libgl-dev libegl-dev libx11-dev libxcursor-dev libxrandr-dev \
-            libxi-dev libxinerama-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev pkg-config
+            libxi-dev libxinerama-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev pkg-config fuse3
       - uses: dtolnay/rust-toolchain@stable
         if: matrix.suite != 'msrv'
         with:
@@ -112,7 +112,7 @@ jobs:
           if test -c /dev/fuse && test -r /dev/fuse && test -w /dev/fuse && command -v fusermount3; then
             TIANYI_FUSE_KERNEL_TEST=1 timeout 120s cargo test --locked -p tianyi-mount --lib \
               fs::tests::read_only_touches_the_requested_slice -- --exact --nocapture | tee "$RUNNER_TEMP/kernel-test.txt"
-            grep -Fx TIANYI_FUSE_KERNEL_OK "$RUNNER_TEMP/kernel-test.txt"
+            grep -F TIANYI_FUSE_KERNEL_OK "$RUNNER_TEMP/kernel-test.txt"
           else
             echo "::notice::Kernel mount unverified (no usable /dev/fuse or fusermount3)"
           fi

@@ -377,7 +377,13 @@ fn simultaneous_no_wait_uploads_have_distinct_persistent_ids() {
                     barrier.wait();
                     let out =
                         sandbox.run(&["-c", "--json", "upload", "--no-wait", "--to", "/", path]);
-                    assert_eq!(code(&out), 0, "stderr={}", stderr_of(&out));
+                    assert_eq!(
+                        code(&out),
+                        0,
+                        "offline queue: stdout={} stderr={}",
+                        stdout_of(&out),
+                        stderr_of(&out)
+                    );
                     let v = json_of(&out);
                     let row = &v["data"]["items"][0];
                     assert_eq!(row["queued_only"], true);
