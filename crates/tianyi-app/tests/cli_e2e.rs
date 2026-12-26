@@ -324,9 +324,12 @@ fn explicit_config_dir_is_created_and_used() {
     );
     assert!(custom.join("config.json").exists(), "配置必须落在指定目录");
 
-    // 反证：不带 --config-dir、只设 XDG_CONFIG_HOME / APPDATA 时，Windows 上仍然会
-    // 读到真实配置目录——所以沙箱一律靠 --config-dir，而不是靠环境变量。
+    // Linux 通过 XDG_CONFIG_HOME 覆盖默认目录。Windows 和 macOS 的系统目录
+    // 无法可靠地用环境变量改向，须显式使用第二个沙箱目录。
+    #[cfg(target_os = "linux")]
     let out = sb.run_raw(&["-c", "--json", "status"]);
+    #[cfg(not(target_os = "linux"))]
+    let out = sb.run(&["-c", "--json", "status"]);
     assert_eq!(code(&out), 0);
     let v = json_of(&out);
     let reported = v["data"]["config_dir"].as_str().unwrap_or_default();
@@ -334,6 +337,8 @@ fn explicit_config_dir_is_created_and_used() {
         !reported.is_empty(),
         "无论走哪条路径，都必须报出一个明确的配置目录"
     );
+    assert_eq!(Path::new(reported), sb.config_dir());
+    assert_ne!(Path::new(reported), custom);
 }
 
 #[test]
@@ -359,4 +364,50 @@ fn ndjson_mode_pairs_each_request_with_one_response() {
         assert_eq!(v["id"], serde_json::json!(want_id));
         assert_eq!(v["success"], serde_json::json!(true));
     }
+}
+
+#[test]
+fn simultaneous_no_wait_uploads_have_distinct_persistent_ids() {
+    let sandbox = Sandbox::new("queue");
+    let source = sandbox.root.join("local-file.txt");
+    std::fs::write(&source, b"offline").unwrap();
+    let path = source.to_str().unwrap();
+    let barrier = std::sync::Barrier::new(4);
+    let mut ids = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let out =
+                        sandbox.run(&["-c", "--json", "upload", "--no-wait", "--to", "/", path]);
+                    assert_eq!(code(&out), 0, "stderr={}", stderr_of(&out));
+                    let v = json_of(&out);
+                    let row = &v["data"]["items"][0];
+                    assert_eq!(row["queued_only"], true);
+                    assert_eq!(row["size"], 7);
+                    assert_eq!(row["status"], "pending");
+                    row["task_id"].as_u64().unwrap()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 4);
+    let out = sandbox.run(&["-c", "--json", "tasks"]);
+    assert_eq!(code(&out), 0);
+    let value = json_of(&out);
+    assert_eq!(value["data"]["counts"]["active"], 4);
+    let mut saved: Vec<_> = value["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_u64().unwrap())
+        .collect();
+    saved.sort_unstable();
+    assert_eq!(saved, ids);
 }
