@@ -153,37 +153,25 @@ impl Controller {
                     c.notice("info", tf(message, &[("count", &count)]));
                 }
             });
+            // 按批次在当前阻塞线程依次统计，避免为每个目录再排一个阻塞作业。
+            let current = || {
+                !this.shutting_down.load(Ordering::SeqCst) && this.login.current() == scope.login
+            };
             for (index, path) in folders {
-                if this.shutting_down.load(Ordering::SeqCst) || this.login.current() != scope.login
-                {
+                let Some(size) = tianyi_core::cloudpath::dir_size_while(&path, current) else {
+                    break;
+                };
+                if !current() {
                     break;
                 }
-                this.spawn_dir_size(ids[index], path);
+                this.tasks.update(ids[index], |task| {
+                    if task.direction == TaskDirection::Upload && task.local_path == path {
+                        task.file_size = size;
+                    }
+                });
+                this.dirty.store(true, Ordering::SeqCst);
             }
         })
-    }
-
-    /// 目录大小统计：扔进 tokio 的 blocking 线程池，算完回填并置脏
-    ///
-    /// 用 `tokio::task::spawn_blocking` 而不起裸线程：复用 runtime 的阻塞线程池，
-    /// 进程退出时能被统一回收，也不会因为连续拖入几十个目录就炸出几十个线程。
-    fn spawn_dir_size(self: &Arc<Self>, task_id: u64, path: PathBuf) {
-        let this = Arc::clone(self);
-        self.backend.spawn(async move {
-            match tokio::task::spawn_blocking(move || dir_size(&path)).await {
-                Ok(size) => this.set_task_size(task_id, size),
-                Err(e) => log::warn!("目录大小统计失败（任务 {task_id}）：{e}"),
-            }
-        });
-    }
-
-    /// 只更新任务大小
-    ///
-    /// 直接复用 `TaskManager::update`（已有 API，自带落盘），既不新增 `task.rs` 的
-    /// 接口，也不需要维护"大小覆盖层"——任务表仍然是唯一事实来源。
-    fn set_task_size(&self, task_id: u64, size: u64) {
-        self.tasks.update(task_id, |t| t.file_size = size);
-        self.dirty.store(true, Ordering::SeqCst);
     }
 
     pub(super) fn handle_files_dropped(self: &Arc<Self>, paths: Vec<PathBuf>) {
@@ -901,7 +889,7 @@ fn update_rows(
     replace(slint::ModelRc::new(slint::VecModel::from(entries)));
 }
 
-// 目录大小统计已下沉到 tianyi-core：GUI 拖入目录与 CLI 上传目录必须报同一个数字。
+#[cfg(test)]
 pub(super) use tianyi_core::cloudpath::dir_size;
 
 /// 路径去重键：完全不做文件系统访问的规整字符串

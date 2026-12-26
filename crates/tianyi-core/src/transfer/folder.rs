@@ -108,7 +108,7 @@ async fn upload_tree(
 
 /// 递归列出本地文件夹下的所有文件路径（用于拖入上传批量注册任务）
 pub fn collect_local_files(root: &Path, out: &mut Vec<std::path::PathBuf>) {
-    crate::cloudpath::visit_local_files(root, |path, _| out.push(path));
+    crate::cloudpath::visit_local_files(root, || true, |path, _| out.push(path));
 }
 
 #[cfg(test)]

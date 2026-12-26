@@ -191,20 +191,37 @@ pub fn local_child(dir: &Path, name: &str) -> PathBuf {
 ///
 /// GUI 拖入目录时要先算出任务大小，CLI 上传目录也要报总量；两边必须给出一致的数字。
 pub fn dir_size(root: &Path) -> u64 {
+    dir_size_while(root, || true).unwrap_or_default()
+}
+
+/// 在目录项之间检查是否仍需统计。放弃时不把部分结果当成完整大小。
+pub fn dir_size_while(root: &Path, keep_going: impl FnMut() -> bool) -> Option<u64> {
     let mut total = 0u64;
-    visit_local_files(root, |_, size| total = total.saturating_add(size));
-    total
+    let complete = visit_local_files(root, keep_going, |_, size| {
+        total = total.saturating_add(size);
+    });
+    complete.then_some(total)
 }
 
 /// 预估大小与收集文件共用遍历顺序。显式选中的根目录可以是链接，子目录链接
 /// 不隐式跨出所选树或回到祖先。普通文件链接保留原名并按目标内容计数。
 /// 这里只做尽力预估；真实上传遇到不可读路径或不支持的类型必须返回错误。
-pub(crate) fn visit_local_files(root: &Path, mut visit: impl FnMut(PathBuf, u64)) {
+pub(crate) fn visit_local_files(
+    root: &Path,
+    mut keep_going: impl FnMut() -> bool,
+    mut visit: impl FnMut(PathBuf, u64),
+) -> bool {
+    if !keep_going() {
+        return false;
+    }
     let Ok(entries) = std::fs::read_dir(root) else {
-        return;
+        return true;
     };
     let mut stack = vec![entries];
     while let Some(entries) = stack.last_mut() {
+        if !keep_going() {
+            return false;
+        }
         let Some(entry) = entries.next() else {
             stack.pop();
             continue;
@@ -226,6 +243,7 @@ pub(crate) fn visit_local_files(root: &Path, mut visit: impl FnMut(PathBuf, u64)
             }
         }
     }
+    true
 }
 
 #[cfg(test)]
@@ -319,6 +337,15 @@ mod tests {
         std::fs::write(root.join("a.bin"), vec![0u8; 10]).expect("write");
         std::fs::write(root.join("sub/b.bin"), vec![0u8; 5]).expect("write");
         assert_eq!(dir_size(&root), 15);
+        assert_eq!(dir_size_while(&root, || false), None);
+        let mut checks = 0;
+        let partial = dir_size_while(&root, || {
+            checks += 1;
+            checks < 3
+        });
+        assert_eq!(partial, None);
+        assert_eq!(checks, 3);
+        assert_eq!(dir_size_while(&root, || true), Some(15));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
