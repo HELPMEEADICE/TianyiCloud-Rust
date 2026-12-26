@@ -16,6 +16,8 @@ fn with_window(test: impl FnOnce(&MainWindow, &Arc<Controller>)) {
     ui.hide().unwrap();
     drop(ui);
     drop(c);
+    // 注销后的配置事务在阻塞池中完成，释放沙箱前必须等它结束。
+    drop(runtime);
     std::fs::remove_dir_all(root).unwrap();
 }
 

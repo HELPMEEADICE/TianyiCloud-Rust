@@ -1876,7 +1876,8 @@ mod space_tests {
         drop(permits);
         drop(ui);
         drop(c);
-        let _ = std::fs::remove_dir_all(root);
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
