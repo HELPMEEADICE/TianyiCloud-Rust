@@ -9,27 +9,26 @@
 //! 实现用 tokio 的信号监听 + watch 广播，而不是自己装信号处理器：跨平台（Unix SIGINT /
 //! Windows Ctrl+C）由 tokio 统一处理，也避免了在非 Unix 平台上手写 unsafe 代码。
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tianyi_core::task::TransferControl;
 use tokio::sync::watch;
 
 /// 中断枢纽
 pub struct InterruptHub {
-    /// 收到的中断次数（1 = 请求暂停，>=2 = 取消）
-    hits: AtomicU8,
+    listening: AtomicBool,
     /// 当前正在跑的传输控制句柄
     control: Mutex<Option<TransferControl>>,
-    /// 中断广播（true = 至少收到过一次中断）
-    tx: watch::Sender<bool>,
+    /// 锁内更新中断次数并广播，避免订阅时丢失信号。1 暂停，2 及以上取消。
+    tx: watch::Sender<u8>,
 }
 
 impl InterruptHub {
     /// 新建（不启动监听）
     pub fn new() -> Arc<Self> {
-        let (tx, _rx) = watch::channel(false);
+        let (tx, _rx) = watch::channel(0);
         Arc::new(InterruptHub {
-            hits: AtomicU8::new(0),
+            listening: AtomicBool::new(false),
             control: Mutex::new(None),
             tx,
         })
@@ -37,15 +36,21 @@ impl InterruptHub {
 
     /// 在当前 runtime 上启动信号监听
     ///
-    /// 必须在 tokio runtime 里调用；重复调用是幂等的（只是多一个没有副作用的监听）。
+    /// 必须在 tokio runtime 里调用；重复调用是幂等的。
     pub fn install(self: &Arc<Self>) {
-        let hub = Arc::clone(self);
+        if self.listening.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hub = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
                 if tokio::signal::ctrl_c().await.is_err() {
                     // 平台不支持信号（极少数嵌入式环境）：直接退出监听，命令照常执行
                     return;
                 }
+                let Some(hub) = hub.upgrade() else {
+                    return;
+                };
                 hub.on_interrupt();
             }
         });
@@ -53,8 +58,12 @@ impl InterruptHub {
 
     /// 处理一次中断
     pub fn on_interrupt(&self) {
-        let n = self.hits.fetch_add(1, Ordering::SeqCst) + 1;
-        let control = self.control.lock().ok().and_then(|g| g.clone());
+        let (n, control) = {
+            let slot = self.control.lock().unwrap_or_else(|e| e.into_inner());
+            let n = self.hits().saturating_add(1);
+            self.tx.send_replace(n);
+            (n, slot.clone())
+        };
         match (n, control) {
             (1, Some(ctl)) => {
                 // 第一次：请求暂停，保住断点（下载的 .part 仍是合法前缀）
@@ -69,38 +78,42 @@ impl InterruptHub {
             (1, None) => eprintln!("已中断（再按一次 Ctrl+C 强制退出）"),
             (_, None) => {}
         }
-        let _ = self.tx.send(true);
     }
 
     /// 挂上当前传输的控制句柄
     pub fn attach(&self, ctl: &TransferControl) {
-        if let Ok(mut slot) = self.control.lock() {
+        {
+            let mut slot = self.control.lock().unwrap_or_else(|e| e.into_inner());
             *slot = Some(ctl.clone());
+            // 用户可能在解析目录或登记任务时已经发出中断。
+            match self.hits() {
+                0 => {}
+                1 => {
+                    ctl.pause();
+                }
+                _ => {
+                    ctl.cancel();
+                }
+            }
         }
     }
 
     /// 摘掉控制句柄并清零计数（下一条命令重新从「第一次」算起）
     pub fn detach(&self) {
-        if let Ok(mut slot) = self.control.lock() {
-            *slot = None;
-        }
-        self.hits.store(0, Ordering::SeqCst);
-        let _ = self.tx.send(false);
+        let mut slot = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+        self.tx.send_replace(0);
     }
 
     /// 已经收到的中断次数
     pub fn hits(&self) -> u8 {
-        self.hits.load(Ordering::SeqCst)
+        *self.tx.borrow()
     }
 
     /// 等一次中断（已经中断过则立即返回）
     pub async fn interrupted_signal(&self) {
         let mut rx = self.tx.subscribe();
-        if *rx.borrow() {
-            return;
-        }
-        // changed() 依据版本号，因此「刚订阅就中断」也不会丢
-        let _ = rx.changed().await;
+        let _ = rx.wait_for(|hits| *hits > 0).await;
     }
 }
 
@@ -159,5 +172,27 @@ mod tests {
         )
         .await
         .expect("已中断应立即返回");
+    }
+
+    #[tokio::test]
+    async fn signal_before_subscribe_is_observed_until_detach() {
+        let hub = InterruptHub::new();
+        hub.on_interrupt();
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            hub.interrupted_signal(),
+        )
+        .await
+        .expect("未开始监听时的中断也必须保留");
+        let control = TransferControl::new();
+        hub.attach(&control);
+        assert_eq!(control.state(), tianyi_core::task::ControlState::Paused);
+        for _ in 0..300 {
+            hub.on_interrupt();
+        }
+        assert_eq!(hub.hits(), u8::MAX);
+        assert!(control.is_canceled());
+        hub.detach();
+        assert_eq!(hub.hits(), 0);
     }
 }
