@@ -446,6 +446,58 @@ async fn test_upload_end_to_end_mock() {
 const MIB: u64 = 1024 * 1024;
 const KIB_U: u64 = 1024;
 
+#[test]
+fn concurrency_respects_count_and_payload_limits_even_for_extreme_options() {
+    assert_eq!(parallel_chunks(0, DEFAULT_CHUNK_SIZE), 1);
+    assert_eq!(parallel_chunks(4, DEFAULT_CHUNK_SIZE), 4);
+    assert_eq!(parallel_chunks(8, 20 * MIB), 8);
+    assert_eq!(parallel_chunks(u32::MAX, 1), 8);
+    assert_eq!(parallel_chunks(u32::MAX, 50 * MIB), 5);
+    assert_eq!(parallel_chunks(u32::MAX, u64::MAX), 1);
+    assert_eq!(chunk_size_or_default(0), DEFAULT_CHUNK_SIZE);
+}
+
+#[tokio::test]
+async fn excessive_upload_parts_are_rejected_before_reading_or_initialization() {
+    struct Unreadable;
+
+    impl UploadSource for Unreadable {
+        type Reader = &'static [u8];
+
+        fn name(&self) -> &str {
+            "oversized"
+        }
+
+        async fn size(&self) -> crate::Result<u64> {
+            Ok(BODY_BUDGET + 1)
+        }
+
+        async fn open_at(&self, _: u64) -> crate::Result<Self::Reader> {
+            panic!("invalid plan must not open the source")
+        }
+    }
+
+    let (client, calls, server) = mock_upload_client(false).await;
+    for part_size in [1, i64::MAX] {
+        let opts = UploadOptions {
+            part_size,
+            ..Default::default()
+        };
+        let result = upload_source(
+            &client,
+            "0",
+            &Unreadable,
+            &opts,
+            Arc::new(|_| panic!("unexpected progress")),
+            &TransferControl::new(),
+        )
+        .await;
+        assert!(matches!(result, Err(crate::Error::Transfer(_))));
+    }
+    server.abort();
+    assert_eq!(calls.inits.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn ignored_range_returns_without_waiting_for_tail() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

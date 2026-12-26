@@ -26,16 +26,30 @@ pub use protocol::{
 pub use source::{MemoryUpload, UploadSource};
 pub use upload::{upload, upload_source, UploadOptions, UploadOutcome};
 
+/// 每次传输的分片正文预算，不含 HTTP、文件系统和摘要表的额外空间。
+/// 超大文件的协议上传分片可能单独超过预算，此时只允许一片在途。
+const BODY_BUDGET: u64 = 256 * 1024 * 1024;
+
+fn parallel_chunks(requested: u32, chunk_bytes: u64) -> usize {
+    // GUI 最多允许 8 路。配置文件和公开入口也必须有上界，避免一次填满所有 future。
+    let by_size = (BODY_BUDGET / chunk_bytes.max(1)).max(1);
+    by_size.min(u64::from(requested.clamp(1, 8))) as usize
+}
+
+fn chunk_size_or_default(size: u64) -> u64 {
+    if size == 0 {
+        DEFAULT_CHUNK_SIZE
+    } else {
+        size
+    }
+}
+
 fn chunk_ranges(
     file_size: u64,
     mut offset: u64,
     chunk_size: u64,
 ) -> impl Iterator<Item = (u64, u64)> {
-    let chunk_size = if chunk_size == 0 {
-        DEFAULT_CHUNK_SIZE
-    } else {
-        chunk_size
-    };
+    let chunk_size = chunk_size_or_default(chunk_size);
     std::iter::from_fn(move || {
         if offset >= file_size {
             return None;

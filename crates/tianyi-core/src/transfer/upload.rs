@@ -23,6 +23,7 @@ pub struct UploadOptions {
     pub overwrite: bool,
     pub rapid_upload: bool,
     pub thread_count: u32,
+    /// 非正值按协议自动选片。显式大小也须满足分片数和单片内存约束。
     pub part_size: i64,
     pub generate_torrent: bool,
     /// 上传限速桶（`None` = 不限速，零额外开销）
@@ -177,14 +178,20 @@ impl<'a, S: UploadSource + ?Sized> UploadPlan<'a, S> {
         let size = source.size().await?;
         let signed_size =
             i64::try_from(size).map_err(|_| Error::Transfer("上传文件过大".into()))?;
+        let automatic = crypto::part_size(signed_size) as u64;
         let part_size = if opts.part_size > 0 {
             opts.part_size as u64
         } else {
-            crypto::part_size(signed_size) as u64
+            automatic
         };
+        // 与 crypto::part_size 采用的最大分片数一致。先验证，避免异常选项撑爆摘要表。
+        let count = size.div_ceil(part_size).max(1);
+        if count > 1999 || part_size.min(size) > automatic.max(super::BODY_BUDGET) {
+            return Err(Error::Transfer("上传分片数量或大小超出限制".into()));
+        }
         let torrent = opts.generate_torrent && source.local_path().is_some();
         let hashes = compute_md5s(source, size, part_size, torrent, control).await?;
-        if size.div_ceil(part_size).max(1) != hashes.parts.len() as u64 {
+        if count != hashes.parts.len() as u64 {
             return Err(Error::Transfer("上传数据长度与分片数量不符".into()));
         }
         Ok(Self {
@@ -208,7 +215,7 @@ impl<'a, S: UploadSource + ?Sized> UploadPlan<'a, S> {
             .map(|index| {
                 self.upload_part(client, upload_file_id, index, opts.rate.as_deref(), control)
             })
-            .buffer_unordered(opts.thread_count.max(1) as usize);
+            .buffer_unordered(super::parallel_chunks(opts.thread_count, self.part_size));
         let mut uploaded = 0;
         while let Some(result) = parts.next().await {
             uploaded += result?;

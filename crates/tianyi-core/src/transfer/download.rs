@@ -1,7 +1,7 @@
 //! 定长 Range 读取和按序写盘，保留暂停恢复时的文件前缀。
 
 mod destination;
-use super::{chunk_ranges, ProgressCallback};
+use super::{chunk_ranges, chunk_size_or_default, ProgressCallback, BODY_BUDGET};
 use crate::client::TianyiClient;
 use crate::error::{Error, Result};
 use crate::models::FileObject;
@@ -32,7 +32,7 @@ pub struct DownloadOptions {
     pub thread_count: u32,
     pub resume: bool,
     /// 分片大小（字节）。每个分片整体读入内存后再按序写入 `.part`，
-    /// 决定暂停的响应粒度（默认 [`DEFAULT_CHUNK_SIZE`]，即 4 MiB）
+    /// 决定暂停的响应粒度（默认 [`DEFAULT_CHUNK_SIZE`]，即 4 MiB，上限 256 MiB）。
     pub chunk_size: u64,
     /// 下载限速桶（`None` = 不限速，零额外开销）
     ///
@@ -325,7 +325,8 @@ impl DownloadRound<'_> {
     async fn run(&self, part_file: &mut tokio::fs::File, start: u64) -> Result<(RoundEnd, u64)> {
         part_file.seek(SeekFrom::Start(start)).await?;
         let mut written = start;
-        let chunks = chunk_ranges(self.file_size, start, self.opts.chunk_size);
+        let chunk_size = chunk_size_or_default(self.opts.chunk_size).min(BODY_BUDGET);
+        let chunks = chunk_ranges(self.file_size, start, chunk_size);
         let mut stream = futures::stream::iter(chunks)
             .map(|(offset, len)| {
                 fetch_chunk(
@@ -337,7 +338,7 @@ impl DownloadRound<'_> {
                     self.opts.rate.as_deref(),
                 )
             })
-            .buffered(self.opts.thread_count.max(1) as usize);
+            .buffered(super::parallel_chunks(self.opts.thread_count, chunk_size));
 
         while let Some(chunk) = stream.next().await {
             let buf = chunk?;
