@@ -25,7 +25,7 @@ use tianyi_core::cloudpath::{local_child, CloudPath};
 use tianyi_core::file;
 use tianyi_core::job::{self, JobOutcome, JobRequest};
 use tianyi_core::models::FileObject;
-use tianyi_core::task::{TaskDirection, TaskStatus, TransferControl};
+use tianyi_core::task::{Task, TaskDirection, TaskStatus, TransferControl};
 use tianyi_core::transfer::ProgressCallback;
 
 /// 进度刷新间隔
@@ -53,7 +53,7 @@ pub async fn upload(r: &mut Runner, args: UploadArgs) -> CliResult<Output> {
 
     let mut items: Vec<Value> = Vec::new();
     for src in sources {
-        let meta = std::fs::metadata(&src).map_err(|e| {
+        let meta = tokio::fs::metadata(&src).await.map_err(|e| {
             CliError::new(
                 ErrorCode::NotFound,
                 format!("本地路径不存在或不可读：{}（{e}）", src.display()),
@@ -66,7 +66,10 @@ pub async fn upload(r: &mut Runner, args: UploadArgs) -> CliResult<Output> {
             )));
         }
         let size = if meta.is_dir() {
-            tianyi_core::cloudpath::dir_size(&src)
+            let path = src.clone();
+            tokio::task::spawn_blocking(move || tianyi_core::cloudpath::dir_size(&path))
+                .await
+                .map_err(|_| CliError::new(ErrorCode::Internal, "统计上传目录的工作线程异常退出"))?
         } else {
             meta.len()
         };
@@ -79,7 +82,8 @@ pub async fn upload(r: &mut Runner, args: UploadArgs) -> CliResult<Output> {
             size,
             src.clone(),
             &folder_id,
-        );
+        )
+        .await?;
         if args.no_wait {
             items.push(json!({
                 "task_id": task_id,
@@ -163,7 +167,8 @@ pub async fn download(r: &mut Runner, args: DownloadArgs) -> CliResult<Output> {
                 size,
                 local.clone(),
                 &file_obj.id,
-            );
+            )
+            .await?;
             let req = JobRequest::download(&file_obj.id, &file_obj.name, size, local.clone());
             if args.no_wait {
                 items.push(json!({
@@ -237,7 +242,8 @@ pub async fn download(r: &mut Runner, args: DownloadArgs) -> CliResult<Output> {
         size,
         local.clone(),
         &obj.id,
-    );
+    )
+    .await?;
     let req = JobRequest::download(&obj.id, &obj.name, size, local.clone());
     let queued = args.no_wait;
     let outcome = if queued {
@@ -330,36 +336,26 @@ async fn walk_remote(r: &mut Runner, root: &CloudPath) -> CliResult<Vec<(String,
 }
 
 /// 登记一条任务
-fn add_task(
+async fn add_task(
     r: &Runner,
     direction: TaskDirection,
     name: &str,
     size: u64,
     local: PathBuf,
     remote_id: &str,
-) -> u64 {
-    let id = r.tasks.next_id();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    r.tasks.add(tianyi_core::task::Task {
-        id,
+) -> CliResult<u64> {
+    let task = Task::pending(
         direction,
-        file_name: name.to_string(),
-        file_size: size,
-        local_path: local,
-        remote_folder_id: remote_id.to_string(),
-        status: TaskStatus::Pending,
-        progress: 0.0,
-        bytes_done: 0,
-        speed: 0,
-        last_done: 0,
-        last_speed_time: 0,
-        error: None,
-        created_at: now,
-    });
-    id
+        name.to_owned(),
+        size,
+        local,
+        remote_id.to_owned(),
+    );
+    let tasks = Arc::clone(&r.tasks);
+    tokio::task::spawn_blocking(move || tasks.enqueue(task))
+        .await
+        .map_err(|_| CliError::new(ErrorCode::Internal, "登记任务的工作线程异常退出"))?
+        .map_err(Into::into)
 }
 
 fn outcome_status(outcome: &JobOutcome) -> &'static str {
@@ -584,15 +580,7 @@ async fn task_resume(r: &mut Runner, id: u64, no_wait: bool) -> CliResult<Output
             format!("任务 {id} 已重新排队（Pending）；不带 --no-wait 的 task resume {id} 才会真的传输\n"),
         ));
     }
-    let req = match t.direction {
-        TaskDirection::Download => JobRequest::download(
-            &t.remote_folder_id,
-            &t.file_name,
-            t.file_size,
-            t.local_path.clone(),
-        ),
-        TaskDirection::Upload => JobRequest::upload(&t.remote_folder_id, t.local_path.clone()),
-    };
+    let req = JobRequest::from(&t);
     let total = t.file_size;
     let outcome = run_job(r, req, id, total).await?;
     let after = get_task(r, id)?;
