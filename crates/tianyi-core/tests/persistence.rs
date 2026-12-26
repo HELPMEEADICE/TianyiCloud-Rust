@@ -445,3 +445,95 @@ fn a_stale_removal_cannot_delete_an_identical_replacement_with_a_reused_id() {
     assert!(stale.get(id).is_some());
     assert!(TaskManager::new(Some(path)).get(id).is_some());
 }
+
+#[test]
+fn a_live_lease_distinguishes_running_from_interrupted_tasks() {
+    let tmp = TempDir::new("lease");
+    let path = tmp.path().join("tasks.json");
+    let owner = TaskManager::new(Some(path.clone()));
+    let id = owner.enqueue(task(0, "live")).unwrap();
+    let lease = owner.try_start(id).unwrap();
+    assert!(owner.is_running_here(id));
+    assert!(owner.try_start(id).is_err());
+
+    let peer = TaskManager::new(Some(path.clone()));
+    assert!(!peer.is_running_here(id));
+    assert_eq!(peer.get(id).unwrap().status, TaskStatus::Running);
+    assert!(peer.try_start(id).is_err());
+    assert!(!peer.transition(id, TaskStatus::Canceled));
+    peer.remove(id);
+    assert_eq!(peer.get(id).unwrap().status, TaskStatus::Running);
+    assert!(owner.transition(id, TaskStatus::Paused));
+    assert!(!owner.requeue(id));
+    let paused = TaskManager::new(Some(path.clone()));
+    assert!(!paused.requeue(id));
+    assert!(owner.transition(id, TaskStatus::Running));
+
+    // 模拟工作进程退出。未收尾的 Running 在租约释放后才能被恢复。
+    drop(lease);
+    assert!(!owner.is_running_here(id));
+    let restarted = TaskManager::new(Some(path));
+    assert_eq!(restarted.get(id).unwrap().status, TaskStatus::Paused);
+    assert!(restarted.requeue(id));
+    let _next = restarted.try_start(id).unwrap();
+}
+
+#[test]
+fn a_stale_pending_view_cannot_claim_a_new_attempt() {
+    let tmp = TempDir::new("lease-version");
+    let path = tmp.path().join("tasks.json");
+    let owner = TaskManager::new(Some(path.clone()));
+    let id = owner.enqueue(task(0, "revision")).unwrap();
+    let stale = TaskManager::new(Some(path));
+    let run = owner.try_start(id).unwrap();
+    assert!(owner.transition(id, TaskStatus::Paused));
+    drop(run);
+    assert!(owner.requeue(id));
+    assert_eq!(stale.get(id).unwrap().status, TaskStatus::Pending);
+    assert!(stale.try_start(id).is_err());
+    let _next = owner.try_start(id).unwrap();
+}
+
+#[test]
+fn requeue_preserves_resume_progress_and_resets_terminal_attempts() {
+    let tasks = TaskManager::new(None);
+    let id = tasks.enqueue(task(0, "memory")).unwrap();
+    let run = tasks.try_start(id).unwrap();
+    assert!(tasks.is_running_here(id));
+    assert!(tasks.try_start(id).is_err());
+    tasks.set_progress(id, 321, 2_048, 1_000);
+    assert!(tasks.transition(id, TaskStatus::Paused));
+    drop(run);
+    assert!(tasks.requeue(id));
+    assert_eq!(tasks.get(id).unwrap().bytes_done, 321);
+    let retry = tasks.try_start(id).unwrap();
+    assert!(tasks.transition(id, TaskStatus::Failed));
+    tasks.update(id, |row| row.error = Some("offline".into()));
+    drop(retry);
+    assert!(tasks.requeue(id));
+    let row = tasks.get(id).unwrap();
+    assert_eq!(row.status, TaskStatus::Pending);
+    assert_eq!(row.bytes_done, 0);
+    assert_eq!(row.progress, 0.0);
+    assert_eq!(row.last_done, 0);
+    assert_eq!(row.last_speed_time, 0);
+    assert!(row.error.is_none());
+    assert!(!tasks.requeue(id));
+}
+
+#[test]
+fn admission_requires_a_successful_write_and_releases_failed_claims() {
+    let tmp = TempDir::new("lease-failure");
+    let path = tmp.path().join("tasks.json");
+    let backup = tmp.path().join("backup");
+    let tasks = TaskManager::new(Some(path.clone()));
+    let id = tasks.enqueue(task(0, "failure")).unwrap();
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(tasks.try_start(id).is_err());
+    assert!(!tasks.is_running_here(id));
+    assert_eq!(tasks.get(id).unwrap().status, TaskStatus::Pending);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(backup, &path).unwrap();
+    let _run = tasks.try_start(id).unwrap();
+}

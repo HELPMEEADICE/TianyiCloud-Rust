@@ -1,14 +1,19 @@
 //! 任务表持久化。进程内先锁 writer 再锁磁盘；内存锁只覆盖取快照和合并，不跨磁盘 I/O。
 
-use super::Task;
+mod lease;
+
+pub use lease::TaskLease;
+
+use super::{Dispatch, Task};
 use crate::error::{Error, Result};
+use crate::flock::FileLock;
 use crate::fsutil::{corrupt_path, sibling_path, write_atomic};
 use crate::lock_or_recover;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 const LOCK_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
@@ -143,6 +148,7 @@ pub(super) struct TableStore {
     next_id: Mutex<u64>,
     path: Option<PathBuf>,
     writer: Mutex<()>,
+    active: Mutex<HashSet<u64>>,
     pub(super) writes: AtomicU64,
 }
 
@@ -179,6 +185,7 @@ impl TableStore {
             next_id: Mutex::new(next),
             path,
             writer: Mutex::new(()),
+            active: Mutex::new(HashSet::new()),
             writes: AtomicU64::new(0),
         }
     }
@@ -211,10 +218,35 @@ impl TableStore {
         }
     }
 
-    /// 在同一临界区读取最新 ID、分配新任务、原子替换整表。失败的入队不会出现在内存里。
-    pub(super) fn commit(&self, additions: Vec<Task>) -> Result<Vec<u64>> {
-        let _serial = lock_or_recover(&self.writer);
-        let _guard = self
+    pub(super) fn is_running_here(&self, id: u64) -> bool {
+        lock_or_recover(&self.active).contains(&id)
+    }
+
+    pub(super) fn running_elsewhere(&self, id: u64) -> bool {
+        TaskLease::held_elsewhere(self, id)
+    }
+
+    pub(super) fn try_start(self: &Arc<Self>, id: u64) -> Result<TaskLease> {
+        let transaction = self.transaction()?;
+        let lease = TaskLease::acquire(self, id)?;
+        let result = self.commit_locked(Vec::new(), Some((id, Dispatch::Start)));
+        drop(transaction);
+        result?;
+        Ok(lease)
+    }
+
+    pub(super) fn requeue(&self, id: u64) -> Result<()> {
+        let _transaction = self.transaction()?;
+        if self.is_running_here(id) || self.running_elsewhere(id) {
+            return Err(Error::InvalidRequest("当前任务仍有执行实例".into()));
+        }
+        self.commit_locked(Vec::new(), Some((id, Dispatch::Requeue)))?;
+        Ok(())
+    }
+
+    fn transaction(&self) -> Result<(MutexGuard<'_, ()>, Option<FileLock>)> {
+        let serial = lock_or_recover(&self.writer);
+        let guard = self
             .path
             .as_deref()
             .map(|path| {
@@ -227,6 +259,20 @@ impl TableStore {
                     })
             })
             .transpose()?;
+        Ok((serial, guard))
+    }
+
+    /// 在同一临界区读取最新 ID、分配新任务、原子替换整表。失败的入队不会出现在内存里。
+    pub(super) fn commit(&self, additions: Vec<Task>) -> Result<Vec<u64>> {
+        let _transaction = self.transaction()?;
+        self.commit_locked(additions, None)
+    }
+
+    fn commit_locked(
+        &self,
+        additions: Vec<Task>,
+        dispatch: Option<(u64, Dispatch)>,
+    ) -> Result<Vec<u64>> {
         let disk = self
             .path
             .as_deref()
@@ -234,7 +280,12 @@ impl TableStore {
             .transpose()?;
         let mut snapshot = self.lock().snapshot();
         let (mut merged, conflicts, rejected) = if let Some(mut disk) = disk {
-            let conflicts = snapshot.conflicts(&disk);
+            let mut conflicts = snapshot.conflicts(&disk);
+            for &id in snapshot.changes.keys() {
+                if self.running_elsewhere(id) {
+                    conflicts.insert(id);
+                }
+            }
             let rejected = snapshot.apply_to(&mut disk, &conflicts);
             (disk, conflicts, rejected)
         } else {
@@ -244,12 +295,30 @@ impl TableStore {
             };
             (table, HashSet::new(), false)
         };
+        if let Some((id, action)) = dispatch {
+            if !conflicts.contains(&id) {
+                let row = merged.rows.iter_mut().find(|row| row.id == id);
+                if !row.is_some_and(|row| action.prepare(row)) {
+                    self.lock().restore(snapshot.changes);
+                    return Err(Error::InvalidRequest("任务不存在或状态不允许调度".into()));
+                }
+                merged.revisions.insert(id, Some(rand::random()));
+            }
+        }
         match self.append_and_write(&mut merged, additions) {
             Ok(ids) => {
-                let late_conflict = self.lock().accept(merged, &conflicts);
+                let mut table = self.lock();
+                let late_conflict = table.accept(merged, &conflicts);
+                if let Some((id, action)) = dispatch {
+                    let row = table.rows.iter().find(|row| row.id == id);
+                    if conflicts.contains(&id) || row.map(|r| r.status) != Some(action.target()) {
+                        return Err(Error::InvalidRequest("任务已改变，请重新确认".into()));
+                    }
+                }
+                drop(table);
                 if rejected || late_conflict {
                     let message = "任务已在其他实例修改，已放弃过期写入并同步最新状态";
-                    if ids.is_empty() {
+                    if ids.is_empty() && dispatch.is_none() {
                         return Err(Error::Config(message.into()));
                     }
                     // 新任务已登记，不能返回失败引导调用者重复入队。

@@ -5,6 +5,7 @@ mod persistence;
 mod scope;
 
 pub use control::{ControlState, TransferControl, TransferSession};
+pub use persistence::TaskLease;
 pub use scope::TaskScope;
 
 use crate::error::{Error, Result};
@@ -101,6 +102,41 @@ fn transition_allowed(from: TaskStatus, to: TaskStatus) -> bool {
             | (Paused, Running)
             | (Paused, Canceled)
     )
+}
+
+/// 必须先持久化才能执行的调度操作。仅修改提交候选，不提前改变内存中的状态。
+#[derive(Clone, Copy)]
+enum Dispatch {
+    Start,
+    Requeue,
+}
+
+impl Dispatch {
+    fn target(self) -> TaskStatus {
+        match self {
+            Self::Start => TaskStatus::Running,
+            Self::Requeue => TaskStatus::Pending,
+        }
+    }
+
+    fn prepare(self, task: &mut Task) -> bool {
+        match self {
+            Self::Start if task.status == TaskStatus::Pending => {}
+            Self::Requeue if task.status.can_resume() || task.status.is_terminal() => {
+                if task.status.is_terminal() {
+                    task.progress = 0.0;
+                    task.bytes_done = 0;
+                    task.last_done = 0;
+                    task.last_speed_time = 0;
+                }
+                task.speed = 0;
+                task.error = None;
+            }
+            _ => return false,
+        }
+        task.status = self.target();
+        true
+    }
 }
 
 /// 任务方向
@@ -250,6 +286,29 @@ impl TaskManager {
         self.store.lock().rows.iter().find(|t| t.id == id).cloned()
     }
 
+    /// 独占认领 Pending 任务。只有成功提交 Running 后才能发起实际传输。
+    pub fn try_start(&self, id: u64) -> Result<TaskLease> {
+        self.begin_write();
+        self.store.try_start(id)
+    }
+
+    /// 本管理器是否仍持有该任务的执行租约，包括已挂起、尚未退出的作业。
+    pub fn is_running_here(&self, id: u64) -> bool {
+        self.store.is_running_here(id)
+    }
+
+    /// 将已暂停或终态的任务重新排队。活动实例未退出或磁盘提交失败时返回 false。
+    pub fn requeue(&self, id: u64) -> bool {
+        self.begin_write();
+        match self.store.requeue(id) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("任务 {id} 重新排队失败：{e}");
+                false
+            }
+        }
+    }
+
     /// 状态机校验后推进状态；非法转换返回 false 且不修改任务
     ///
     /// 每次成功转换都会立即尝试落盘，I/O 失败时保留改动供后续写入。
@@ -331,15 +390,22 @@ impl TaskManager {
         self.note_progress(at);
     }
 
-    /// 启动恢复：把所有 `Running` 任务降级为 `Paused`
+    /// 启动恢复：把没有其他实例持有执行租约的 `Running` 任务降级为 `Paused`
     ///
     /// `TaskManager::new` 会在读取 `tasks.json` 之后自动调用一次。
     pub fn mark_interrupted_as_paused(&self) {
+        let mut running = self.inspect(|rows| {
+            rows.iter()
+                .filter(|t| t.status == TaskStatus::Running)
+                .map(|t| t.id)
+                .collect::<std::collections::HashSet<_>>()
+        });
+        running.retain(|id| !self.store.running_elsewhere(*id));
         let mut table = self.store.lock();
         let mut changed = false;
         for i in 0..table.rows.len() {
             let task = &mut table.rows[i];
-            if task.status == TaskStatus::Running {
+            if task.status == TaskStatus::Running && running.contains(&task.id) {
                 task.status = TaskStatus::Paused;
                 task.speed = 0;
                 let id = task.id;
