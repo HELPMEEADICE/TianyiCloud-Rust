@@ -1,10 +1,11 @@
 //! 传输任务管理器：上传/下载任务的队列、进度、暂停/恢复、持久化
 
+mod persistence;
+
 use crate::error::{Error, Result};
-use crate::fsutil::{corrupt_path, write_atomic};
+use persistence::TableStore;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -251,6 +252,37 @@ pub struct Task {
     pub created_at: i64,
 }
 
+impl Task {
+    /// 供两端登记新任务。ID 由 [TaskManager::enqueue] 在锁内分配。
+    pub fn pending(
+        direction: TaskDirection,
+        file_name: String,
+        file_size: u64,
+        local_path: PathBuf,
+        remote_folder_id: String,
+    ) -> Self {
+        Self {
+            id: 0,
+            direction,
+            file_name,
+            file_size,
+            local_path,
+            remote_folder_id,
+            status: TaskStatus::Pending,
+            progress: 0.0,
+            bytes_done: 0,
+            speed: 0,
+            last_done: 0,
+            last_speed_time: 0,
+            error: None,
+            created_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_secs() as i64)
+                .unwrap_or(0),
+        }
+    }
+}
+
 /// 速度采样窗口（毫秒）：窗口太小会让瞬时速度抖动
 const SPEED_SAMPLE_WINDOW_MS: u64 = 200;
 
@@ -264,106 +296,24 @@ const SPEED_SAMPLE_WINDOW_MS: u64 = 200;
 /// 换成几十毫秒，好让去抖断言不必真的等一秒（墙钟长等待在多测试并行时是偶发红的源头）。
 const PROGRESS_PERSIST_INTERVAL: Duration = Duration::from_millis(1000);
 
-/// 任务表跨进程写锁的等待上限
-///
-/// 比配置文件短得多：进度落盘很频繁，抢不到就跳过，下一次回调会再试；在这里长时间
-/// 等待只会拖慢传输 worker，换不来更正确的数据。
-const LOCK_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
-
-/// 进度落盘的去抖状态
-#[derive(Debug, Default)]
-struct ProgressLatch {
-    /// 上次尝试落盘的时刻。记的是**尝试**而不是成功：磁盘满这类持续故障如果按失败
-    /// 重试，就会退回「每次进度回调都同步写一次」的老问题。
-    last: Option<Instant>,
-    /// 内存里有比磁盘更新的进度，还没写下去
-    ///
-    /// 只由节流逻辑记账，**不参与关窗 flush 的门控**（理由见 `flush_progress`）。
-    /// 将来若有"仅当有待写时才写"的调用方，读的就是它。
-    pending: bool,
-}
-
-/// 本进程自上次成功落盘以来动过的任务 id
-///
-/// 为什么需要它：CLI 与 GUI 可能同时开着，各自在内存里持有一份任务表。整表覆盖写会
-/// 把对方刚写下的进度顶掉（对方那份更新，但我的快照更旧）。有了这份账，
-/// [write_table] 就能做「我动过的以我为准，我没动过的以磁盘为准」的合并，从而让两个
-/// 进程都能把各自的进展写进去。
-#[derive(Debug, Default)]
-struct DirtyTasks {
-    /// 本进程修改过的任务
-    touched: HashSet<u64>,
-    /// 本进程删除过的任务（否则会被磁盘上的旧版复活）
-    removed: HashSet<u64>,
-}
-
-impl DirtyTasks {
-    fn touch(&mut self, id: u64) {
-        self.touched.insert(id);
-    }
-
-    fn remove(&mut self, id: u64) {
-        self.touched.remove(&id);
-        self.removed.insert(id);
-    }
-
-    fn clear(&mut self) {
-        self.touched.clear();
-        self.removed.clear();
-    }
-}
-
-/// 任务管理器（线程安全，供后台 tokio 任务使用）
+/// 任务管理器。所有修改与对应的脏标记在同一内存锁内完成。
 pub struct TaskManager {
-    tasks: Arc<Mutex<Vec<Task>>>,
-    next_id: AtomicU64,
-    /// 持久化路径
-    persist_path: Option<PathBuf>,
-    /// 进度落盘的去抖间隔（生产恒为 [`PROGRESS_PERSIST_INTERVAL`]，只有测试会改小）
+    store: Arc<TableStore>,
     progress_interval: Duration,
-    /// 进度去抖状态（见 [`TaskManager::set_progress`]）
-    progress: Arc<Mutex<ProgressLatch>>,
-    /// 串行化整表落盘：两次并发 rename 的落地顺序与快照顺序不一致时，磁盘上留下的
-    /// 可能是更旧的一份
-    writer: Arc<Mutex<()>>,
-    /// 真正写成功过多少次文件（供测试观测去抖效果，不是业务状态）
-    writes: Arc<AtomicU64>,
-    /// 本进程改动过的任务 id（跨进程合并的依据，见 [DirtyTasks]）
-    dirty: Arc<Mutex<DirtyTasks>>,
-    /// 跨进程写锁路径（与任务表同目录的 tasks.json.lock）
-    lock_path: Option<PathBuf>,
+    last_attempt: Mutex<Option<Instant>>,
 }
 
 impl TaskManager {
     pub fn new(persist_path: Option<PathBuf>) -> Self {
-        // 锁文件与任务表同目录：tasks.json → tasks.json.lock。
-        // 只在这一层派生，调用方（GUI / CLI）不需要知道锁的存在。
-        let lock_path = persist_path
-            .as_ref()
-            .map(|p| crate::fsutil::sibling_path(p, "lock"));
-        let mut tm = TaskManager {
-            tasks: Arc::new(Mutex::new(Vec::new())),
-            next_id: AtomicU64::new(1),
-            persist_path,
+        let tm = TaskManager {
+            store: Arc::new(TableStore::new(persist_path)),
             progress_interval: PROGRESS_PERSIST_INTERVAL,
-            progress: Arc::new(Mutex::new(ProgressLatch::default())),
-            writer: Arc::new(Mutex::new(())),
-            writes: Arc::new(AtomicU64::new(0)),
-            dirty: Arc::new(Mutex::new(DirtyTasks::default())),
-            lock_path,
+            last_attempt: Mutex::new(None),
         };
-        tm.load();
-        // 启动恢复：进程被杀/重启后所有 Running 任务的进度已经丢失，
-        // 必须降级为 Paused，不能假装它们还在跑。
         tm.mark_interrupted_as_paused();
         tm
     }
 
-    /// 指定去抖间隔的构造入口（仅测试可见）
-    ///
-    /// 只为让去抖测试把「跨过阈值」的等待从 1 秒压到几十毫秒：真 `sleep(1050ms)` 在多
-    /// 测试并行、机器负载高时会偶发超时/抖动，那是观测方式的问题，不是被测逻辑的问题。
-    /// 生产代码没有调用它的路径，所以用 `cfg(test)` 关掉，避免变成事实上的第二个构造器。
     #[cfg(test)]
     fn new_with_persist_interval(persist_path: Option<PathBuf>, interval: Duration) -> Self {
         let mut tm = Self::new(persist_path);
@@ -371,67 +321,75 @@ impl TaskManager {
         tm
     }
 
-    /// 加锁（忽略互斥锁中毒：任务表是缓存数据，中毒不应让整个进程不可用）
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Task>> {
-        self.tasks.lock().unwrap_or_else(|e| e.into_inner())
+    /// 合并磁盘上的其他任务后，分配 ID 并登记。同步写盘，界面在后台线程调用。
+    pub fn enqueue(&self, task: Task) -> Result<u64> {
+        self.enqueue_batch(vec![task])?
+            .pop()
+            .ok_or_else(|| Error::Config("未分配任务 ID".into()))
     }
 
-    /// 添加任务，返回任务 ID
+    /// 批量登记只加一次文件锁、写一次任务表。返回值与输入顺序一致。
+    pub fn enqueue_batch(&self, tasks: Vec<Task>) -> Result<Vec<u64>> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        if tasks
+            .iter()
+            .any(|task| task.id != 0 || task.status != TaskStatus::Pending)
+        {
+            return Err(Error::InvalidRequest("仅可登记未编号的等待中任务".into()));
+        }
+        self.begin_write();
+        self.store.commit(tasks)
+    }
+
+    /// 兼容已有编号的调用方。多进程登记新任务请用 [Self::enqueue]。
     pub fn add(&self, task: Task) -> u64 {
         let id = task.id;
         {
-            let mut guard = self.lock();
-            guard.push(task);
+            let mut table = self.store.lock();
+            table.rows.push(task);
+            table.touch(id);
         }
-        self.mark_touched(id);
         self.persist_blocking();
         id
     }
 
-    /// 记「这个任务被我改过」，供跨进程合并时以我为准
-    fn mark_touched(&self, id: u64) {
-        crate::lock_or_recover(&self.dirty).touch(id);
-    }
-
-    /// 记「这个任务被我删了」，避免被磁盘上的旧版复活
-    fn mark_removed(&self, id: u64) {
-        crate::lock_or_recover(&self.dirty).remove(id);
-    }
-
+    /// 仅保证当前进程内递增。跨进程新任务请用 [Self::enqueue]。
     pub fn next_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::SeqCst)
+        self.store.next_id()
     }
 
     /// 获取任务列表副本
     pub fn list(&self) -> Vec<Task> {
-        self.lock().clone()
+        self.store.lock().rows.clone()
     }
 
     /// 在持锁期间提取轻量快照。回调应快速返回，不能重入任务管理器。
     pub fn inspect<R>(&self, read: impl FnOnce(&[Task]) -> R) -> R {
-        read(&self.lock())
+        read(&self.store.lock().rows)
     }
 
     /// 按 ID 获取任务副本
     pub fn get(&self, id: u64) -> Option<Task> {
-        self.lock().iter().find(|t| t.id == id).cloned()
+        self.store.lock().rows.iter().find(|t| t.id == id).cloned()
     }
 
     /// 状态机校验后推进状态；非法转换返回 false 且不修改任务
     ///
-    /// 每次成功转换都会立即落盘，避免进程崩溃后状态回退。
+    /// 每次成功转换都会立即尝试落盘，失败时保留改动供后续写入。
     pub fn transition(&self, id: u64, to: TaskStatus) -> bool {
         {
-            let mut guard = self.lock();
-            let Some(task) = guard.iter_mut().find(|t| t.id == id) else {
+            let mut guard = self.store.lock();
+            let Some(task) = guard.rows.iter_mut().find(|t| t.id == id) else {
                 return false;
             };
             if !transition_allowed(task.status, to) {
                 return false;
             }
             task.status = to;
+            guard.touch(id);
         }
-        self.mark_touched(id);
         self.persist_blocking();
         true
     }
@@ -449,8 +407,8 @@ impl TaskManager {
     /// 关窗前请调 [`TaskManager::flush_progress`] 收尾。
     pub fn set_progress(&self, id: u64, bytes_done: u64, total_size: u64, now_ms: u64) {
         {
-            let mut guard = self.lock();
-            let Some(t) = guard.iter_mut().find(|t| t.id == id) else {
+            let mut guard = self.store.lock();
+            let Some(t) = guard.rows.iter_mut().find(|t| t.id == id) else {
                 return;
             };
             if !matches!(t.status, TaskStatus::Pending | TaskStatus::Running) {
@@ -473,8 +431,8 @@ impl TaskManager {
             }
             t.bytes_done = done;
             t.progress = crate::file::percent(done, total_size);
+            guard.touch(id);
         }
-        self.mark_touched(id);
         self.note_progress();
     }
 
@@ -482,30 +440,29 @@ impl TaskManager {
     ///
     /// `TaskManager::new` 会在读取 `tasks.json` 之后自动调用一次。
     pub fn mark_interrupted_as_paused(&self) {
-        let changed: Vec<u64> = {
-            let mut guard = self.lock();
-            let mut changed = Vec::new();
-            for t in guard.iter_mut() {
-                if t.status == TaskStatus::Running {
-                    t.status = TaskStatus::Paused;
-                    // 进程都重启了，旧速度一定是假的
-                    t.speed = 0;
-                    changed.push(t.id);
-                }
+        let mut table = self.store.lock();
+        let mut changed = false;
+        for i in 0..table.rows.len() {
+            let task = &mut table.rows[i];
+            if task.status == TaskStatus::Running {
+                task.status = TaskStatus::Paused;
+                task.speed = 0;
+                let id = task.id;
+                table.touch(id);
+                changed = true;
             }
-            changed
-        };
-        if !changed.is_empty() {
-            for id in changed {
-                self.mark_touched(id);
-            }
+        }
+        drop(table);
+        if changed {
             self.persist_blocking();
         }
     }
 
     /// 未完成任务数（Pending / Running / Paused）
     pub fn active_count(&self) -> usize {
-        self.lock()
+        self.store
+            .lock()
+            .rows
             .iter()
             .filter(|t| {
                 matches!(
@@ -518,7 +475,9 @@ impl TaskManager {
 
     /// 已完成任务数（Completed / Canceled / Failed）
     pub fn finished_count(&self) -> usize {
-        self.lock()
+        self.store
+            .lock()
+            .rows
             .iter()
             .filter(|t| t.status.is_terminal())
             .count()
@@ -526,20 +485,10 @@ impl TaskManager {
 
     /// 清除所有终态任务（Completed / Canceled / Failed）
     pub fn clear_finished(&self) -> usize {
-        let dropped: Vec<u64> = {
-            let mut guard = self.lock();
-            let dropped = guard
-                .iter()
-                .filter(|t| t.status.is_terminal())
-                .map(|t| t.id)
-                .collect();
-            guard.retain(|t| !t.status.is_terminal());
-            dropped
-        };
-        let count = dropped.len();
-        for id in dropped {
-            self.mark_removed(id);
-        }
+        let count = self
+            .store
+            .lock()
+            .remove_where(|task| task.status.is_terminal());
         self.persist_blocking();
         count
     }
@@ -547,39 +496,25 @@ impl TaskManager {
     /// 更新任务
     pub fn update(&self, id: u64, f: impl FnOnce(&mut Task)) {
         {
-            let mut guard = self.lock();
-            if let Some(t) = guard.iter_mut().find(|t| t.id == id) {
-                f(t);
+            let mut table = self.store.lock();
+            if let Some(task) = table.rows.iter_mut().find(|task| task.id == id) {
+                f(task);
+                table.touch(id);
             }
         }
-        self.mark_touched(id);
         self.persist_blocking();
     }
 
     /// 删除任务
     pub fn remove(&self, id: u64) {
-        {
-            let mut guard = self.lock();
-            guard.retain(|t| t.id != id);
-        }
-        self.mark_removed(id);
+        self.store.lock().remove_where(|task| task.id == id);
         self.persist_blocking();
     }
 
     pub fn clear_completed(&self) {
-        let dropped: Vec<u64> = {
-            let mut guard = self.lock();
-            let dropped = guard
-                .iter()
-                .filter(|t| t.status == TaskStatus::Completed || t.status == TaskStatus::Failed)
-                .map(|t| t.id)
-                .collect();
-            guard.retain(|t| t.status != TaskStatus::Completed && t.status != TaskStatus::Failed);
-            dropped
-        };
-        for id in dropped {
-            self.mark_removed(id);
-        }
+        self.store
+            .lock()
+            .remove_where(|task| matches!(task.status, TaskStatus::Completed | TaskStatus::Failed));
         self.persist_blocking();
     }
 
@@ -588,272 +523,42 @@ impl TaskManager {
     /// 只为了让「进度去抖到底少写了多少次」可被测试**观测**到，不是业务状态：
     /// 调用方不应依赖它的具体数值。
     pub fn persist_writes(&self) -> u64 {
-        self.writes.load(Ordering::SeqCst)
+        self.store.writes.load(Ordering::SeqCst)
     }
 
-    /// 立刻整表落盘（同步）
-    ///
-    /// 状态转换、增删、清理走这条：这些变化必须马上可见，否则崩溃后任务会「复活」成
-    /// 用户已经取消/删掉的样子。
     fn persist_blocking(&self) -> bool {
         self.begin_write();
-        match &self.persist_path {
-            Some(path) => write_table(&self.table_store(path.clone())),
-            None => false,
-        }
+        self.store.persist()
     }
 
-    /// 把整表落盘需要的共享句柄打成一包
-    ///
-    /// 落盘要跨线程（异步路径把写动作丢进阻塞线程池），因此这里全是 Arc 句柄；
-    /// 打包成结构体只是为了让 write_table 的签名不至于六个参数。
-    fn table_store(&self, path: PathBuf) -> TableStore {
-        TableStore {
-            path,
-            lock_path: self.lock_path.clone(),
-            tasks: Arc::clone(&self.tasks),
-            writer: Arc::clone(&self.writer),
-            writes: Arc::clone(&self.writes),
-            dirty: Arc::clone(&self.dirty),
-        }
-    }
-
-    /// 把进度立刻写下去（关窗收尾调用）
-    ///
-    /// **故意不按 `pending` 门控**：`note_progress` 在派发异步写之前就把 `pending` 清成
-    /// false 了，而那条 `spawn_blocking` 在关窗时根本没法等待（runtime 关停会直接把它
-    /// 丢掉）。此时若看 `pending` 就返回，最后一秒的进度会静默丢失，函数却声称自己已经
-    /// 写下去了。关窗多付一次 fsync 的代价，远小于丢进度。
-    ///
-    /// 返回是否真的写了：没有持久化路径时返回 false。
+    /// 关窗时强制写入，即使已有异步写排队，仍在 writer 锁下重新取最新快照。
     pub fn flush_progress(&self) -> bool {
-        if self.persist_path.is_none() {
-            return false;
-        }
         self.persist_blocking()
     }
 
-    /// 整表落盘（异步）
-    ///
-    /// `set_progress` 的调用点在 tokio worker 线程上（每次 4 MiB 一次回调），在那里做
-    /// `to_string` + fsync 会把一个 worker 占死；丢给阻塞线程池去写。没有 runtime 时
-    /// （单元测试、同步调用方）就地写，行为与同步版一致。
-    fn persist_async(&self) {
-        let Some(path) = self.persist_path.clone() else {
-            return;
-        };
-        let tasks = Arc::clone(&self.tasks);
-        let writer = Arc::clone(&self.writer);
-        let writes = Arc::clone(&self.writes);
-        let dirty = Arc::clone(&self.dirty);
-        let lock_path = self.lock_path.clone();
-        let store = TableStore {
-            path,
-            lock_path,
-            tasks,
-            writer,
-            writes,
-            dirty,
-        };
-        if tokio::runtime::Handle::try_current().is_ok() {
-            // 句柄拿到就丢：这是「发射后不管」——写盘失败要么磁盘满要么权限，重试
-            // 没有任何区别，而 await 会把调用方（传输 worker）重新拖回等待里
-            drop(tokio::task::spawn_blocking(move || {
-                write_table(&store);
-            }));
-        } else {
-            write_table(&store);
-        }
-    }
-
-    /// 记一次「刚尝试过落盘」：更新节流时刻并清掉待写标记
-    ///
-    /// 必须在真正写之前调用——这样写失败也不会立刻重试，避免持续故障退化成
-    /// 「每次进度回调都同步写一遍」。
     fn begin_write(&self) {
-        let mut latch = crate::lock_or_recover(&self.progress);
-        latch.last = Some(Instant::now());
-        latch.pending = false;
+        *crate::lock_or_recover(&self.last_attempt) = Some(Instant::now());
     }
 
-    /// 进度去抖：内存已经更新，这里决定这一轮要不要写盘
-    ///
-    /// 距上次落盘不足 `progress_interval`（生产为 [`PROGRESS_PERSIST_INTERVAL`]）时只置
-    /// `pending`，下一次跨过阈值（或关窗时 `flush_progress`）才写——所以中断最坏丢一个
-    /// 间隔的进度，换来的是每秒最多一次 fsync 而不是每 4 MiB 一次。
+    /// 仅进度写盘去抖。时间戳记录尝试而非成功，避免持续故障导致每片都重试。
     fn note_progress(&self) {
-        let due = {
-            let mut latch = crate::lock_or_recover(&self.progress);
-            latch.pending = true;
-            match latch.last {
-                Some(last) if last.elapsed() < self.progress_interval => false,
-                _ => {
-                    latch.last = Some(Instant::now());
-                    latch.pending = false;
-                    true
-                }
-            }
-        };
-        if due {
-            self.persist_async();
-        }
-    }
-
-    fn load(&mut self) {
-        let Some(path) = &self.persist_path else {
+        if !self.store.persistent() {
             return;
-        };
-        let Ok(data) = std::fs::read_to_string(path) else {
-            return; // 首次运行 / 文件读不出来：按空表启动，不 panic
-        };
-        match serde_json::from_str::<Vec<Task>>(&data) {
-            Ok(tasks) => {
-                let max_id = tasks.iter().map(|t| t.id).max().unwrap_or(0);
-                self.next_id.store(max_id + 1, Ordering::SeqCst);
-                *self.lock() = tasks;
+        }
+        {
+            let mut last = crate::lock_or_recover(&self.last_attempt);
+            if last.is_some_and(|time| time.elapsed() < self.progress_interval) {
+                return;
             }
-            Err(e) => {
-                // 解析失败不再静默丢历史：改名留档，用户和我们事后都还能把内容捞回来。
-                // 之后照旧按空表启动——一个坏文件不该让客户端起不来。
-                let archived = corrupt_path(path);
-                log::warn!(
-                    "任务文件解析失败（{e}），已留档为 {}，本次按空任务表启动",
-                    archived.display()
-                );
-                let _ = std::fs::rename(path, &archived);
-            }
+            *last = Some(Instant::now());
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let store = Arc::clone(&self.store);
+            drop(tokio::task::spawn_blocking(move || store.persist()));
+        } else {
+            self.store.persist();
         }
     }
-}
-
-// 原子写与留档名的实现都在 `fsutil`：配置文件和任务表必须共用同一份代码，
-// 否则迟早有一边悄悄退回直写。
-
-/// 整表序列化并原子写盘
-///
-/// 锁顺序固定为「先 writer，再任务表快照」：反过来会让两次写盘的落地顺序与快照顺序
-/// 相反，磁盘上最后留下的可能是更旧的一份。这里不与 `progress` 互锁，也就不存在
-/// 环——`begin_write` 都在取 writer 之前就放锁了。
-fn write_table(store: &TableStore) -> bool {
-    let _serial = crate::lock_or_recover(&store.writer);
-    // 跨进程写锁：抢不到就跳过本次写入（脏标记留着，下一次进度回调/状态转换会重试）。
-    // 绝不绕过锁硬写——那正是「两个进程互相顶掉对方进展」的成因。
-    let _guard = match &store.lock_path {
-        Some(path) => match crate::flock::lock_exclusive(path, LOCK_BUSY_TIMEOUT) {
-            Some(g) => Some(g),
-            None => {
-                log::debug!("任务表正被另一个进程写入，本次跳过落盘");
-                return false;
-            }
-        },
-        None => None,
-    };
-    // 取快照与脏账时都不嵌套持锁（tasks → dirty 是全程一致的唯一顺序）
-    let ours = crate::lock_or_recover(&store.tasks).clone();
-    let (touched, removed) = {
-        let dirty = crate::lock_or_recover(&store.dirty);
-        (dirty.touched.clone(), dirty.removed.clone())
-    };
-    let merged = merge_tables(read_table(&store.path), ours, &touched, &removed);
-    let Ok(data) = serde_json::to_string(&merged) else {
-        return false;
-    };
-    // 直写会在进程被杀/掉电时留下半截 JSON，下次启动整份历史都会被当成
-    // 损坏丢弃；先写临时文件再 rename，"要么全旧要么全新"，没有中间态。
-    if write_atomic(&store.path, data.as_bytes()).is_err() {
-        return false;
-    }
-    store.writes.fetch_add(1, Ordering::SeqCst);
-    // 落盘成功：内存视图归一成「磁盘上的那份」，脏账清零
-    *crate::lock_or_recover(&store.tasks) = merged;
-    crate::lock_or_recover(&store.dirty).clear();
-    true
-}
-
-/// 整表落盘所需的共享句柄
-struct TableStore {
-    path: PathBuf,
-    lock_path: Option<PathBuf>,
-    tasks: Arc<Mutex<Vec<Task>>>,
-    writer: Arc<Mutex<()>>,
-    writes: Arc<AtomicU64>,
-    dirty: Arc<Mutex<DirtyTasks>>,
-}
-
-/// 读磁盘上的任务表
-///
-/// 解析失败时**先留档再返回 None**：随后的写入会把目标文件整份替换掉，不留档就等于
-/// 把用户的历史静默丢了。留档逻辑与启动时的 load 走同一条 fsutil::corrupt_path。
-fn read_table(path: &Path) -> Option<Vec<Task>> {
-    let data = std::fs::read_to_string(path).ok()?;
-    if data.trim().is_empty() {
-        return None;
-    }
-    match serde_json::from_str::<Vec<Task>>(&data) {
-        Ok(tasks) => Some(tasks),
-        Err(e) => {
-            let archived = crate::fsutil::corrupt_path(path);
-            log::warn!(
-                "磁盘任务表解析失败（{e}），已留档为 {}，本次落盘以内存为准",
-                archived.display()
-            );
-            let _ = std::fs::rename(path, &archived);
-            None
-        }
-    }
-}
-
-/// 合并「我内存里的任务表」与「磁盘上的任务表」
-///
-/// 规则（对应 [DirtyTasks] 的语义）：
-/// 1. 我动过的 id（touched）以**内存**为准——那是我刚写进去的进度/状态；
-/// 2. 我没动过的 id 以**磁盘**为准——那是别的进程刚写下的最新状态，我这份是旧的；
-/// 3. 磁盘上有、我内存里没有、我也没删过（removed）→ 保留，那是别的进程的任务；
-/// 4. 我删过的 id 一律不保留，避免被旧版复活。
-///
-/// 合并结果按 id 升序，保证同一份状态写出来的文件字节一致（便于比对与测试）。
-fn merge_tables(
-    disk: Option<Vec<Task>>,
-    ours: Vec<Task>,
-    touched: &HashSet<u64>,
-    removed: &HashSet<u64>,
-) -> Vec<Task> {
-    let Some(disk) = disk else {
-        // 磁盘上没有可读的表（首次运行 / 刚被留档）：以内存为准
-        let mut merged: Vec<Task> = ours
-            .into_iter()
-            .filter(|t| !removed.contains(&t.id))
-            .collect();
-        merged.sort_by_key(|t| t.id);
-        return merged;
-    };
-    let mut disk_map: std::collections::HashMap<u64, Task> =
-        disk.into_iter().map(|t| (t.id, t)).collect();
-    let mut merged: Vec<Task> = Vec::with_capacity(ours.len() + disk_map.len());
-    for task in ours {
-        if removed.contains(&task.id) {
-            continue;
-        }
-        if touched.contains(&task.id) {
-            disk_map.remove(&task.id);
-            merged.push(task);
-            continue;
-        }
-        // 我没动过：
-        // * 磁盘上有 → 用磁盘的那份（别的进程可能刚更新过它）；
-        // * 磁盘上没有 → 说明别的进程把它删了，我也不能把它带回来。
-        if let Some(from_disk) = disk_map.remove(&task.id) {
-            merged.push(from_disk);
-        }
-    }
-    for (id, task) in disk_map {
-        if removed.contains(&id) {
-            continue;
-        }
-        merged.push(task);
-    }
-    merged.sort_by_key(|t| t.id);
-    merged
 }
 
 /// 传输会话（供 UI 绑定进度）
@@ -1034,6 +739,76 @@ mod tests {
         assert!(reloaded.get(1).is_none());
         assert_eq!(reloaded.get(2).unwrap().bytes_done, 19);
         assert_eq!(reloaded.next_id(), 3);
+    }
+
+    fn queued(name: &str) -> Task {
+        Task::pending(
+            TaskDirection::Upload,
+            name.into(),
+            42,
+            name.into(),
+            "root".into(),
+        )
+    }
+
+    #[test]
+    fn concurrent_registration_allocates_disjoint_ids_in_disk_order() {
+        let path = tmp_json("batch-id");
+        let a = TaskManager::new(Some(path.clone()));
+        let b = TaskManager::new(Some(path.clone()));
+        let gate = std::sync::Barrier::new(2);
+        let (ids, other) = std::thread::scope(|scope| {
+            let batch = scope.spawn(|| {
+                gate.wait();
+                a.enqueue_batch(vec![queued("first"), queued("second")])
+                    .unwrap()
+            });
+            gate.wait();
+            let other = b.enqueue(queued("other")).unwrap();
+            (batch.join().unwrap(), other)
+        });
+        assert_eq!(a.persist_writes(), 1);
+        assert_eq!(b.persist_writes(), 1);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0] + 1, ids[1]);
+        assert!(!ids.contains(&other));
+        let tm = TaskManager::new(Some(path));
+        assert_eq!(tm.list().len(), 3);
+        for (id, name) in [(ids[0], "first"), (ids[1], "second"), (other, "other")] {
+            let task = tm.get(id).unwrap();
+            assert_eq!(task.file_name, name);
+            assert_eq!(task.status, TaskStatus::Pending);
+            assert_eq!(task.file_size, 42);
+            assert_eq!(task.progress, 0.0);
+            assert_eq!(task.bytes_done, 0);
+            assert!(task.error.is_none());
+        }
+        assert_eq!(tm.next_id(), 4);
+    }
+
+    #[test]
+    fn registration_is_fallible_and_memory_mode_needs_no_disk() {
+        let tm = TaskManager::new(None);
+        assert!(tm.enqueue_batch(Vec::new()).unwrap().is_empty());
+        assert_eq!(tm.enqueue(queued("0")).unwrap(), 1);
+        assert_eq!(
+            tm.enqueue_batch(vec![queued("a"), queued("b")]).unwrap(),
+            [2, 3]
+        );
+        assert_eq!(tm.persist_writes(), 0);
+        assert!(tm.enqueue(sample_task(7, TaskStatus::Running)).is_err());
+        let path = tmp_json("register-err");
+        let tm = TaskManager::new(Some(path.clone()));
+        tm.enqueue(queued("first")).unwrap();
+        let backup = path.with_extension("previous");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(tm.enqueue(queued("not-saved")).is_err());
+        assert_eq!(tm.list().len(), 1);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        tm.enqueue(queued("next")).unwrap();
+        assert_eq!(TaskManager::new(Some(path)).list().len(), 2);
     }
 
     fn tmp_json(name: &str) -> PathBuf {
@@ -1379,7 +1154,7 @@ mod tests {
 
     /// 进度去抖：高频 `set_progress` 不能每次都写盘
     ///
-    /// 观测手段是 `persist_writes()` 探针——它在 `write_table` 真正把文件写成功之后自增，
+    /// 观测手段是 `persist_writes()` 探针——它在 `TableStore` 真正把文件写成功之后自增，
     /// 读的是「实际写了几次文件」而不是某个内部标志位；磁盘内容另用重新加载校验，两条腿
     /// 都要站住。
     ///
