@@ -349,14 +349,11 @@ fn ndjson_mode_pairs_each_request_with_one_response() {
         Some("{\"id\":1,\"command\":\"status\"}\n{\"id\":2,\"command\":\"account list\"}\n"),
     );
     assert_eq!(code(&out), 0, "stderr={}", stderr_of(&out));
-    let lines: Vec<&str> = stdout_of(&out)
+    let stdout = stdout_of(&out);
+    let lines: Vec<&str> = stdout
         .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.trim().to_string())
-        .collect::<Vec<_>>()
-        .leak()
-        .iter()
-        .map(|s| s.as_str())
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
         .collect();
     assert_eq!(lines.len(), 2, "两条请求必须得到两条响应：{lines:?}");
     for (line, want_id) in lines.iter().zip([1, 2]) {
@@ -410,4 +407,48 @@ fn simultaneous_no_wait_uploads_have_distinct_persistent_ids() {
         .collect();
     saved.sort_unstable();
     assert_eq!(saved, ids);
+}
+
+#[test]
+fn offline_task_lifecycle_survives_a_fresh_process_for_each_command() {
+    let sb = Sandbox::new("offline-lifecycle");
+    let file = sb.root.join("项目 A.txt");
+    std::fs::write(&file, b"abc").unwrap();
+    let upload = sb.run(&[
+        "-c",
+        "--json",
+        "upload",
+        "--no-wait",
+        "--to",
+        "/",
+        file.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&upload), 0, "{}", stderr_of(&upload));
+    let item = &json_of(&upload)["data"]["items"][0];
+    assert_eq!(item["queued_only"], true);
+    let id = item["task_id"].as_u64().unwrap().to_string();
+    for (action, status) in [
+        ("info", "pending"),
+        ("pause", "paused"),
+        ("resume", "pending"),
+        ("cancel", "canceled"),
+    ] {
+        let mut args = vec!["-c", "--json", "task", action, id.as_str()];
+        if action == "resume" {
+            args.push("--no-wait");
+        }
+        let out = sb.run(&args);
+        assert_eq!(code(&out), 0, "{}", stderr_of(&out));
+        let row = &json_of(&out)["data"];
+        assert_eq!(row["status"], status);
+        assert_eq!(row["name"], "项目 A.txt");
+        assert_eq!(row["bytes_done"], 0);
+        assert_eq!(row["size"], 3);
+    }
+    let out = sb.run(&["-c", "--json", "task", "remove", &id]);
+    assert_eq!(code(&out), 0);
+    assert_eq!(json_of(&out)["data"]["removed"], item["task_id"]);
+    let out = sb.run(&["-c", "--json", "tasks"]);
+    assert_eq!(code(&out), 0);
+    assert_eq!(json_of(&out)["data"]["items"], serde_json::json!([]));
 }
