@@ -1176,4 +1176,54 @@ mod tests {
         // 再读一次也不 panic：证明不是「这一次恰好没中毒」
         assert_eq!(client.token().session_key, "keep-me");
     }
+
+    #[tokio::test]
+    async fn form_writes_preserve_status_and_are_never_replayed() {
+        let (base, hits) = spawn_mock_server(503, 1, "{}").await;
+        let error = test_client()
+            .post_form(
+                &format!("{base}/batch/createBatchTask.action"),
+                &[("type", "MOVE".into())],
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.http_status(), Some(503));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn folder_creation_handles_numeric_ids_in_each_space() {
+        let (base, hits) = spawn_mock_server(200, 0, r#"{"id":123,"parentId":9}"#).await;
+        let mut client = test_client();
+        client.api_base = base;
+        for space in ["personal", "family"] {
+            client.set_account(|a| {
+                a.space_type = space.into();
+                a.family_id = "42".into();
+            });
+            let folder = client.create_folder("9", "目录 A").await.unwrap();
+            assert_eq!(folder.id, "123");
+            assert_eq!(folder.name, "目录 A");
+            assert_eq!(folder.parent_id, 9);
+            assert!(folder.is_dir);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn transfer_clone_keeps_its_original_account_and_space() {
+        let client = test_client();
+        client.set_account(|a| {
+            a.username = "offline-a".into();
+            a.space_type = "family".into();
+            a.family_id = "42".into();
+        });
+        let transfer = client.clone_for_transfer();
+        client.set_account(|a| a.space_type = "personal".into());
+        assert!(transfer.is_family());
+        assert_eq!(transfer.family_id(), "42");
+        assert_eq!(transfer.account().username, "offline-a");
+        assert!(!client.is_family());
+    }
 }

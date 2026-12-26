@@ -700,4 +700,59 @@ mod tests {
         assert!(err.to_string().contains("家庭云"), "实际：{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn restoring_saved_account_respects_explicit_choice_and_leaves_preferences_alone() {
+        let dir = std::env::temp_dir().join(format!("tianyi-restore-{}", uuid::Uuid::new_v4()));
+        let store = ConfigStore::open_at(dir.clone()).unwrap();
+        store
+            .update_config(|cfg| cfg.last_account = "offline-a".into())
+            .unwrap();
+        store
+            .update_accounts(|accounts| {
+                for (username, space) in [("offline-a", "personal"), ("offline-b", "family")] {
+                    accounts.upsert(AccountConfig {
+                        username: username.into(),
+                        space_type: space.into(),
+                        family_id: "42".into(),
+                        token: TokenInfo {
+                            session_key: username.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                }
+            })
+            .unwrap();
+        let first = CloudService::new(store);
+        let second = CloudService::new(ConfigStore::open_at(dir.clone()).unwrap());
+        let personal = first.restore(None).await.unwrap();
+        let family = second.restore(Some(" offline-b ")).await.unwrap();
+        assert!(personal.authenticated && family.authenticated);
+        assert_eq!(personal.space, Space::Personal);
+        assert_eq!(family.space, Space::Family);
+        assert_eq!(family.family_id, "42");
+        assert_eq!(
+            first.require_client().unwrap().token().session_key,
+            "offline-a"
+        );
+        assert_eq!(
+            second.require_client().unwrap().token().session_key,
+            "offline-b"
+        );
+        second.switch_space(Space::Personal).await.unwrap();
+        assert_eq!(first.session().username, "offline-a");
+        assert_eq!(
+            first.store().load_config().unwrap().last_account,
+            "offline-a"
+        );
+        assert!(first
+            .store()
+            .load_accounts()
+            .unwrap()
+            .find("offline-b")
+            .unwrap()
+            .is_family());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
