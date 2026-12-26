@@ -1,10 +1,11 @@
 //! 应用配置与账号持久化
 
 use crate::error::{Error, Result};
+use crate::flock::{self, FileLock};
 use crate::fsutil::corrupt_path;
 use crate::models::{AccountConfig, TokenInfo};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// 全局应用配置（不含账号敏感信息）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -247,6 +248,7 @@ impl Accounts {
 }
 
 /// 应用存储（管理配置文件和账号文件）
+#[derive(Clone)]
 pub struct AppStore {
     root: PathBuf,
     config_path: PathBuf,
@@ -272,34 +274,71 @@ impl AppStore {
         &self.root
     }
 
-    pub fn load_config(&self) -> Result<AppConfig> {
-        if !self.config_path.exists() {
-            let cfg = AppConfig::default_config();
-            self.save_config(&cfg)?;
-            return Ok(cfg);
-        }
-        let data = std::fs::read_to_string(&self.config_path)
-            .map_err(|e| Error::Config(format!("read config: {e}")))?;
-        match AppConfig::from_json_str(&data) {
-            Ok(cfg) => Ok(cfg),
-            Err(e) => {
-                // 解析失败不再静默丢设置：先改名留档（用户和我们事后都还能把内容捞回来），
-                // **再**写默认值——顺序不能反：留档是 rename 走原路径，先写默认值会把
-                // 要留档的文件覆盖掉。之后按默认配置启动，一个坏文件不该让客户端起不来。
-                let archived = corrupt_path(&self.config_path);
-                log::warn!(
-                    "配置文件解析失败（{e}），已留档为 {}，本次按默认配置启动",
-                    archived.display()
-                );
-                let _ = std::fs::rename(&self.config_path, &archived);
-                let cfg = AppConfig::default_config();
-                self.save_config(&cfg)?;
-                Ok(cfg)
+    // 原子替换允许正常读无锁进行。首次创建或坏文件恢复必须持锁重读，
+    // 避免把另一写者刚替换的正常文件当成原先的损坏版本移走。
+    fn lock(path: &Path) -> Result<FileLock> {
+        let lock = path.with_extension("lock");
+        flock::lock_exclusive(&lock, std::time::Duration::from_secs(3))
+            .ok_or_else(|| Error::Config(format!("获取文件锁失败：{}", lock.display())))
+    }
+
+    fn read_document<T>(
+        path: &Path,
+        held: Option<&FileLock>,
+        parse: fn(&str) -> Result<T>,
+        initialize: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let read = || match std::fs::read_to_string(path) {
+            Ok(text) => Ok(Some(parse(&text))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::Config(format!("读取 {} 失败：{e}", path.display()))),
+        };
+        let _guard;
+        if held.is_none() {
+            if let Some(Ok(value)) = read()? {
+                return Ok(value);
             }
+            _guard = Self::lock(path)?;
         }
+        match read()? {
+            Some(Ok(value)) => return Ok(value),
+            Some(Err(_)) => {
+                let archived = corrupt_path(path);
+                std::fs::rename(path, &archived)
+                    .map_err(|e| Error::Config(format!("无法留档 {}：{e}", path.display())))?;
+                log::warn!("文件解析失败，已留档为 {}", archived.display());
+            }
+            None => {}
+        }
+        initialize()
+    }
+
+    pub fn load_config(&self) -> Result<AppConfig> {
+        self.read_config(None)
+    }
+
+    fn read_config(&self, held: Option<&FileLock>) -> Result<AppConfig> {
+        Self::read_document(&self.config_path, held, AppConfig::from_json_str, || {
+            let cfg = AppConfig::default_config();
+            self.write_config(&cfg)?;
+            Ok(cfg)
+        })
+    }
+
+    pub(crate) fn update_config(&self, f: impl FnOnce(&mut AppConfig)) -> Result<AppConfig> {
+        let guard = Self::lock(&self.config_path)?;
+        let mut cfg = self.read_config(Some(&guard))?;
+        f(&mut cfg);
+        self.write_config(&cfg)?;
+        Ok(cfg)
     }
 
     pub fn save_config(&self, cfg: &AppConfig) -> Result<()> {
+        let _guard = Self::lock(&self.config_path)?;
+        self.write_config(cfg)
+    }
+
+    fn write_config(&self, cfg: &AppConfig) -> Result<()> {
         // 落盘一律带当前版本号：即使调用方给的是 Default/手工构造的配置，
         // 也要保证磁盘上的 version 与结构一致。
         let mut value = serde_json::to_value(cfg)?;
@@ -317,29 +356,35 @@ impl AppStore {
     }
 
     pub fn load_accounts(&self) -> Result<Accounts> {
-        if !self.accounts_path.exists() {
+        if !self.accounts_path.try_exists()? {
             return Ok(Accounts::default());
         }
-        let data = std::fs::read_to_string(&self.accounts_path)
-            .map_err(|e| Error::Config(format!("read accounts: {e}")))?;
-        match serde_json::from_str::<Accounts>(&data) {
-            Ok(accounts) => Ok(accounts),
-            Err(e) => {
-                // 与 `tasks.json` 同一条规则：坏文件改名留档后按空账号表启动。
-                // 不在这里补写一份空文件——空账号表是「还没登录」的合法状态，
-                // 下次登录 `save_accounts` 自然会把它建起来。
-                let archived = corrupt_path(&self.accounts_path);
-                log::warn!(
-                    "账号文件解析失败（{e}），已留档为 {}，本次按空账号表启动",
-                    archived.display()
-                );
-                let _ = std::fs::rename(&self.accounts_path, &archived);
-                Ok(Accounts::default())
-            }
-        }
+        self.read_accounts(None)
+    }
+
+    fn read_accounts(&self, held: Option<&FileLock>) -> Result<Accounts> {
+        Self::read_document(
+            &self.accounts_path,
+            held,
+            |text| Ok(serde_json::from_str(text)?),
+            || Ok(Accounts::default()),
+        )
+    }
+
+    pub(crate) fn update_accounts<T>(&self, f: impl FnOnce(&mut Accounts) -> T) -> Result<T> {
+        let guard = Self::lock(&self.accounts_path)?;
+        let mut accounts = self.read_accounts(Some(&guard))?;
+        let result = f(&mut accounts);
+        self.write_accounts(&accounts)?;
+        Ok(result)
     }
 
     pub fn save_accounts(&self, accounts: &Accounts) -> Result<()> {
+        let _guard = Self::lock(&self.accounts_path)?;
+        self.write_accounts(accounts)
+    }
+
+    fn write_accounts(&self, accounts: &Accounts) -> Result<()> {
         let data = serde_json::to_string_pretty(accounts)?;
         // `save_token` 也走这里：账号文件一次写坏就等于所有已保存的登录态全丢
         crate::fsutil::write_atomic(&self.accounts_path, data.as_bytes())
@@ -348,11 +393,11 @@ impl AppStore {
 
     /// 保存单个账号的 token 信息
     pub fn save_token(&self, username: &str, token: &TokenInfo) -> Result<()> {
-        let mut accounts = self.load_accounts()?;
-        if let Some(acc) = accounts.find_mut(username) {
-            acc.token = token.clone();
-        }
-        self.save_accounts(&accounts)
+        self.update_accounts(|accounts| {
+            if let Some(acc) = accounts.find_mut(username) {
+                acc.token = token.clone();
+            }
+        })
     }
 }
 

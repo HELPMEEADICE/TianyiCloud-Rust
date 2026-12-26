@@ -11,17 +11,15 @@
 //! * 读-改-写（[ConfigStore::update_config] / [ConfigStore::update_accounts]）
 //!   全程持有 <文件>.lock 的排他锁后再**重新读盘**，因此图形端写主题、命令行写
 //!   last_account 不会互相覆盖对方改的字段；
-//! * 拿不到锁（另一个进程正在写，最多等 [LOCK_TIMEOUT]）时按「跳过本次写入」处理并
+//! * 拿不到锁（另一个进程正在写，最多等 3 秒）时按「跳过本次写入」处理并
 //!   打 warn，绝不为了写进去而破坏对方的文件。
 
 use crate::config::{Accounts, AppConfig, AppStore};
 use crate::error::{Error, Result};
-use crate::flock;
 use crate::lock_or_recover;
 use crate::models::TokenInfo;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
 /// 系统默认配置目录名（XDG_CONFIG_HOME/tianyi-cloud-rust 等）
 pub const APP_DIR_NAME: &str = "tianyi-cloud-rust";
@@ -31,13 +29,6 @@ pub const FALLBACK_CONFIG_DIR: &str = "tianyi-cloud-fallback";
 pub const TASKS_FILE: &str = "tasks.json";
 /// CLI 交互式历史文件名（与配置文件同目录）
 pub const HISTORY_FILE: &str = "cli-history.txt";
-
-/// 配置/账号文件的排他锁名
-const CONFIG_LOCK: &str = "config.lock";
-const ACCOUNTS_LOCK: &str = "accounts.lock";
-
-/// 抢锁的最长等待时间：锁只覆盖一次读-改-写，正常耗时是毫秒级
-const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 配置根目录的选择结果
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,13 +79,17 @@ pub fn pick_store_root(primary: Option<&Path>, fallback: &Path) -> StoreRoot {
 /// 为什么要再包一层：AppStore 每个接口都直接摸文件系统，目录不可写时连
 /// load_config 都会失败。这里把「内存态」显式建模出来，让 GUI / CLI 沿用同一套调用
 /// 形状，同时保证内存态下 save_config 真的能改变本进程内的配置——否则设置页改了也白改。
+#[derive(Clone)]
 pub struct ConfigStore {
-    /// None = 内存态（本次运行不落盘）
-    disk: Option<AppStore>,
-    /// 内存态下配置的唯一副本；磁盘态时同步跟随，供回读兜底
-    mem: Mutex<AppConfig>,
+    backend: Backend,
     /// 展示用配置目录
     root: PathBuf,
+}
+
+#[derive(Clone)]
+enum Backend {
+    Disk(AppStore),
+    Memory(Arc<Mutex<(AppConfig, Accounts)>>),
 }
 
 impl ConfigStore {
@@ -117,10 +112,9 @@ impl ConfigStore {
     /// 就必须明确报错，而不是悄悄换一个地方写文件。
     pub fn open_at(root: PathBuf) -> Result<Self> {
         let store = AppStore::new(Some(root.clone()))?;
-        let cfg = store.load_config()?;
-        Ok(ConfigStore {
-            disk: Some(store),
-            mem: Mutex::new(cfg),
+        store.load_config()?;
+        Ok(Self {
+            backend: Backend::Disk(store),
             root,
         })
     }
@@ -129,13 +123,11 @@ impl ConfigStore {
     fn open_disk(root: PathBuf) -> Self {
         match AppStore::new(Some(root.clone())) {
             Ok(store) => {
-                let cfg = store.load_config().unwrap_or_else(|e| {
-                    log::warn!("读取配置失败，使用默认值：{e}");
-                    AppConfig::default_config()
-                });
-                ConfigStore {
-                    disk: Some(store),
-                    mem: Mutex::new(cfg),
+                if let Err(e) = store.load_config() {
+                    log::warn!("读取配置失败：{e}");
+                }
+                Self {
+                    backend: Backend::Disk(store),
                     root,
                 }
             }
@@ -151,15 +143,17 @@ impl ConfigStore {
 
     fn memory(root: PathBuf) -> Self {
         ConfigStore {
-            disk: None,
-            mem: Mutex::new(AppConfig::default_config()),
+            backend: Backend::Memory(Arc::new(Mutex::new((
+                AppConfig::default_config(),
+                Accounts::default(),
+            )))),
             root,
         }
     }
 
     /// 是否真的会落盘（决定任务表要不要配持久化路径、提示条怎么说）
     pub fn is_persistent(&self) -> bool {
-        self.disk.is_some()
+        matches!(self.backend, Backend::Disk(_))
     }
 
     /// 配置根目录
@@ -179,9 +173,9 @@ impl ConfigStore {
 
     /// 读取配置
     pub fn load_config(&self) -> Result<AppConfig> {
-        match &self.disk {
-            Some(store) => Ok(store.load_config()?),
-            None => Ok(lock_or_recover(&self.mem).clone()),
+        match &self.backend {
+            Backend::Disk(store) => store.load_config(),
+            Backend::Memory(mem) => Ok(lock_or_recover(mem).0.clone()),
         }
     }
 
@@ -191,11 +185,12 @@ impl ConfigStore {
     /// 字段顶掉。**改单个字段请用 [ConfigStore::update_config]**；这个接口只用于
     /// 「整份配置就是我要写的东西」的场景（导入、重置、测试）。
     pub fn save_config(&self, cfg: &AppConfig) -> Result<()> {
-        *lock_or_recover(&self.mem) = cfg.clone();
-        match &self.disk {
-            Some(store) => Ok(store.save_config(cfg)?),
-            // 内存态：只更新进程内副本，调用方应提示「不会保存」
-            None => Ok(()),
+        match &self.backend {
+            Backend::Disk(store) => store.save_config(cfg),
+            Backend::Memory(mem) => {
+                lock_or_recover(mem).0 = cfg.clone();
+                Ok(())
+            }
         }
     }
 
@@ -206,51 +201,41 @@ impl ConfigStore {
     where
         F: FnOnce(&mut AppConfig),
     {
-        let Some(store) = &self.disk else {
-            let mut mem = lock_or_recover(&self.mem);
-            f(&mut mem);
-            return Ok(mem.clone());
-        };
-        let _guard = flock::lock_exclusive(&self.root.join(CONFIG_LOCK), LOCK_TIMEOUT);
-        let mut cfg = store.load_config()?;
-        f(&mut cfg);
-        store.save_config(&cfg)?;
-        *lock_or_recover(&self.mem) = cfg.clone();
-        Ok(cfg)
+        match &self.backend {
+            Backend::Disk(store) => store.update_config(f),
+            Backend::Memory(mem) => {
+                let mut state = lock_or_recover(mem);
+                f(&mut state.0);
+                Ok(state.0.clone())
+            }
+        }
     }
 
     /// 读取账号表
     pub fn load_accounts(&self) -> Result<Accounts> {
-        match &self.disk {
-            Some(store) => Ok(store.load_accounts()?),
-            None => Ok(Accounts::default()),
+        match &self.backend {
+            Backend::Disk(store) => store.load_accounts(),
+            Backend::Memory(mem) => Ok(lock_or_recover(mem).1.clone()),
         }
     }
 
     /// 整体覆盖写账号表
     pub fn save_accounts(&self, accounts: &Accounts) -> Result<()> {
-        match &self.disk {
-            Some(store) => Ok(store.save_accounts(accounts)?),
-            None => Ok(()),
+        match &self.backend {
+            Backend::Disk(store) => store.save_accounts(accounts),
+            Backend::Memory(mem) => {
+                lock_or_recover(mem).1 = accounts.clone();
+                Ok(())
+            }
         }
     }
 
-    /// 读-改-写账号表：持锁重读后再改，避免两个进程互相覆盖对方刚刷新的 token
-    ///
-    /// 返回闭包的返回值。
-    pub fn update_accounts<F, T>(&self, f: F) -> Result<T>
-    where
-        F: FnOnce(&mut Accounts) -> T,
-    {
-        let Some(store) = &self.disk else {
-            let mut accounts = Accounts::default();
-            return Ok(f(&mut accounts));
-        };
-        let _guard = flock::lock_exclusive(&self.root.join(ACCOUNTS_LOCK), LOCK_TIMEOUT);
-        let mut accounts = store.load_accounts()?;
-        let out = f(&mut accounts);
-        store.save_accounts(&accounts)?;
-        Ok(out)
+    /// 持锁重读后应用改动，避免覆盖别的进程刚刷新的凭据。
+    pub fn update_accounts<T>(&self, f: impl FnOnce(&mut Accounts) -> T) -> Result<T> {
+        match &self.backend {
+            Backend::Disk(store) => store.update_accounts(f),
+            Backend::Memory(mem) => Ok(f(&mut lock_or_recover(mem).1)),
+        }
     }
 
     /// 写入单个账号的 token（会话刷新后的回写）
@@ -375,5 +360,51 @@ mod tests {
         assert_eq!(store.tasks_path(), Some(dir.join(TASKS_FILE)));
         assert_eq!(store.history_path(), Some(dir.join(HISTORY_FILE)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_handle_clones_share_only_their_own_state() {
+        let store = ConfigStore::memory(unique_tmp("memory"));
+        let second = store.clone();
+        store
+            .update_config(|cfg| cfg.last_account = "offline".into())
+            .unwrap();
+        second
+            .update_accounts(|accounts| {
+                accounts.upsert(crate::AccountConfig {
+                    username: "offline".into(),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        assert_eq!(second.load_config().unwrap().last_account, "offline");
+        assert!(store.load_accounts().unwrap().find("offline").is_some());
+        assert!(!store.root().exists());
+    }
+
+    #[test]
+    fn lock_timeout_prevents_config_and_account_updates() {
+        let dir = unique_tmp("locked");
+        let store = ConfigStore::open_at(dir.clone()).unwrap();
+        let cfg = crate::flock::try_lock_exclusive(&dir.join("config.lock")).unwrap();
+        let accounts = crate::flock::try_lock_exclusive(&dir.join("accounts.lock")).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert!(matches!(
+                    store.update_config(|_| panic!("must not run")),
+                    Err(Error::Config(_))
+                ))
+            });
+            s.spawn(|| {
+                assert!(matches!(
+                    store.update_accounts(|_| panic!("must not run")),
+                    Err(Error::Config(_))
+                ))
+            });
+        });
+        drop((cfg, accounts));
+        assert!(!dir.join("accounts.json").exists());
+        assert!(store.load_config().unwrap().last_account.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
