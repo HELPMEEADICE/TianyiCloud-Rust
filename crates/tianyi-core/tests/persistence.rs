@@ -608,6 +608,9 @@ fn explicit_requeue_preserves_io_errors_and_running_requires_a_lease() {
     tasks.try_requeue(id).unwrap();
     let _lease = tasks.try_start(id).unwrap();
     let peer = TaskManager::new(Some(path));
-    assert!(matches!(peer.try_requeue(id), Err(Error::InvalidRequest(_))));
+    assert!(matches!(
+        peer.try_requeue(id),
+        Err(Error::InvalidRequest(_))
+    ));
     assert_eq!(peer.get(id).unwrap().status, TaskStatus::Running);
 }

@@ -625,7 +625,10 @@ mod tests {
 
         let mut failing = false;
         let mut observe = |result| snapshot_warning(&mut failing, result);
-        assert_eq!(observe(Err(PermissionDenied.into())), Some(PermissionDenied));
+        assert_eq!(
+            observe(Err(PermissionDenied.into())),
+            Some(PermissionDenied)
+        );
         assert_eq!(observe(Err(NotFound.into())), None);
         assert_eq!(observe(Ok(())), None);
         assert_eq!(observe(Ok(())), None);
