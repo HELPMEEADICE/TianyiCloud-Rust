@@ -44,10 +44,7 @@ pub async fn init_multipart_upload(
     let data = &v["data"];
     let upload_file_id = data["uploadFileId"].as_str().unwrap_or("").to_string();
     if upload_file_id.is_empty() {
-        return Err(Error::Api(format!(
-            "initMultiUpload: no uploadFileId in resp: {}",
-            text.chars().take(300).collect::<String>()
-        )));
+        return Err(Error::Api("initMultiUpload: no uploadFileId".into()));
     }
     Ok(InitMultiUploadResp {
         upload_type: data["uploadType"].as_i64().unwrap_or(0) as i32,
@@ -78,17 +75,17 @@ pub async fn get_multi_upload_urls(
     let v: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| Error::Api(format!("parse urls: {e}")))?;
 
-    let upload_urls = v["uploadUrls"].as_object().ok_or_else(|| {
-        Error::Api(format!(
-            "getMultiUploadUrls: no uploadUrls in resp: {}",
-            text.chars().take(300).collect::<String>()
-        ))
-    })?;
+    let upload_urls = v["uploadUrls"]
+        .as_object()
+        .ok_or_else(|| Error::Api("getMultiUploadUrls: no uploadUrls".into()))?;
 
     let mut list = Vec::new();
     for (k, item) in upload_urls {
         if let Some(part_num) = k.strip_prefix("partNumber_") {
             if let Ok(num) = part_num.parse::<i32>() {
+                if num <= 0 || item["requestURL"].as_str().is_none_or(str::is_empty) {
+                    continue;
+                }
                 list.push((
                     num,
                     UploadUrlsData {
@@ -101,10 +98,9 @@ pub async fn get_multi_upload_urls(
     }
     list.sort_by_key(|(n, _)| *n);
     if list.is_empty() {
-        return Err(Error::Api(format!(
-            "getMultiUploadUrls: no usable partNumber entries, resp: {}",
-            text.chars().take(300).collect::<String>()
-        )));
+        return Err(Error::Api(
+            "getMultiUploadUrls: no usable partNumber entries".into(),
+        ));
     }
     Ok(list)
 }
@@ -152,18 +148,16 @@ pub(super) async fn put_part_bytes(
     for (k, v) in headers {
         req = req.header(k.as_str(), v.as_str());
     }
-    let resp = req.send().await?;
+    let mut resp = req.send().await?;
     let status = resp.status();
-    let body = resp.bytes().await?;
     if !status.is_success() {
-        return Err(Error::Api(format!(
-            "put part http {status}: {}",
-            String::from_utf8_lossy(&body)
-                .chars()
-                .take(200)
-                .collect::<String>()
-        )));
+        return Err(Error::HttpStatus {
+            status: status.as_u16(),
+            body: "put part".into(),
+        });
     }
+    // 等完整应答以发现传输异常，逐块释放，不缓存或回显远端正文。
+    while resp.chunk().await?.is_some() {}
     Ok(())
 }
 
@@ -197,10 +191,7 @@ pub async fn commit_multipart_upload(
         serde_json::from_str(&text).map_err(|e| Error::Api(format!("parse commit: {e}")))?;
     let f = &v["file"];
     if f["userFileId"].as_str().unwrap_or("").is_empty() {
-        return Err(Error::Api(format!(
-            "commitMultiUploadFile: no file in resp: {}",
-            text.chars().take(300).collect::<String>()
-        )));
+        return Err(Error::Api("commitMultiUploadFile: no file".into()));
     }
     Ok(CommitFile {
         user_file_id: f["userFileId"].as_str().unwrap_or("").to_string(),

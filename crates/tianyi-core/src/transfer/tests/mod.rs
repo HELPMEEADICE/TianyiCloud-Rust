@@ -145,6 +145,9 @@ async fn rapid_upload_uses_existing_data_without_put() {
 
 #[derive(Default)]
 struct UploadCalls {
+    fail_commit: std::sync::atomic::AtomicBool,
+    wrong_part: std::sync::atomic::AtomicBool,
+    denied: std::sync::atomic::AtomicBool,
     inits: AtomicU64,
     commits: AtomicU64,
     commit_lazy: std::sync::atomic::AtomicBool,
@@ -242,10 +245,19 @@ async fn mock_upload_client(
                 } else if path.starts_with("/person/initMultiUpload") {
                     calls.inits.fetch_add(1, Ordering::SeqCst);
                     serde_json::json!({"code":"SUCCESS","data":{"uploadFileId":"U1","fileDataExists":u8::from(existing),"uploadType":0,"uploadHost":""}}).to_string()
+                } else if path.starts_with("/person/getMultiUploadUrls")
+                    && calls.wrong_part.load(Ordering::SeqCst)
+                {
+                    format!(
+                        r#"{{"uploadUrls":{{"partNumber_0":{{"requestURL":"{server_base}/part0"}},"partNumber_2":{{"requestURL":"{server_base}/part2"}}}}}}"#
+                    )
                 } else if path.starts_with("/person/getMultiUploadUrls") {
                     format!(
                         r#"{{"code":"SUCCESS","uploadUrls":{{"partNumber_1":{{"requestURL":"{server_base}/part1","requestHeader":"a=b&c=d"}},"partNumber_2":{{"requestURL":"{server_base}/part2","requestHeader":"e=f"}}}}}}"#
                     )
+                } else if path.starts_with("/part") && calls.denied.load(Ordering::SeqCst) {
+                    headers = headers.replace("200 OK", "403 Forbidden");
+                    "private response marker".to_owned()
                 } else if path.starts_with("/part") {
                     r#""#.to_string()
                 } else if path.starts_with("/person/commitMultiUploadFile") {
@@ -253,7 +265,11 @@ async fn mock_upload_client(
                     if req.contains("lazyCheck") {
                         calls.commit_lazy.store(true, Ordering::SeqCst);
                     }
-                    r#"{"code":"SUCCESS","file":{"userFileId":"F1","fileName":"mock.bin","fileSize":0,"fileMd5":"","createDate":""}}"#.to_string()
+                    if calls.fail_commit.load(Ordering::SeqCst) {
+                        r#"{"code":"SUCCESS","unexpected":"private response marker"}"#.to_owned()
+                    } else {
+                        r#"{"code":"SUCCESS","file":{"userFileId":"F1","fileName":"mock.bin","fileSize":0,"fileMd5":"","createDate":""}}"#.to_string()
+                    }
                 } else {
                     r#"{"code":"FAIL","msg":"not found"}"#.to_string()
                 };
@@ -369,6 +385,12 @@ async fn test_upload_end_to_end_mock() {
 
     assert_eq!(calls.inits.load(Ordering::SeqCst), 1);
     assert_eq!(calls.commits.load(Ordering::SeqCst), 1);
+    let mut actual = calls.puts.lock().unwrap().clone();
+    actual.sort();
+    assert_eq!(
+        actual,
+        [("/part1".into(), 10 * 1024 * 1024), ("/part2".into(), 7)]
+    );
     let _ = std::fs::remove_file(&file_path);
     server.abort();
 }
@@ -1070,4 +1092,69 @@ async fn validates_reported_ranges_before_writing_any_bytes() {
             assert!(matches!(result, Err(crate::Error::Transfer(_))), "{header}");
         }
     }
+}
+
+#[tokio::test]
+async fn rapid_miss_reuses_init_and_empty_source_sends_no_extra_bytes() {
+    let (client, calls, server) = mock_upload_client(false).await;
+    let dir = tmp_dir("empty-upload");
+    let file = dir.join("empty");
+    std::fs::write(&file, b"").unwrap();
+    let result = upload(
+        &client,
+        "0",
+        &file,
+        &UploadOptions::default(),
+        Arc::new(|n| assert_eq!(n, 0)),
+        &TransferControl::new(),
+    )
+    .await;
+    server.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        matches!(result, Ok(UploadOutcome::Completed(_))),
+        "{result:?}"
+    );
+    assert_eq!(calls.inits.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.commits.load(Ordering::SeqCst), 1);
+    assert_eq!(&*calls.puts.lock().unwrap(), &[("/part1".into(), 0)]);
+}
+
+#[tokio::test]
+async fn failed_commit_wrong_authorization_and_denied_put_are_not_replayed() {
+    let dir = tmp_dir("no-replay");
+    let file = dir.join("sample");
+    std::fs::write(&file, b"123").unwrap();
+    for (bad_commit, wrong_part, denied) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let (client, calls, server) = mock_upload_client(bad_commit).await;
+        calls.fail_commit.store(bad_commit, Ordering::SeqCst);
+        calls.wrong_part.store(wrong_part, Ordering::SeqCst);
+        calls.denied.store(denied, Ordering::SeqCst);
+        let error = upload(
+            &client,
+            "0",
+            &file,
+            &UploadOptions::default(),
+            Arc::new(|_| panic!("unexpected progress")),
+            &TransferControl::new(),
+        )
+        .await
+        .unwrap_err();
+        server.abort();
+        assert_eq!(calls.inits.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.commits.load(Ordering::SeqCst), u64::from(bad_commit));
+        assert_eq!(calls.puts.lock().unwrap().len(), usize::from(denied));
+        assert!(!error.to_string().contains("private response marker"));
+        if denied {
+            assert!(matches!(
+                error,
+                crate::Error::HttpStatus { status: 403, .. }
+            ));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

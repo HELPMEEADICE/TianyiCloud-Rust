@@ -120,49 +120,8 @@ pub async fn upload(
             Ok(v) => v,
             Err(e) => return into_upload_result(e),
         };
-    info!(
-        "upload start: name={} size={} parts={} part_size={}",
-        file_name,
-        file_size,
-        slice_md5s.len(),
-        part_size
-    );
-
-    // 秒传尝试
-    if opts.rapid_upload {
-        if let Err(e) = control.checkpoint().await {
-            return into_upload_result(e);
-        }
-        match try_rapid_upload(
-            client,
-            parent_folder_id,
-            &file_name,
-            file_size,
-            &file_md5,
-            &slice_md5s,
-            part_size,
-            opts.overwrite,
-            control,
-        )
-        .await
-        {
-            Ok(Some(f)) => {
-                // 秒传已提交：返回前仍然响应暂停/取消（暂停在此挂起）
-                if let Err(e) = control.checkpoint().await {
-                    return into_upload_result(e);
-                }
-                info!("rapid upload success: {}", f.file_name);
-                progress(file_size);
-                return Ok(UploadOutcome::Completed(f));
-            }
-            Ok(None) => {}
-            Err(e) if e.is_interrupted() => return into_upload_result(e),
-            Err(e) => {
-                warn!("rapid upload failed: {e}, fallback to multipart");
-            }
-        }
-    }
-
+    // 秒传与普通上传使用相同初始化请求。命中时按服务器指示直接提交；
+    // 未命中时复用同一 uploadFileId，提交结果不明时绝不能重放整笔写操作。
     // 初始化多分片上传
     if let Err(e) = control.checkpoint().await {
         return into_upload_result(e);
@@ -177,12 +136,10 @@ pub async fn upload(
         part_size,
     )
     .await?;
-    info!(
-        "initMultiUpload ok: upload_file_id={} file_data_exists={}",
-        init.upload_file_id, init.file_data_exists
-    );
-
     if init.file_data_exists == 1 {
+        if opts.rapid_upload {
+            info!("rapid upload: remote data exists");
+        }
         // 服务端已有，直接提交（提交前仍要响应取消，避免“取消后仍创建文件”）
         if let Err(e) = control.checkpoint().await {
             return into_upload_result(e);
@@ -194,12 +151,10 @@ pub async fn upload(
 
     // 计算分片数
     let part_size_u = part_size as u64;
-    let count = file_size.div_ceil(part_size_u).max(1) as usize;
-    let last_size = if file_size % part_size_u == 0 {
-        part_size_u
-    } else {
-        file_size % part_size_u
-    };
+    let count = file_size.div_ceil(part_size_u).max(1);
+    if count != slice_md5s.len() as u64 {
+        return Err(Error::Transfer("上传数据长度与分片数量不符".into()));
+    }
 
     // 只为并发窗口内的分片构造请求。失败或取消时，丢弃流会一起释放在途请求。
     let thread_count = opts.thread_count.max(1) as usize;
@@ -209,51 +164,38 @@ pub async fn upload(
     let mut parts = futures::stream::iter(0..hashes.len())
         .map(|i| async move {
             let part_no = i + 1;
-            let hex_bytes = hex::decode(&hashes[i]).unwrap_or_default();
+            let hex_bytes =
+                hex::decode(&hashes[i]).map_err(|_| Error::Transfer("无效的分片摘要".into()))?;
             let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, hex_bytes);
             let part_info = format!("{part_no}-{b64}");
-            // 请求分片上传 URL 前的检查点：暂停时不发起新请求
             control.checkpoint().await?;
             let urls = get_multi_upload_urls(client, upload_file_id, &[part_info]).await?;
-            let url_info = urls
-                .first()
-                .ok_or_else(|| Error::Transfer(format!("part {part_no}: empty upload url list")))?;
-            let part_number = url_info.0;
-            let req_url = url_info.1.request_url.clone();
-            let headers = parse_http_headers(&url_info.1.request_header);
-
-            // 读取分片数据前再检查一次：暂停时不留大缓冲
+            // 一个响应可同时携带多个分片授权，不能以列表顺序决定本地读取偏移。
+            let (_, url) = urls
+                .into_iter()
+                .find(|(n, _)| *n as usize == part_no)
+                .ok_or_else(|| Error::Transfer(format!("没有分片 {part_no} 的上传授权")))?;
+            let headers = parse_http_headers(&url.request_header);
             control.checkpoint().await?;
-            let offset = (part_number as u64 - 1) * part_size_u;
-            let len = if part_number as usize == count {
-                last_size
-            } else {
-                part_size_u
-            };
+            let offset = i as u64 * part_size_u;
+            let len = part_size_u.min(file_size - offset);
 
             // 读分片数据（限速在这里记账：见 read_part_throttled）
             let buf = bytes::Bytes::from(read_part_throttled(local_path, offset, len, rate).await?);
 
-            // PUT 上传（带重试）
-            let mut attempt = 0u32;
+            let mut attempt = 0;
             loop {
-                match put_part_bytes(client, &req_url, &headers, buf.clone()).await {
+                control.checkpoint().await?;
+                attempt += 1;
+                match put_part_bytes(client, &url.request_url, &headers, buf.clone()).await {
                     Ok(()) => break,
-                    Err(e) => {
-                        attempt += 1;
-                        if attempt >= 3 {
-                            // 日志里不带签名 URL
-                            warn!("part {part_no} put failed after {attempt} tries: {e}");
-                            return Err(e);
-                        }
-                        warn!("part {part_no} put failed (try {attempt}): {e}, retrying");
+                    Err(e) if attempt < 3 && super::retry_chunk(&e) => {
+                        warn!("part {part_no} put failed (try {attempt}), retrying");
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                        // 重试前响应取消，避免取消后还继续重试
-                        control.checkpoint().await?;
                     }
+                    Err(e) => return Err(e),
                 }
             }
-            info!("part {part_no} uploaded, {} bytes", len);
             Ok::<_, Error>(len)
         })
         .buffer_unordered(thread_count);
@@ -275,11 +217,6 @@ pub async fn upload(
     }
     info!("all {} parts uploaded, committing", count);
     let commit = commit_multipart_upload(client, &init.upload_file_id, opts.overwrite).await?;
-    info!(
-        "commit ok: file_id={} name={}",
-        commit.user_file_id, commit.file_name
-    );
-
     // 生成 CAS torrent（可选，异步不影响结果）
     if opts.generate_torrent && !piece_sha1s.is_empty() && file_size > 0 {
         let torrent_name = format!("{}.cas.torrent", file_name);
@@ -414,31 +351,4 @@ pub(super) async fn compute_md5s(
 
     let whole_hex = hex::encode_upper(whole.finalize().as_slice());
     Ok((whole_hex, parts, part_sha1s))
-}
-
-/// 秒传
-#[allow(clippy::too_many_arguments)]
-async fn try_rapid_upload(
-    client: &TianyiClient,
-    parent_id: &str,
-    file_name: &str,
-    file_size: u64,
-    file_md5: &str,
-    slice_md5s: &[String],
-    slice_size: i64,
-    overwrite: bool,
-    control: &TransferControl,
-) -> Result<Option<CommitFile>> {
-    let init = init_multipart_upload(
-        client, parent_id, file_name, file_size, file_md5, slice_md5s, slice_size,
-    )
-    .await?;
-
-    if init.file_data_exists == 1 {
-        // 提交前响应取消：取消后不应再创建文件
-        control.checkpoint().await?;
-        let commit = commit_multipart_upload(client, &init.upload_file_id, overwrite).await?;
-        return Ok(Some(commit));
-    }
-    Ok(None)
 }
