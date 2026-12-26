@@ -64,6 +64,8 @@ struct DiskRow<T> {
 #[derive(Default)]
 pub(super) struct Table {
     pub(super) rows: Vec<Task>,
+    // 只属于本次调度，排队、认领、运行与暂停期间保留。外部修订不继承旧控制句柄。
+    pub(super) local_pending: HashSet<u64>,
     changes: HashMap<u64, Change>,
     revisions: HashMap<u64, Option<u64>>,
 }
@@ -84,6 +86,7 @@ impl Table {
                 return true;
             }
             self.changes.insert(task.id, Change::Removed);
+            self.local_pending.remove(&task.id);
             false
         });
         before - self.rows.len()
@@ -92,6 +95,7 @@ impl Table {
     fn snapshot(&mut self) -> Self {
         Self {
             rows: self.rows.clone(),
+            local_pending: HashSet::new(),
             changes: std::mem::take(&mut self.changes),
             revisions: self.revisions.clone(),
         }
@@ -143,6 +147,10 @@ impl Table {
     fn accept(&mut self, merged: Table, conflicts: &HashSet<u64>) -> bool {
         let before = self.changes.len();
         self.changes.retain(|id, _| !conflicts.contains(id));
+        for id in conflicts {
+            self.local_pending.remove(id);
+        }
+        self.local_pending.extend(merged.local_pending);
         self.revisions = merged.revisions;
         self.rows = if self.changes.is_empty() {
             merged.rows
@@ -168,6 +176,15 @@ impl Table {
             // 若状态本身已改变，apply 不会覆盖，交给 edit_locked 处理。
             if self.changes.contains_key(&command.id) {
                 command.apply(self);
+            }
+            match self.status(command.id) {
+                Some(TaskStatus::Pending | TaskStatus::Running) => {
+                    self.local_pending.insert(command.id);
+                }
+                Some(TaskStatus::Paused) => {}
+                _ => {
+                    self.local_pending.remove(&command.id);
+                }
             }
         }
         Ok(late_conflict)
@@ -279,8 +296,19 @@ impl TableStore {
         })
     }
 
-    pub(super) fn try_start(self: &Arc<Self>, id: u64) -> Result<TaskLease> {
+    fn require_local(&self, id: u64) -> Result<()> {
+        if self.lock().local_pending.contains(&id) {
+            Ok(())
+        } else {
+            Err(Error::InvalidRequest("本地排队任务已失效".into()))
+        }
+    }
+
+    pub(super) fn try_start(self: &Arc<Self>, id: u64, local: bool) -> Result<TaskLease> {
         let transaction = self.transaction()?;
+        if local {
+            self.require_local(id)?;
+        }
         let lease = TaskLease::acquire(self, id)?;
         let result = self.edit_locked(id, TaskEdit::Start);
         if result.is_ok() {
@@ -291,10 +319,38 @@ impl TableStore {
         Ok(lease)
     }
 
-    pub(super) fn edit(&self, id: u64, action: TaskEdit) -> Result<()> {
-        let _transaction = self.transaction()?;
+    fn require_idle(&self, id: u64) -> Result<()> {
         if self.is_running_here(id) || TaskLease::held_elsewhere(self, id)? {
             return Err(Error::InvalidRequest("当前任务仍有执行实例".into()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn confirm_pending(&self, id: u64) -> Result<()> {
+        let _transaction = self.transaction()?;
+        self.require_idle(id)?;
+        let disk = self
+            .path
+            .as_deref()
+            .map(|path| read_table(path, false))
+            .transpose()?;
+        let table = self.lock();
+        let pending = Some(TaskStatus::Pending);
+        if table.status(id) != pending
+            || disk.is_some_and(|other| {
+                other.status(id) != pending || table.revisions.get(&id) != other.revisions.get(&id)
+            })
+        {
+            return Err(Error::InvalidRequest("任务已改变，请重新确认".into()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn edit(&self, id: u64, action: TaskEdit) -> Result<()> {
+        let _transaction = self.transaction()?;
+        self.require_idle(id)?;
+        if matches!(action, TaskEdit::Requeue { local: true }) {
+            self.require_local(id)?;
         }
         self.edit_locked(id, action)
     }
@@ -421,6 +477,7 @@ impl TableStore {
         for (i, mut task) in additions.into_iter().enumerate() {
             task.id = base + i as u64;
             ids.push(task.id);
+            merged.local_pending.insert(task.id);
             merged.revisions.insert(task.id, Some(rand::random()));
             merged.rows.push(task);
         }
@@ -477,6 +534,22 @@ mod tests {
         );
         row.id = id;
         row
+    }
+
+    #[test]
+    fn local_pause_covers_the_interval_before_running_is_confirmed() {
+        let tasks = crate::task::TaskManager::new(None);
+        let id = tasks.enqueue(row(0)).unwrap();
+        let transaction = tasks.store.transaction().unwrap();
+        let lease = TaskLease::acquire(&tasks.store, id).unwrap();
+        assert!(!tasks.is_running_here(id));
+        assert!(tasks.pause_local(id));
+        assert!(tasks.store.edit_locked(id, TaskEdit::Start).is_err());
+        drop(transaction);
+        drop(lease);
+        assert_eq!(tasks.get(id).unwrap().status, TaskStatus::Paused);
+        assert!(tasks.requeue_local(id));
+        let _next = tasks.try_start_local(id).unwrap();
     }
 
     #[test]

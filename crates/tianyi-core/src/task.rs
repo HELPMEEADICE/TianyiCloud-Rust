@@ -11,7 +11,7 @@ pub use scope::TaskScope;
 use crate::error::{Error, Result};
 use persistence::TableStore;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -108,7 +108,7 @@ fn transition_allowed(from: TaskStatus, to: TaskStatus) -> bool {
 #[derive(Clone, Copy)]
 enum TaskEdit {
     Start,
-    Requeue,
+    Requeue { local: bool },
     Transition(TaskStatus),
     Remove,
 }
@@ -117,7 +117,7 @@ impl TaskEdit {
     fn target(self) -> Option<TaskStatus> {
         match self {
             Self::Start => Some(TaskStatus::Running),
-            Self::Requeue => Some(TaskStatus::Pending),
+            Self::Requeue { .. } => Some(TaskStatus::Pending),
             Self::Transition(to) => Some(to),
             Self::Remove => None,
         }
@@ -126,12 +126,17 @@ impl TaskEdit {
     fn prepare(self, task: &mut Task) -> bool {
         match self {
             Self::Start if task.status == TaskStatus::Pending => task.status = TaskStatus::Running,
-            Self::Requeue if task.status.can_resume() || task.status.is_terminal() => {
+            Self::Requeue { local } => {
                 if task.status.is_terminal() {
+                    if local {
+                        return false;
+                    }
                     task.progress = 0.0;
                     task.bytes_done = 0;
                     task.last_done = 0;
                     task.last_speed_time = 0;
+                } else if !task.status.can_resume() {
+                    return false;
                 }
                 task.speed = 0;
                 task.error = None;
@@ -305,7 +310,18 @@ impl TaskManager {
     /// 独占认领 Pending 任务。只有成功提交 Running 后才能发起实际传输。
     pub fn try_start(&self, id: u64) -> Result<TaskLease> {
         self.begin_write();
-        self.store.try_start(id)
+        self.store.try_start(id, false)
+    }
+
+    /// 仅认领本管理器登记或重新排队的任务。同步到同编号的外部任务后旧调度失效。
+    pub fn try_start_local(&self, id: u64) -> Result<TaskLease> {
+        self.begin_write();
+        self.store.try_start(id, true)
+    }
+
+    /// 已经是 Pending 时，只确认磁盘修订和状态，不改写任务表。
+    pub fn confirm_pending(&self, id: u64) -> Result<()> {
+        self.store.confirm_pending(id)
     }
 
     /// 本管理器是否仍持有该任务的执行租约，包括已挂起、尚未退出的作业。
@@ -315,7 +331,17 @@ impl TaskManager {
 
     /// 将已暂停或终态的任务重新排队。活动实例未退出或磁盘提交失败时返回 false。
     pub fn requeue(&self, id: u64) -> bool {
-        match self.try_requeue(id) {
+        self.requeue_with(id, false)
+    }
+
+    /// 保留原控制句柄的暂停队列只能唤醒本地任务。
+    pub fn requeue_local(&self, id: u64) -> bool {
+        self.requeue_with(id, true)
+    }
+
+    fn requeue_with(&self, id: u64, local: bool) -> bool {
+        self.begin_write();
+        match self.store.edit(id, TaskEdit::Requeue { local }) {
             Ok(()) => true,
             Err(e) => {
                 log::warn!("任务 {id} 重新排队失败：{e}");
@@ -327,7 +353,7 @@ impl TaskManager {
     /// 与 [Self::requeue] 相同，区分状态冲突与存储错误。
     pub fn try_requeue(&self, id: u64) -> Result<()> {
         self.begin_write();
-        self.store.edit(id, TaskEdit::Requeue)
+        self.store.edit(id, TaskEdit::Requeue { local: false })
     }
 
     /// 需要向调用者确认写入结果时使用。失败不会把本次命令留到下一轮写入。
@@ -370,10 +396,47 @@ impl TaskManager {
                 return false;
             }
             update(task);
+            if to.is_terminal() {
+                guard.local_pending.remove(&id);
+            }
             guard.touch(id);
         }
         self.persist_blocking();
         self.inspect(|rows| rows.iter().any(|row| row.id == id && row.status == to))
+    }
+
+    /// 关窗或注销时只暂停自己调度的任务，包含尚未确认 Running 的本地认领。
+    pub fn pause_local(&self, id: u64) -> bool {
+        self.update_local(id, |task| task.advance(TaskStatus::Paused))
+    }
+
+    /// 目录扫描结束时，任务可能已完成、被移除或被另一进程替换。
+    pub fn set_local_upload_size(&self, id: u64, path: &Path, size: u64) -> bool {
+        self.update_local(id, |task| {
+            if task.direction != TaskDirection::Upload || task.local_path != path {
+                return false;
+            }
+            task.file_size = size;
+            true
+        })
+    }
+
+    fn update_local(&self, id: u64, update: impl FnOnce(&mut Task) -> bool) -> bool {
+        {
+            let mut table = self.store.lock();
+            if !table.local_pending.contains(&id) {
+                return false;
+            }
+            let Some(row) = table.rows.iter_mut().find(|row| row.id == id) else {
+                return false;
+            };
+            if row.status.is_terminal() || !update(row) {
+                return false;
+            }
+            table.touch(id);
+        }
+        self.persist_blocking();
+        self.store.lock().local_pending.contains(&id)
     }
 
     /// 写入进度/速度（仅对 Pending / Running 任务有效）

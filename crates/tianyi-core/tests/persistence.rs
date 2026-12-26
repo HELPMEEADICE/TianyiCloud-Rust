@@ -495,6 +495,90 @@ fn a_stale_pending_view_cannot_claim_a_new_attempt() {
 }
 
 #[test]
+fn a_synced_replacement_does_not_inherit_local_queue_ownership() {
+    let tmp = TempDir::new("local-queue");
+    let path = tmp.path().join("tasks.json");
+    let queue = TaskManager::new(Some(path.clone()));
+    let mut upload = task(0, "same");
+    upload.direction = TaskDirection::Upload;
+    let id = queue.enqueue(upload.clone()).unwrap();
+    let peer = TaskManager::new(Some(path.clone()));
+    peer.try_transition(id, TaskStatus::Paused).unwrap();
+    peer.try_remove(id).unwrap();
+    let replacement = TaskManager::new(Some(path.clone()));
+    assert_eq!(replacement.enqueue(upload).unwrap(), id);
+
+    // 等待调度期间，另一次写盘已把同编号、同路径的新行及其修订同步到内存。
+    assert!(queue.flush_progress());
+    assert_eq!(queue.get(id).unwrap().status, TaskStatus::Pending);
+    let before = std::fs::read(&path).unwrap();
+    assert!(queue.try_start_local(id).is_err());
+    assert!(!queue.pause_local(id));
+    assert!(!queue.set_local_upload_size(id, Path::new("same"), 999));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(replacement.pause_local(id));
+    assert!(queue.flush_progress());
+    assert_eq!(queue.get(id).unwrap().status, TaskStatus::Paused);
+    assert!(!queue.requeue_local(id));
+    assert!(replacement.requeue_local(id));
+    let _lease = replacement.try_start_local(id).unwrap();
+}
+
+#[test]
+fn local_ownership_survives_size_updates_and_a_queued_pause() {
+    let tmp = TempDir::new("local-size");
+    let path = tmp.path().join("tasks.json");
+    let queue = TaskManager::new(Some(path.clone()));
+    let mut upload = task(0, "folder");
+    upload.direction = TaskDirection::Upload;
+    let ids = queue.enqueue_batch(vec![upload, task(0, "file")]).unwrap();
+    let id = ids[0];
+    let folder = Path::new("folder");
+    assert!(!queue.set_local_upload_size(id, Path::new("other"), 1));
+    assert!(!queue.set_local_upload_size(ids[1], Path::new("file"), 1));
+    assert!(queue.pause_local(id));
+    assert!(queue.set_local_upload_size(id, folder, 3));
+    assert!(queue.requeue_local(id));
+    let lease = queue.try_start_local(id).unwrap();
+    assert!(queue.set_local_upload_size(id, folder, 5));
+    assert!(queue.pause_local(id));
+    drop(lease);
+    let restarted = TaskManager::new(Some(path));
+    assert_eq!(restarted.get(id).unwrap().file_size, 5);
+    assert!(!restarted.requeue_local(id));
+    restarted.try_requeue(id).unwrap();
+    let _next = restarted.try_start_local(id).unwrap();
+}
+
+#[test]
+fn confirming_pending_is_read_only_and_rejects_a_new_revision() {
+    use tianyi_core::Error;
+
+    let tmp = TempDir::new("confirm-pending");
+    let path = tmp.path().join("tasks.json");
+    let owner = TaskManager::new(Some(path.clone()));
+    let id = owner.enqueue(task(0, "pending")).unwrap();
+    let peer = TaskManager::new(Some(path.clone()));
+    let before = std::fs::read(&path).unwrap();
+    peer.confirm_pending(id).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    owner.try_transition(id, TaskStatus::Paused).unwrap();
+    owner.try_requeue(id).unwrap();
+    let after = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        peer.confirm_pending(id),
+        Err(Error::InvalidRequest(_))
+    ));
+    assert_eq!(peer.persist_writes(), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), after);
+    owner.try_remove(id).unwrap();
+    assert!(matches!(
+        peer.confirm_pending(id),
+        Err(Error::InvalidRequest(_))
+    ));
+}
+
+#[test]
 fn requeue_preserves_resume_progress_and_resets_terminal_attempts() {
     let tasks = TaskManager::new(None);
     let id = tasks.enqueue(task(0, "memory")).unwrap();
