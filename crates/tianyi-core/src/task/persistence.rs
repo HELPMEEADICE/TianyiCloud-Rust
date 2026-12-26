@@ -4,7 +4,7 @@ mod lease;
 
 pub use lease::TaskLease;
 
-use super::{Dispatch, Task};
+use super::{Task, TaskEdit, TaskStatus};
 use crate::error::{Error, Result};
 use crate::flock::FileLock;
 use crate::fsutil::{corrupt_path, sibling_path, write_atomic};
@@ -22,6 +22,32 @@ const LOCK_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 enum Change {
     Touched,
     Removed,
+}
+
+#[derive(Clone, Copy)]
+struct RowEdit {
+    id: u64,
+    from: TaskStatus,
+    action: TaskEdit,
+}
+
+impl RowEdit {
+    fn apply(self, table: &mut Table) -> bool {
+        let Some(row) = table.rows.iter_mut().find(|row| row.id == self.id) else {
+            return false;
+        };
+        if row.status != self.from {
+            return false;
+        }
+        if matches!(self.action, TaskEdit::Remove) {
+            table.rows.retain(|row| row.id != self.id);
+            table.revisions.remove(&self.id);
+            table.changes.remove(&self.id);
+            true
+        } else {
+            self.action.prepare(row)
+        }
+    }
 }
 
 /// 只在磁盘数组中携带修订号。旧行没有此字段；不存在的行与没有修订号的行不同。
@@ -43,6 +69,10 @@ pub(super) struct Table {
 }
 
 impl Table {
+    fn status(&self, id: u64) -> Option<TaskStatus> {
+        self.rows.iter().find(|row| row.id == id).map(|r| r.status)
+    }
+
     pub(super) fn touch(&mut self, id: u64) {
         self.changes.insert(id, Change::Touched);
     }
@@ -123,6 +153,26 @@ impl Table {
         before != self.changes.len()
     }
 
+    fn confirm(
+        &mut self,
+        merged: Table,
+        conflicts: &HashSet<u64>,
+        edit: Option<RowEdit>,
+    ) -> Result<bool> {
+        let late_conflict = self.accept(merged, conflicts);
+        if let Some(command) = edit {
+            if conflicts.contains(&command.id) {
+                return Err(Error::InvalidRequest("任务已改变，请重新确认".into()));
+            }
+            // 目录大小或进度在 fsync 期间更新时，保留新值并补上同一行的状态转换。
+            // 若状态本身已改变，apply 不会覆盖，交给 edit_locked 处理。
+            if self.changes.contains_key(&command.id) {
+                command.apply(self);
+            }
+        }
+        Ok(late_conflict)
+    }
+
     fn encode(&self) -> Result<Vec<u8>> {
         let rows: Vec<_> = self
             .rows
@@ -148,7 +198,8 @@ pub(super) struct TableStore {
     next_id: Mutex<u64>,
     path: Option<PathBuf>,
     writer: Mutex<()>,
-    active: Mutex<HashSet<u64>>,
+    // false 为已取得单任务锁、尚未确认 Running；true 才能唤醒原执行实例。
+    active: Mutex<HashMap<u64, bool>>,
     pub(super) writes: AtomicU64,
 }
 
@@ -185,7 +236,7 @@ impl TableStore {
             next_id: Mutex::new(next),
             path,
             writer: Mutex::new(()),
-            active: Mutex::new(HashSet::new()),
+            active: Mutex::new(HashMap::new()),
             writes: AtomicU64::new(0),
         }
     }
@@ -219,7 +270,7 @@ impl TableStore {
     }
 
     pub(super) fn is_running_here(&self, id: u64) -> bool {
-        lock_or_recover(&self.active).contains(&id)
+        lock_or_recover(&self.active).get(&id) == Some(&true)
     }
 
     pub(super) fn running_elsewhere(&self, id: u64) -> bool {
@@ -229,19 +280,37 @@ impl TableStore {
     pub(super) fn try_start(self: &Arc<Self>, id: u64) -> Result<TaskLease> {
         let transaction = self.transaction()?;
         let lease = TaskLease::acquire(self, id)?;
-        let result = self.commit_locked(Vec::new(), Some((id, Dispatch::Start)));
+        let result = self.edit_locked(id, TaskEdit::Start);
+        if result.is_ok() {
+            lock_or_recover(&self.active).insert(id, true);
+        }
         drop(transaction);
         result?;
         Ok(lease)
     }
 
-    pub(super) fn requeue(&self, id: u64) -> Result<()> {
+    pub(super) fn edit(&self, id: u64, action: TaskEdit) -> Result<()> {
         let _transaction = self.transaction()?;
         if self.is_running_here(id) || self.running_elsewhere(id) {
             return Err(Error::InvalidRequest("当前任务仍有执行实例".into()));
         }
-        self.commit_locked(Vec::new(), Some((id, Dispatch::Requeue)))?;
-        Ok(())
+        self.edit_locked(id, action)
+    }
+
+    fn edit_locked(&self, id: u64, action: TaskEdit) -> Result<()> {
+        let from = self
+            .lock()
+            .status(id)
+            .ok_or_else(|| Error::InvalidRequest("任务不存在".into()))?;
+        let edit = RowEdit { id, from, action };
+        self.commit_locked(Vec::new(), Some(edit))?;
+        if self.lock().status(id) == action.target() {
+            return Ok(());
+        }
+        // 本地暂停、取消或删除在写盘期间抢先。释放执行租约前先提交这些更改，
+        // 防止另一进程读到未真正执行的 Running。失败仍保留其脏标记。
+        self.commit_locked(Vec::new(), None)?;
+        Err(Error::InvalidRequest("任务已改变，请重新确认".into()))
     }
 
     fn transaction(&self) -> Result<(MutexGuard<'_, ()>, Option<FileLock>)> {
@@ -268,11 +337,7 @@ impl TableStore {
         self.commit_locked(additions, None)
     }
 
-    fn commit_locked(
-        &self,
-        additions: Vec<Task>,
-        dispatch: Option<(u64, Dispatch)>,
-    ) -> Result<Vec<u64>> {
+    fn commit_locked(&self, additions: Vec<Task>, edit: Option<RowEdit>) -> Result<Vec<u64>> {
         let disk = self
             .path
             .as_deref()
@@ -295,30 +360,21 @@ impl TableStore {
             };
             (table, HashSet::new(), false)
         };
-        if let Some((id, action)) = dispatch {
-            if !conflicts.contains(&id) {
-                let row = merged.rows.iter_mut().find(|row| row.id == id);
-                if !row.is_some_and(|row| action.prepare(row)) {
-                    self.lock().restore(snapshot.changes);
-                    return Err(Error::InvalidRequest("任务不存在或状态不允许调度".into()));
-                }
-                merged.revisions.insert(id, Some(rand::random()));
+        if let Some(command) = edit.filter(|command| !conflicts.contains(&command.id)) {
+            if !command.apply(&mut merged) {
+                self.lock().restore(snapshot.changes);
+                return Err(Error::InvalidRequest("任务不存在或状态不允许操作".into()));
+            }
+            if command.action.target().is_some() {
+                merged.revisions.insert(command.id, Some(rand::random()));
             }
         }
         match self.append_and_write(&mut merged, additions) {
             Ok(ids) => {
-                let mut table = self.lock();
-                let late_conflict = table.accept(merged, &conflicts);
-                if let Some((id, action)) = dispatch {
-                    let row = table.rows.iter().find(|row| row.id == id);
-                    if conflicts.contains(&id) || row.map(|r| r.status) != Some(action.target()) {
-                        return Err(Error::InvalidRequest("任务已改变，请重新确认".into()));
-                    }
-                }
-                drop(table);
+                let late_conflict = self.lock().confirm(merged, &conflicts, edit)?;
                 if rejected || late_conflict {
                     let message = "任务已在其他实例修改，已放弃过期写入并同步最新状态";
-                    if ids.is_empty() && dispatch.is_none() {
+                    if ids.is_empty() && edit.is_none() {
                         return Err(Error::Config(message.into()));
                     }
                     // 新任务已登记，不能返回失败引导调用者重复入队。
@@ -485,5 +541,36 @@ mod tests {
         assert_eq!(table.rows[1].bytes_done, 3);
         assert!(!table.changes.contains_key(&1));
         assert!(table.changes.contains_key(&2));
+    }
+
+    #[test]
+    fn confirming_a_claim_preserves_late_size_updates_but_never_overrides_pause() {
+        for interrupted in [false, true] {
+            let mut table = Table {
+                rows: vec![row(1)],
+                ..Default::default()
+            };
+            let claim = RowEdit {
+                id: 1,
+                from: TaskStatus::Pending,
+                action: TaskEdit::Start,
+            };
+            let mut disk = table.snapshot();
+            assert!(claim.apply(&mut disk));
+            table.rows[0].file_size = 123;
+            if interrupted {
+                table.rows[0].status = TaskStatus::Paused;
+            }
+            table.touch(1);
+            table.confirm(disk, &HashSet::new(), Some(claim)).unwrap();
+            let expected = if interrupted {
+                TaskStatus::Paused
+            } else {
+                TaskStatus::Running
+            };
+            assert_eq!(table.status(1), Some(expected));
+            assert_eq!(table.rows[0].file_size, 123);
+            assert!(table.changes.contains_key(&1));
+        }
     }
 }

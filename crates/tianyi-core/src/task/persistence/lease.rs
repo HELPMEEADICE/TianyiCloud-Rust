@@ -29,8 +29,11 @@ impl TaskLease {
             .as_deref()
             .map(|path| try_lock_exclusive(&lease_path(path, id)).ok_or_else(busy))
             .transpose()?;
-        if !lock_or_recover(&store.active).insert(id) {
-            return Err(busy());
+        match lock_or_recover(&store.active).entry(id) {
+            std::collections::hash_map::Entry::Occupied(_) => return Err(busy()),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(false);
+            }
         }
         Ok(Self {
             store: Arc::clone(store),
@@ -43,7 +46,7 @@ impl TaskLease {
         let Some(path) = &store.path else {
             return false;
         };
-        if store.is_running_here(id) {
+        if lock_or_recover(&store.active).contains_key(&id) {
             return false;
         }
         let path = lease_path(path, id);

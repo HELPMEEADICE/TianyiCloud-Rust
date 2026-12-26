@@ -104,24 +104,28 @@ fn transition_allowed(from: TaskStatus, to: TaskStatus) -> bool {
     )
 }
 
-/// 必须先持久化才能执行的调度操作。仅修改提交候选，不提前改变内存中的状态。
+/// 需要确认提交的单行操作。仅修改提交候选，不提前改变内存中的状态。
 #[derive(Clone, Copy)]
-enum Dispatch {
+enum TaskEdit {
     Start,
     Requeue,
+    Transition(TaskStatus),
+    Remove,
 }
 
-impl Dispatch {
-    fn target(self) -> TaskStatus {
+impl TaskEdit {
+    fn target(self) -> Option<TaskStatus> {
         match self {
-            Self::Start => TaskStatus::Running,
-            Self::Requeue => TaskStatus::Pending,
+            Self::Start => Some(TaskStatus::Running),
+            Self::Requeue => Some(TaskStatus::Pending),
+            Self::Transition(to) => Some(to),
+            Self::Remove => None,
         }
     }
 
     fn prepare(self, task: &mut Task) -> bool {
         match self {
-            Self::Start if task.status == TaskStatus::Pending => {}
+            Self::Start if task.status == TaskStatus::Pending => task.status = TaskStatus::Running,
             Self::Requeue if task.status.can_resume() || task.status.is_terminal() => {
                 if task.status.is_terminal() {
                     task.progress = 0.0;
@@ -131,10 +135,11 @@ impl Dispatch {
                 }
                 task.speed = 0;
                 task.error = None;
+                task.status = TaskStatus::Pending;
             }
+            Self::Transition(to) => return task.advance(to),
             _ => return false,
         }
-        task.status = self.target();
         true
     }
 }
@@ -173,6 +178,17 @@ pub struct Task {
 }
 
 impl Task {
+    fn advance(&mut self, to: TaskStatus) -> bool {
+        if !transition_allowed(self.status, to) {
+            return false;
+        }
+        self.status = to;
+        if to == TaskStatus::Paused || to.is_terminal() {
+            self.speed = 0;
+        }
+        true
+    }
+
     /// 供两端登记新任务。ID 由 [TaskManager::enqueue] 在锁内分配。
     pub fn pending(
         direction: TaskDirection,
@@ -300,13 +316,25 @@ impl TaskManager {
     /// 将已暂停或终态的任务重新排队。活动实例未退出或磁盘提交失败时返回 false。
     pub fn requeue(&self, id: u64) -> bool {
         self.begin_write();
-        match self.store.requeue(id) {
+        match self.store.edit(id, TaskEdit::Requeue) {
             Ok(()) => true,
             Err(e) => {
                 log::warn!("任务 {id} 重新排队失败：{e}");
                 false
             }
         }
+    }
+
+    /// 需要向调用者确认写入结果时使用。失败不会把本次命令留到下一轮写入。
+    pub fn try_transition(&self, id: u64, to: TaskStatus) -> Result<()> {
+        self.begin_write();
+        self.store.edit(id, TaskEdit::Transition(to))
+    }
+
+    /// 仅删除当前修订的任务。拒绝不存在、已被其他实例更新或仍在执行的任务。
+    pub fn try_remove(&self, id: u64) -> Result<()> {
+        self.begin_write();
+        self.store.edit(id, TaskEdit::Remove)
     }
 
     /// 状态机校验后推进状态；非法转换返回 false 且不修改任务
@@ -329,12 +357,8 @@ impl TaskManager {
             let Some(task) = guard.rows.iter_mut().find(|t| t.id == id) else {
                 return false;
             };
-            if !transition_allowed(task.status, to) {
+            if !task.advance(to) {
                 return false;
-            }
-            task.status = to;
-            if to == TaskStatus::Paused || to.is_terminal() {
-                task.speed = 0;
             }
             update(task);
             guard.touch(id);

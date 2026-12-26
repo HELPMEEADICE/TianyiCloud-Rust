@@ -537,3 +537,42 @@ fn admission_requires_a_successful_write_and_releases_failed_claims() {
     std::fs::rename(backup, &path).unwrap();
     let _run = tasks.try_start(id).unwrap();
 }
+
+#[test]
+fn explicit_edits_report_conflicts_and_never_queue_a_failed_command() {
+    use tianyi_core::Error;
+
+    let tmp = TempDir::new("explicit");
+    let path = tmp.path().join("tasks.json");
+    let backup = tmp.path().join("backup");
+    let tasks = TaskManager::new(Some(path.clone()));
+    let id = tasks.enqueue(task(0, "explicit")).unwrap();
+    let peer = TaskManager::new(Some(path.clone()));
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(matches!(
+        tasks.try_transition(id, TaskStatus::Paused),
+        Err(Error::Io(_))
+    ));
+    assert!(matches!(tasks.try_remove(id), Err(Error::Io(_))));
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(backup, &path).unwrap();
+    assert!(tasks.flush_progress());
+    assert_eq!(tasks.get(id).unwrap().status, TaskStatus::Pending);
+
+    tasks.try_transition(id, TaskStatus::Paused).unwrap();
+    assert!(matches!(
+        peer.try_transition(id, TaskStatus::Canceled),
+        Err(Error::InvalidRequest(_))
+    ));
+    assert_eq!(peer.get(id).unwrap().status, TaskStatus::Paused);
+    tasks.try_remove(id).unwrap();
+    assert!(matches!(peer.try_remove(id), Err(Error::InvalidRequest(_))));
+    assert!(TaskManager::new(Some(path)).get(id).is_none());
+
+    let memory = TaskManager::new(None);
+    let id = memory.enqueue(task(0, "memory")).unwrap();
+    memory.try_transition(id, TaskStatus::Canceled).unwrap();
+    memory.try_remove(id).unwrap();
+    assert!(memory.get(id).is_none());
+}
