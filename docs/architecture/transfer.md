@@ -11,6 +11,9 @@ flowchart TD
     GUI --> Task["task::TaskManager"]
     CLI --> Task
     Task --> Store["task/persistence · TableStore"]
+    Store --> Lease["task/persistence/lease · TaskLease"]
+    GUI -->|执行期间持有| Lease
+    CLI -->|执行期间持有| Lease
     Job --> Task
     Job --> Scope["task/scope · TaskScope"]
     Job --> Upload["transfer/upload · UploadPlan"]
@@ -38,19 +41,21 @@ flowchart TD
 
 1. 上传使用 `Task::pending`，下载使用 `Task::pending_download` 保存远端 ID、长度及可用版本。`remote_folder_id` 延续原有含义，上传表示父目录，下载表示文件。调用 `Task::bind` 绑定当前账号与云空间，随后用 `TaskManager::enqueue` 或 `enqueue_batch` 登记未编号的 Pending 任务。
 2. `Task::check_scope` 校验恢复时的归属。`JobRequest::from(&task)` 复制登记时的输入，`job::run` 对实际执行的冻结视图再次校验。切换账号、个人云与家庭云或家庭 ID 时，已绑定任务会要求切回原空间。单纯的令牌轮换不影响归属。
-3. `job::options_for` 从配置和调用方提供的共享限速桶构造上传、下载参数。前端先通过状态机进入 Running，再运行作业。进度回调给出累计字节，目录上传按各文件起始偏移累加，避免将重复的完成回调计入两次。
-4. `JobOutcome::status` 统一结果映射。`job::record_outcome` 在同一内存临界区处理状态、速度、错误和完成进度，再尝试一次写盘。删除后或状态机拒绝转换时返回 false。调用方仍需确认运行实例，GUI 可通过 `same_transfer` 识别同一 ID 重试之前的迟到回调。
+3. GUI 在取得并发许可后认领任务，CLI 在进入前台作业时认领。`TaskManager::try_start` 只接受 Pending，在确认修订号、取得独占租约并提交 Running 后才返回 [TaskLease](../../crates/tianyi-core/src/task/persistence/lease.rs)。两个前端随后读取已认领的行构造作业。CLI 的 `--no-wait` 跳过认领，后续可直接用 `task resume <id>` 启动。
+4. `job::options_for` 从配置和调用方提供的共享限速桶构造上传、下载参数。进度回调给出累计字节，目录上传按各文件起始偏移累加，避免将重复的完成回调计入两次。
+5. `JobOutcome::status` 统一结果映射。`job::record_outcome` 在同一内存临界区处理状态、速度、错误和完成进度，再尝试一次写盘。删除后或状态机拒绝转换时返回 false。调用方持有租约直到作业收尾。GUI 另用 `same_transfer` 拦截同一 ID 的旧实例回调。
 
 | 操作 | 检查点行为 | 恢复方式 |
 |---|---|---|
-| 活跃 GUI 任务调用 `pause` | 默认控制器通过 watch 等待，保留当前 future | 同一控制器调用 `resume` |
+| 已排队但尚未认领的 GUI 任务暂停 | 等待期间不占用传输并发许可 | 重新排队，保留原空间视图 |
+| 活跃 GUI 任务调用 `pause` | 默认控制器通过 watch 等待，保留当前 future 和执行租约 | `is_running_here` 确认后唤醒同一控制器 |
 | CLI `for_foreground` 调用 `pause` | 返回 `Error::Paused`，普通下载保留前缀 | 再次运行任务并创建控制器 |
 | 退出或登出调用 `suspend` | 唤醒已挂起检查点，结束本次实例，保留下载前缀 | 使用新实例 |
 | 用户调用 `cancel` | 返回 `Error::Canceled`，普通下载尝试删除本次临时文件 | 已取消实例不可恢复 |
 
 控制信号和进度回调在 [task/control](../../crates/tianyi-core/src/task/control.rs) 中定义。公开的 `task::TransferControl` 和 `transfer::ProgressCallback` 导入路径不变。CLI 第一次 Ctrl+C 请求暂停。如果在入口或首个检查点确认前收到第二次 Ctrl+C，则取消优先。确认后其他分片遵守同一结果，迟到的按键不能把已保留的断点改为取消。
 
-只有正在下载的实例接收到取消并执行清理时才会尝试删除当前前缀。`task cancel` 和 GUI 中没有活跃控制器的取消只修改任务记录，不能终止另一进程的传输或删除其断点。
+只有正在下载的实例接收到取消并执行清理时才会尝试删除当前前缀。`task cancel` 和 GUI 中没有活跃控制器的取消只修改可操作的任务记录。另一个实例仍持有执行租约时，必须在该实例中暂停或取消。
 
 暂停与取消是协作式的。进入单文件传输前已暂停或取消会直接返回对应结果。进行中的网络请求、限速等待和文件操作可能延迟响应。暂停无法撤销已经提交的远端写入。活跃上传在同一 future 恢复时保留会话，进程退出后需重新计算摘要并初始化。未假设服务端允许跨会话复用分片。
 
@@ -75,9 +80,18 @@ flowchart TD
 
 `tasks.json` 继续使用任务数组。可选 `scope` 缺失时反序列化为默认值，空值不写出。归属标签使用用户名或登录名与空间信息的稳定摘要，不新增账号明文或凭据。摘要用于匹配，不提供访问控制或匿名保证。旧任务和无登录身份登记的离线任务没有原始账号证据，仍可按既有流程手动恢复。旧版本程序重写任务表时可能丢失新增字段。外部 Rust 调用者若使用 `Task` 或 `JobRequest` 结构体字面量，需补充 `scope: Default::default()` 或改用构造函数。
 
-[TableStore](../../crates/tianyi-core/src/task/persistence.rs) 先串行化本进程的写入，再取得文件锁并读取最新磁盘表，在锁内为新增任务分配 ID 和原子替换文件。内存锁只覆盖行与修改标记的快照和合并。写盘期间的新修改不会被旧快照确认掉。写失败会归还未提交的标记，入队失败不会将新任务留在内存中。`next_id` 和 `add` 供旧代码兼容，仅靠它们无法协调多进程编号。
+[TableStore](../../crates/tianyi-core/src/task/persistence.rs) 串行化同一管理器的写入，取得 `tasks.json.lock` 后重读磁盘表，按行合并、为新增任务分配 ID 并原子替换文件。内存锁只覆盖行与修改标记的快照和合并。`enqueue_batch` 同步登记一批任务，失败不会在内存中留下新增行。`next_id` 和 `add` 供旧代码兼容，不能协调多进程编号。
 
-`enqueue_batch` 是同步调用，多条任务一次落盘。状态变化会尝试立即写入，转换成功只代表内存状态已接受。进度写盘按一秒间隔限制尝试，退出可用 `flush_progress` 收尾。启动时仍将遗留 Running 降级为 Paused。文件锁保护整表合并，无法判断另一个进程中某任务是否仍在执行。并发修改同一行仍有后写覆盖风险。跨进程执行租约、状态版本和崩溃恢复需要一起设计。
+磁盘行新增可选的随机 `revision`。它只供存储层比较，`Task`、`JobRequest` 和 CLI 输出不增加字段。合并时区分旧版无修订号的行和已删除的行，拒绝用过期行覆盖其他实例的修改或删除。即使编号和业务字段完全相同，重新登记也会分配新的修订号。写入期间发生的本地进度和目录大小更新仍待后续提交，旧修订的迟到更新不能继承其他实例的新修订号。
+
+| 入口 | 提交与失败语义 |
+|---|---|
+| `try_start`、`try_requeue`、`try_transition`、`try_remove` | 使用提交候选，持久化模式下写入成功后再确认。命令失败不会留下待执行的命令。冲突返回 `InvalidRequest`，任务表 I/O 错误向上传递。纯内存模式只在本管理器内协调。 |
+| `try_requeue` 与 `requeue` | 已暂停的任务保留进度，重试终态任务时清除进度、错误和速度采样。前者返回具体错误，后者记录错误并返回布尔值。CLI 的 `task resume` 只接收等待中或已暂停的任务。 |
+| `transition`、`update` 与作业收尾 | 先改内存再尝试写盘。I/O 失败时保留未提交标记，状态转换成功不保证已经落盘。新执行实例必须经 `try_start` 认领。 |
+| `set_progress` 与 `flush_progress` | 进度写入尝试按单调时间间隔一秒，单个管理器至多有一个进度写入在排队或执行。退出时显式同步刷新，不受该时间窗口限制。 |
+
+整表锁只保护存储事务。传输期间持有单独的 `tasks.json.run-<id>.lock`。进程退出后系统释放锁，启动时将已失去租约的 Running 恢复为 Paused。空锁文件可复用。这个约定只协调共用同一配置目录、支持文件锁且遵守租约的客户端，不会阻止另一个编号的作业访问同一远端文件。旧版本会忽略新增字段和执行锁，回退前应停止传输、退出所有实例并备份配置目录。
 
 ## 回归与扩展
 
@@ -88,6 +102,6 @@ cargo test --locked -p tianyi-core --lib job::
 cargo test --locked -p tianyi-core --test persistence
 ```
 
-本地 HTTP 测试记录请求次数、目标分片和长度，覆盖秒传命中与未命中、异常提交、空文件、切换空间、错位 Range、暂停续传、旧前缀迁移和取消。任务测试覆盖并发编号、写入失败、状态机、持久化兼容及归属隔离。实际云端吞吐、峰值内存、服务端对空片和长时间挂起授权的处理仍需独立验证。平台测试范围见[验证记录](testing.md)。
+回环 HTTP 测试记录请求次数、目标分片和长度，覆盖秒传命中与未命中、异常提交、空文件、切换空间、错位 Range、暂停续传、旧前缀迁移和取消。[持久化测试](../../crates/tianyi-core/tests/persistence.rs) 覆盖同一行的修订冲突、编号重用、写入失败和重试。[跨进程租约测试](../../crates/tianyi-core/tests/task_lease.rs) 使用管道同步，验证子进程持锁期间无法抢占、跳过析构退出后可恢复并再次认领。第二阶段的编译与测试均由 GitHub 托管运行器执行。实际云端吞吐、峰值内存、服务端对空片和长时间挂起授权的处理仍需独立验证。平台测试范围见[验证记录](testing.md)。
 
 可写挂载若需要上传，应先为关闭、冲突、失败和重试定义一致性语义，再提供一次稳定且可重读的来源。只读挂载保持零磁盘内容缓存。普通下载的临时文件不应用作挂载写回缓冲。当前没有第二种下载写入目标，按序写盘和前缀发布仍由下载模块直接负责。

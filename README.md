@@ -29,8 +29,8 @@ DISPLAY / Wayland / 桌面会话的 Linux 服务器、SSH 终端与 Docker 容�
 - **上传**：分片并发上传（线程数可配），支持**秒传**（同 MD5 免流量）、断点续传
 - **下载**：按 4 MiB 定长分片 + 有界并发下载；`.part` 始终是目标文件的**合法前缀**（分片按偏移升序整片追加），断点续传不会产生空洞
 - **暂停 / 继续 / 取消**：协作式检查点实现，暂停时任务在检查点挂起（保留 HTTP 会话与 multipart 会话），继续时原地恢复，不是“假暂停”，也不等同于取消
-- **任务状态机**：Pending / Running / Paused / Canceled / Completed / Failed，非法转换被拒绝；进程重启后 `Running` 自动降级为 `Paused`（不假装仍在传输）
-- **任务持久化**：`tasks.json` 与旧版本格式双向兼容，历史任务在传输页可见
+- **任务状态机** 支持 Pending / Running / Paused / Canceled / Completed / Failed。启动时仅将失去执行租约的 `Running` 任务恢复为 `Paused`，其他实例仍在传输的任务保持原状态
+- **任务历史** 保留 `tasks.json` 数组格式，传输页可以读取旧任务。新版本按任务修订号检查并发修改
 - **全局速度限制**：设置页「传输 → 速度限制」五档（不限速 / 1 / 5 / 10 / 20 MB/s），写入 `config.json` 的 `speed_limit`（**字节/秒**，0 = 不限）。上传与下载共用**一个**令牌桶（不是每个任务一个，否则设 1 MB/s、两路并发实际能跑 2 MB/s）。只对**新启动**的任务生效，在跑的任务沿用启动时那个桶；手改成非预设值（例如 3 MB/s）时五段一个都不亮、行内小字写出真实速率，不会显示与实际不符的选中项
 - **拖拽上传**：从资源管理器把文件/文件夹拖入窗口，自动上传到当前目录；文件夹递归建目录；批次去重不会重复入队
 - **网盘内拖拽移动**：按住拖拽文件到目标文件夹行松开
@@ -95,10 +95,8 @@ GUI 里有独立的「云盘挂载」页（空间选择 / 盘符选择 / 只读�
   一律走 stderr；`--jsonl` 提供「一行请求一行响应」的常驻会话
 - **稳定错误码与退出码**：参数 2 / 认证 3 / 网络 4 / 远端 5 / 本地 IO 6 / 中断 7 / 不存在 8 /
   忙碌 9，错误码字符串同样是契约
-- **与 GUI 共用一切**：同一份 config.json / accounts.json / tasks.json；配置与账号写入改成
-  **读-改-写 + 跨进程文件锁**，任务表按「我动过的以我为准」合并，两个前端互不覆盖
-- **不伪造后台能力**：CLI 传输是前台传输，`--no-wait` 只把任务登记进 `tasks.json`，
-  绝不在退出时声称「任务仍在后台运行」。断点续传（`.part` 合法前缀）是真的
+- **与 GUI 共享配置和任务** 两个前端共用 `config.json`、`accounts.json` 和 `tasks.json`。跨进程文件锁保护读改写，同一任务同时只能由一个遵守租约的实例执行
+- **前台传输** 上传、下载指定 `--no-wait` 时只登记任务。用 `task resume <id>` 直接启动等待中或已暂停的任务。再次指定 `--no-wait` 只会让它处于等待状态
 
 ## 技术栈
 
@@ -113,7 +111,7 @@ GUI 里有独立的「云盘挂载」页（空间选择 / 盘符选择 / 只读�
 
 ## 项目结构
 
-[架构与数据流](docs/architecture/architecture.md) · [模块边界](docs/architecture/module-boundaries.md) · [验证方法](docs/architecture/testing.md) · [扩展指南](docs/architecture/extension-guide.md) · [重构记录](docs/architecture/refactoring-summary.md)
+[架构与数据流](docs/architecture/architecture.md) · [模块边界](docs/architecture/module-boundaries.md) · [验证方法](docs/architecture/testing.md) · [扩展指南](docs/architecture/extension-guide.md) · [第一阶段重构](docs/architecture/refactoring-summary.md) · [第二阶段重构](docs/architecture/phase-2/refactoring-summary.md)
 
 ```
 crates/
@@ -244,9 +242,8 @@ Windows 上含 GUI 的 Release 使用窗口子系统。双击启动时不会创�
 - **设置页超高窗口下方留白**：卡片高度只由内容决定（不再被视口拉伸），代价是 1920×1080 下卡片组下方留一块背景——`pages/settings.slint` 注释里的实测口径是内容盒 1008px、四张卡片合计 873px，余量约 135px。Win11 设置页同样是「列表靠上、不拉伸」，这是修「卡片被纵向拉伸」的必然代价，不是漏排。
 - **速度限制只对新任务生效**：在跑的传输持有启动时那个令牌桶，换档不会让在途任务突然变快或变慢；拖出下载（`dnd.rs`）走 `DownloadOptions::default()`，不受速度限制约束。
 - **`accounts.json` 里的 token 明文落盘**：未接系统密钥链（Windows DPAPI / macOS Keychain 需要平台分支）。
-- **多进程共写任务表是「按任务合并」而不是完全互斥**：GUI 与 CLI 同时改同一份 `tasks.json` 时，
-  写入前会抢 `tasks.json.lock` 排他锁、并做「我动过的任务以我为准、我没动过的以磁盘为准」的合并，
-  因此不会互相顶掉对方的进度或删除结果；但两个进程改**同一条**任务时仍然是后写者赢。需要严格互斥时请只在一个前端里操作传输。
+- **跨进程任务冲突** 同一配置目录下的新版客户端分配任务编号、合并变更时持有 `tasks.json.lock`，传输期间只保留该任务的执行锁。另一实例已修改或删除的记录不会被旧快照覆盖。遇到冲突，请重新查看任务，并在执行它的前端暂停或取消。
+- **回退到旧版本** 先停止所有传输并退出两个前端，备份配置目录。旧程序可以读取任务数组，但不会遵守执行锁，重写任务表时还可能丢失归属或修订号。避免新旧版本同时使用同一配置目录。
 - **取消加载**会终止当前目录或搜索任务。已投递到界面的回调还会检查账号、空间与请求代际。取消界面请求无法撤销已经发送的云端写操作。
 - **配置降级未实跑**：配置目录不可写时退到 `%TEMP%\tianyi-cloud-fallback`，日志随之同源；但 Windows 上 `dirs::config_dir()` 走 `SHGetKnownFolderPath`、不读 `APPDATA` 环境变量，无法强制触发该分支，目前只有单测 + 代码链覆盖。
 - **Mica / Acrylic**：未引入 Windows App SDK，窗口背景为纯色（Mica 需平台 API 且跨平台不可用），保留系统原生标题栏以保证拖动/贴边/双击最大化/DPI 缩放在所有场景可靠。
