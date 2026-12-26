@@ -59,7 +59,7 @@ flowchart TD
 
 两个适配器都从驱动自己的同步线程进入挂载共用的 Tokio 运行时，云端回调超时 30 秒。业务代码不应在已有 Tokio 工作线程上嵌套调用 `runtime::block_on`。启动、停止和等待均为同步接口，GUI 需在界面线程之外执行。
 
-* **Windows** 使用静态回调表。工作线程独占文件系统指针，注册的宿主按指针定位，回调只在操作期间持有宿主引用。`Open` 和 `Create` 共用只读路径，`UserContext2` 让每次打开单独移交一个 `Box<OpenContext>`。驱动需保证输出指针有效、回调结束后才最终 `Close` 一次。目录按对象 ID 读取，逐条构造初始化完整的字节记录后复制到驱动缓冲区。`protect` 与 `protect_void` 捕获可展开的异常，CI 的 `panic = "abort"` 构建发生 panic 会终止进程，无法通过捕获恢复。
+* **Windows** 使用静态回调表。工作线程独占文件系统指针，注册的宿主按指针定位，回调只在操作期间持有宿主引用。`Open` 和 `Create` 共用只读路径，`UserContext2` 让每次打开单独移交一个 `Box<OpenContext>`。驱动需保证输出指针有效、回调结束后才最终 `Close` 一次。目录按对象 ID 读取，逐条构造初始化完整的字节记录后复制到驱动缓冲区。`protect` 与 `protect_void` 捕获可展开的异常，若采用 `panic = "abort"`，发生 panic 会终止进程，无法通过捕获恢复。
 * **Linux** 的 `fuser` 串行回调独占 inode 表和句柄表。`lookup` 增加查找引用，`forget` 减少引用，根 inode 固定为 1。超过 65,536 项时只淘汰无引用记录。`open` 返回 `FOPEN_DIRECT_IO` 并保存打开时的 `Entry`，读取和释放必须同时匹配句柄和 inode。后续 `lookup` 或 `forget` 不会改写已打开文件的读边界。目录通过父对象 ID 获取，`readdir` 按偏移续读。远端目录变化时不保证跨页快照一致性。
 * **退出** 由 `MountHandle` 发起。`PlatformMount` 只发送一次停止信号，所有等待者共享同一次线程回收结果。WinFsp 先摘除挂载点，再停止 dispatcher、注销宿主并销毁文件系统。FUSE 通过 `SessionUnmounter` 请求卸载。`unmount` 等待线程退出最多 10 秒，超时不会把正在运行的线程标记为已退出，再次等待仍可获取真实结果。此上限只约束等待线程退出，不包含同步驱动调用本身。`status().mounted` 在已请求停止或线程退出时为假，不能据此断言操作系统映射已经消失。
 
@@ -73,8 +73,8 @@ flowchart TD
 4. 在零磁盘契约下给脏数据设置明确的内存配额和背压，超过预算时明确拒绝操作。任何磁盘暂存方案都需要独立的产品决定和契约，不能悄悄成为默认路径。
 5. 仅在提交确认后失效父目录、旧直链及容量快照。提交状态不明时先核对结果，避免无条件重放创建、覆盖或删除。用模拟后端覆盖取消、断网、重复关闭、竞争修改及卸载中的提交。
 
-## 本轮验证和限制
+## 平台验证和限制
 
 * Windows 默认 `cargo test --locked -p tianyi-mount` 覆盖内存后端、本地 HTTP、目录和直链并发刷新、缓存失效、Range 异常响应、句柄快照、并发卸载及超时。`tests/scoped_session.rs` 使用隔离账号夹具。`tests/no_disk_cache_audit.rs` 扫描两个平台的生产源码，逐项核对允许的挂载目录和设备记录操作。
-* Windows 额外执行 `cargo test --locked -p tianyi-mount --lib isolated_winfsp_reads_and_cross_process_enumeration -- --ignored --nocapture`。真实驱动与本地模拟后端验证网络盘类型、重叠打开、独立进程枚举子目录、写入拒绝以及盘符释放。此用例跳过历史映射清理。未运行可能清理当前用户记录的另一项忽略测试和桌面恢复脚本，未使用真实账号或云端文件。
-* 第二阶段在 GitHub 托管的 Ubuntu 上使用锁定的原始 fuser 和原生工具链。默认 FUSE 及无默认特性分开验证。可用时在隔离目录挂载模拟后端，成功标志和运行记录见[第二阶段验证](phase-2/testing.md)。第一阶段的交叉检查仅作历史记录。
+* 第一阶段 Windows 额外执行 `cargo test --locked -p tianyi-mount --lib isolated_winfsp_reads_and_cross_process_enumeration -- --ignored --nocapture`。真实驱动与本地模拟后端验证网络盘类型、重叠打开、独立进程枚举子目录、写入拒绝以及盘符释放。此用例跳过历史映射清理。未运行可能清理当前用户记录的另一项忽略测试和桌面恢复脚本，未使用真实账号或云端文件。
+* 第二阶段在 GitHub 托管的 Ubuntu 上使用锁定的原始 fuser 和原生工具链。默认 FUSE 及无默认特性分开验证。可用时在隔离目录挂载模拟后端，成功标志和运行记录见[第二阶段验证](phase-2/testing.md)。第一阶段的交叉检查仅作历史记录。第二阶段 Windows 使用模拟和静态验证，两个真实 WinFsp 测试仍按原设计忽略。
