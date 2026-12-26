@@ -17,7 +17,7 @@
 ## 本阶段新增公共接口
 
 - `service::FileSession::pinned` 固定已有视图。`children` 不改变前端排序，另有 `search`、`capacity`、`download_url`、`change`、`change_batch`。`FileChange` 包括 CopyTo、MoveTo、Delete。批处理的 None 表示失效，Some 包含失败项，空列表表示全部成功。
-- `task::TaskLease` 由 `TaskManager::try_start` 返回。持有至作业结束。`is_running_here` 区分已认领的本地作业和排队作业。`try_requeue`、`try_transition` 和 `try_remove` 可报告持久化失败。`requeue` 保留布尔便捷路径。启动必须经过认领，`try_transition` 拒绝直接改为 Running。
+- `task::TaskLease` 由 `TaskManager::try_start` 返回。持有至作业结束。`is_running_here` 区分已认领的本地作业和排队作业。`try_requeue`、`try_transition` 和 `try_remove` 可报告持久化失败。`requeue` 保留布尔便捷路径。`confirm_pending` 只核实等待状态与磁盘修订，不写任务表。GUI 通过 `try_start_local`、`requeue_local`、`pause_local` 和 `set_local_upload_size` 核对本次调度归属，避免中途同步同编号的新任务后复用旧的控制句柄。启动必须经过认领，`try_transition` 拒绝直接改为 Running。
 - `AppConfig::clear_last_account_if` 在配置更新闭包内使用。`cloudpath::dir_size_while` 在遍历中允许调用方中止，取消返回 None，保留原 `dir_size`。
 - 传输正文窗口、前缀、凭据写入者、锁错误区分和磁盘行包装均为实现细节。外部无须直接操作修订、预估写入时间或复用未验证的直链。
 
