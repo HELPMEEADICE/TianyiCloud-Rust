@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tianyi_core::config::AppConfig;
 use tianyi_core::file;
 use tianyi_core::job;
-use tianyi_core::task::{Task, TaskDirection, TaskStatus, TransferControl};
+use tianyi_core::task::{ControlState, Task, TaskDirection, TaskStatus, TransferControl};
 use tianyi_core::transfer;
 
 /// 用户发出指令时固定账号和空间。排队和文件锁等待不会改变目标。
@@ -248,36 +248,39 @@ impl Controller {
             let permit = match permits.acquire_owned().await {
                 Ok(p) => p,
                 Err(_) => {
-                    // 信号量随 runtime 销毁，正常路径走不到；兜底避免任务永远 Pending
-                    lock_or_recover(&this.controls).remove(&task_id);
-                    this.finish_task(
-                        task_id,
-                        TaskStatus::Failed,
-                        Some(t("error.scheduler_closed").to_string()),
-                    );
+                    // 关窗由 begin_close 统一暂停。调度器异常关闭时也保留可恢复的任务。
+                    if this.release_transfer(task_id, &control)
+                        && !this.shutting_down.load(Ordering::SeqCst)
+                        && this.tasks.transition(task_id, TaskStatus::Paused)
+                    {
+                        this.dirty.store(true, Ordering::SeqCst);
+                        this.notice("error", t("error.scheduler_closed"));
+                    }
                     return;
                 }
             };
-            if control.is_canceled() {
+            if control.is_canceled()
+                || this.shutting_down.load(Ordering::SeqCst)
+                || this.login.current() != scope.login
+            {
                 return;
             }
             let Some(task) = this.tasks.get(task_id) else {
-                lock_or_recover(&this.controls).remove(&task_id);
+                this.release_transfer(task_id, &control);
                 return;
             };
             if !matches!(task.status, TaskStatus::Pending | TaskStatus::Running) {
-                lock_or_recover(&this.controls).remove(&task_id);
+                this.release_transfer(task_id, &control);
                 return;
             }
             if task.status == TaskStatus::Pending
                 && !this.tasks.transition(task_id, TaskStatus::Running)
             {
-                lock_or_recover(&this.controls).remove(&task_id);
+                this.release_transfer(task_id, &control);
                 return;
             }
             this.dirty.store(true, Ordering::SeqCst);
-            this.run_transfer(task, control, scope.client, scope.space)
-                .await;
+            this.run_transfer(task, control, scope).await;
             // 传输结束（完成/暂停/取消/失败）后把名额让给排队中的任务
             drop(permit);
             this.dirty.store(true, Ordering::SeqCst);
@@ -288,8 +291,7 @@ impl Controller {
         self: &Arc<Self>,
         task: Task,
         control: TransferControl,
-        client: Arc<TianyiClient>,
-        space: u64,
+        scope: TransferSession,
     ) {
         let task_id = task.id;
         let progress = self.progress_callback(task_id, task.file_size);
@@ -310,88 +312,67 @@ impl Controller {
         // 「按方向选参数 + 处理暂停/取消/失败」的逻辑，谁也不会悄悄跑偏。
         let req = job::JobRequest::from(&task);
         let job_opts = job::options_for(&cfg, rate);
-        let outcome = job::run(&client, &req, &job_opts, progress, &control).await;
-        let shutting_down = self.shutting_down.load(Ordering::SeqCst);
-        match outcome {
-            job::JobOutcome::Completed => {
-                if close_safe_status(shutting_down, TaskStatus::Completed).is_none() {
-                    return; // 关窗中：写「已完成」会把归一化出来的「已暂停」顶掉
-                }
-                self.tasks.update(task_id, |t| {
-                    t.status = TaskStatus::Completed;
-                    t.progress = 100.0;
-                    t.bytes_done = t.file_size;
-                    t.speed = 0;
-                    t.error = None;
-                });
-                lock_or_recover(&self.controls).remove(&task_id);
-                lock_or_recover(&self.rate_samples).remove(&task_id);
-                let label = if task.direction == TaskDirection::Upload {
-                    t("toast.upload_done")
-                } else {
-                    t("toast.download_done")
-                };
-                self.notice(
-                    "success",
-                    tf(
-                        "toast.transfer_done",
-                        &[("label", &label), ("name", &task.file_name)],
-                    ),
-                );
-                if task.direction == TaskDirection::Upload
-                    && self.space_gen.load(Ordering::SeqCst) == space
-                    && *lock_or_recover(&self.folder_id) == task.remote_folder_id
-                {
-                    *lock_or_recover(&self.pending_upload_refresh) =
-                        Some((space, task.remote_folder_id));
-                }
-            }
-            job::JobOutcome::Paused => {
-                self.tasks.transition(task_id, TaskStatus::Paused);
-                self.tasks.update(task_id, |t| t.speed = 0);
-            }
-            job::JobOutcome::Canceled => {
-                if close_safe_status(shutting_down, TaskStatus::Canceled).is_none() {
-                    return; // 同上：关窗的取消不算用户取消，状态由 begin_close 统一负责
-                }
-                self.tasks.transition(task_id, TaskStatus::Canceled);
-                lock_or_recover(&self.controls).remove(&task_id);
-                lock_or_recover(&self.rate_samples).remove(&task_id);
-            }
-            job::JobOutcome::Failed(msg) => {
-                self.finish_task(task_id, TaskStatus::Failed, Some(msg));
-                lock_or_recover(&self.controls).remove(&task_id);
-                lock_or_recover(&self.rate_samples).remove(&task_id);
-            }
+        let outcome = job::run(&scope.client, &req, &job_opts, progress, &control).await;
+        if !self.release_transfer(task_id, &control)
+            || close_safe_status(self.shutting_down.load(Ordering::SeqCst), outcome.status())
+                .is_none()
+            || !job::record_outcome(&self.tasks, task_id, &outcome)
+        {
+            return;
         }
         self.dirty.store(true, Ordering::SeqCst);
-    }
-
-    fn finish_task(&self, task_id: u64, status: TaskStatus, err: Option<String>) {
-        let Some(status) = close_safe_status(self.shutting_down.load(Ordering::SeqCst), status)
-        else {
-            return; // 关窗中：失败也不回写，任务保持 begin_close 归一化后的「已暂停」
-        };
-        self.tasks.transition(task_id, status);
-        self.tasks.update(task_id, |t| {
-            t.status = status;
-            t.error = err.clone();
-            if status == TaskStatus::Failed {
-                t.speed = 0;
+        let this = Arc::clone(self);
+        self.set_ui_state(move |_| {
+            if this.shutting_down.load(Ordering::SeqCst) || this.login.current() != scope.login {
+                return;
+            }
+            match outcome {
+                job::JobOutcome::Completed => {
+                    let label = if task.direction == TaskDirection::Upload {
+                        t("toast.upload_done")
+                    } else {
+                        t("toast.download_done")
+                    };
+                    this.notice(
+                        "success",
+                        tf(
+                            "toast.transfer_done",
+                            &[("label", &label), ("name", &task.file_name)],
+                        ),
+                    );
+                    if task.direction == TaskDirection::Upload
+                        && this.space_gen.load(Ordering::SeqCst) == scope.space
+                        && *lock_or_recover(&this.folder_id) == task.remote_folder_id
+                    {
+                        *lock_or_recover(&this.pending_upload_refresh) =
+                            Some((scope.space, task.remote_folder_id));
+                    }
+                }
+                job::JobOutcome::Failed(message) => this.notice_with_action(
+                    "error",
+                    tf(
+                        "toast.transfer_failed",
+                        &[("name", &task.file_name), ("e", &message)],
+                    ),
+                    "failed",
+                ),
+                job::JobOutcome::Paused | job::JobOutcome::Canceled => {}
             }
         });
-        if let Some(e) = err {
-            let name = self
-                .tasks
-                .get(task_id)
-                .map(|t| t.file_name)
-                .unwrap_or_default();
-            self.notice_with_action(
-                "error",
-                tf("toast.transfer_failed", &[("name", &name), ("e", &e)]),
-                "failed",
-            );
+    }
+
+    /// 取消后可以立即重试同一个任务。旧作业只可移除自己的控制句柄，不能改写新作业。
+    pub(super) fn release_transfer(&self, id: u64, control: &TransferControl) -> bool {
+        let mut active = lock_or_recover(&self.controls);
+        if !active
+            .get(&id)
+            .is_some_and(|current| current.same_transfer(control))
+        {
+            return false;
         }
+        active.remove(&id);
+        lock_or_recover(&self.rate_samples).remove(&id);
+        true
     }
 
     /// 进度回调：只写任务表 + 置脏，UI 刷新交给定时器节流
@@ -399,7 +380,14 @@ impl Controller {
         let tasks = Arc::clone(&self.tasks);
         let dirty = Arc::clone(&self.dirty);
         let samples = Arc::clone(&self.rate_samples);
+        let control = lock_or_recover(&self.controls).get(&task_id).cloned();
         Arc::new(move |done: u64| {
+            if control
+                .as_ref()
+                .is_some_and(|c| c.state() != ControlState::Running)
+            {
+                return;
+            }
             let now = now_millis();
             let mut guard = lock_or_recover(&samples);
             let last_ms = guard.get(&task_id).map(|(_, ms)| *ms).unwrap_or(0);
@@ -423,20 +411,12 @@ impl Controller {
         if !task.status.can_pause() {
             return;
         }
-        let control = lock_or_recover(&self.controls).get(&id).cloned();
-        match control {
-            Some(ctl) => {
-                // 真正的协作式暂停：传输任务在检查点挂起，连接与会话保留
-                ctl.pause();
-                self.tasks.transition(id, TaskStatus::Paused);
-                self.tasks.update(id, |t| t.speed = 0);
-                self.notice("info", tf("toast.paused", &[("name", &task.file_name)]));
-            }
-            None => {
-                // 没有控制句柄（例如上次进程遗留的任务）：标记为暂停即可
-                self.tasks.transition(id, TaskStatus::Paused);
-                self.notice("info", tf("toast.paused", &[("name", &task.file_name)]));
-            }
+        if let Some(control) = lock_or_recover(&self.controls).get(&id) {
+            // 正在运行时只在检查点挂起，连接与会话保留。
+            control.pause();
+        }
+        if self.tasks.transition(id, TaskStatus::Paused) {
+            self.notice("info", tf("toast.paused", &[("name", &task.file_name)]));
         }
         self.refresh_transfers();
     }
@@ -495,21 +475,13 @@ impl Controller {
             }
             return;
         }
-        let control = lock_or_recover(&self.controls).get(&id).cloned();
-        // 关窗中用户已经没有窗口可点：这条分支只是兜底，同样不许抢先写终态
-        let cancel_status = close_safe_status(
+        if let Some(control) = lock_or_recover(&self.controls).remove(&id) {
+            control.cancel();
+        }
+        if let Some(status) = close_safe_status(
             self.shutting_down.load(Ordering::SeqCst),
             TaskStatus::Canceled,
-        );
-        if let Some(ctl) = control {
-            // 取消 → 检查点返回 Canceled → 传输任务自行收尾
-            ctl.cancel();
-            if let Some(status) = cancel_status {
-                self.tasks.transition(id, status);
-                self.tasks.update(id, |t| t.speed = 0);
-            }
-            lock_or_recover(&self.controls).remove(&id);
-        } else if let Some(status) = cancel_status {
+        ) {
             self.tasks.transition(id, status);
         }
         lock_or_recover(&self.rate_samples).remove(&id);
@@ -685,7 +657,7 @@ impl Controller {
     // ==================================================================
     // 关窗
     // ==================================================================
-    /// 关窗收尾：取消在途传输 + 任务状态归一化 + 落盘
+    /// 关窗收尾：中断在途传输 + 任务状态归一化 + 落盘
     ///
     /// 关窗语义选"已暂停"而不是"已取消"，理由有两条：
     /// * `Canceled` 是终态（`TaskStatus::is_terminal`），既不再出现在"进行中"筛选里，
@@ -695,8 +667,8 @@ impl Controller {
     ///   （`mark_interrupted_as_paused`）——这里直接写成 `Paused`，让"退出时看到的状态"
     ///   与"启动后看到的状态"一致，不会出现一闪而过的状态跳变。
     ///
-    /// 控制句柄仍然调 `cancel()`：`pause()` 只是把会话挂起，进程退出前它还会占着连接与
-    /// socket；关窗要的是"立刻停手"，状态由下面的归一化统一负责。
+    /// `suspend()` 唤醒已挂起的检查点并请求退出，保留可恢复的下载前缀。
+    /// 只有用户显式取消才调用 `cancel()` 并放弃已下载部分。
     pub(crate) fn begin_close(self: &Arc<Self>) {
         // 必须先置位再做归一化：此后任何后台传输的收尾写回都只能留在「已暂停」，
         // 否则最后几毫秒走到 Canceled 分支的任务会把归一化结果覆盖掉。
@@ -710,18 +682,13 @@ impl Controller {
         {
             let controls = lock_or_recover(&self.controls);
             for ctl in controls.values() {
-                ctl.cancel();
+                ctl.suspend();
             }
         }
         let transitions = close_transitions(&self.tasks.list());
         for (id, status) in &transitions {
-            // 状态机拒绝（理论上不会）时兜底强写，绝不留 Running
-            if !self.tasks.transition(*id, *status) {
-                self.tasks.update(*id, |t| {
-                    t.status = *status;
-                    t.speed = 0;
-                });
-            }
+            // 快照之后已完成的任务不得再被强制覆盖为暂停。
+            self.tasks.transition(*id, *status);
         }
         // 最后一次"等价于重启恢复"的归并：兜住上面那一瞬间才转成 Running 的任务。
         self.tasks.mark_interrupted_as_paused();

@@ -167,3 +167,37 @@ fn restart_rejects_other_accounts_and_spaces_before_changing_the_queue() {
         drop(permits);
     });
 }
+
+#[test]
+fn stale_worker_cannot_clear_a_retry_and_logout_pauses_the_active_task() {
+    use tianyi_core::task::{Task, TaskDirection, TaskStatus};
+    with_window(|_, c| {
+        let id = c
+            .tasks
+            .enqueue(Task::pending(
+                TaskDirection::Upload,
+                "sample.txt".into(),
+                100,
+                PathBuf::from("sample.txt"),
+                "remote".into(),
+            ))
+            .unwrap();
+        assert!(c.tasks.transition(id, TaskStatus::Running));
+        let first = TransferControl::new();
+        let retry = TransferControl::new();
+        lock_or_recover(&c.controls).insert(id, retry.clone());
+        lock_or_recover(&c.rate_samples).insert(id, (72, 400));
+        assert!(!c.release_transfer(id, &first));
+        assert!(lock_or_recover(&c.controls)
+            .get(&id)
+            .unwrap()
+            .same_transfer(&retry));
+        assert_eq!(lock_or_recover(&c.rate_samples).get(&id), Some(&(72, 400)));
+        c.logout();
+        assert!(lock_or_recover(&c.controls).is_empty());
+        assert!(lock_or_recover(&c.rate_samples).is_empty());
+        assert_eq!(c.tasks.get(id).unwrap().status, TaskStatus::Paused);
+        assert!(!c.release_transfer(id, &retry));
+        assert_eq!(retry.state(), tianyi_core::task::ControlState::Paused);
+    });
+}

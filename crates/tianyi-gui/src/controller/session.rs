@@ -641,16 +641,15 @@ impl Controller {
         self.directory.invalidate();
         self.search.invalidate();
         self.space_gen.fetch_add(1, Ordering::SeqCst);
-        // 排队任务还没进入 run_transfer，取消控制句柄后不会自行更新状态。
-        // 释放旧句柄，避免下次继续时唤醒一个已取消的等待者。
+        // 旧执行实例弃权后，排队和运行中的任务都由这里转为可手动恢复。
         let controls = std::mem::take(&mut *lock_or_recover(&self.controls));
         for ctl in controls.values() {
-            ctl.cancel();
+            ctl.suspend();
         }
         let waiting = self.tasks.inspect(|tasks| {
             tasks
                 .iter()
-                .filter(|t| t.status == TaskStatus::Pending && controls.contains_key(&t.id))
+                .filter(|t| t.status.can_pause() && controls.contains_key(&t.id))
                 .map(|t| t.id)
                 .collect::<Vec<_>>()
         });
