@@ -252,7 +252,8 @@ impl TaskManager {
 
     /// 状态机校验后推进状态；非法转换返回 false 且不修改任务
     ///
-    /// 每次成功转换都会立即尝试落盘，失败时保留改动供后续写入。
+    /// 每次成功转换都会立即尝试落盘，I/O 失败时保留改动供后续写入。
+    /// 若另一实例已修改同一行，则同步其结果，目标状态未达成时返回 false。
     pub fn transition(&self, id: u64, to: TaskStatus) -> bool {
         self.transition_with(id, to, |_| {})
     }
@@ -280,7 +281,7 @@ impl TaskManager {
             guard.touch(id);
         }
         self.persist_blocking();
-        true
+        self.inspect(|rows| rows.iter().any(|row| row.id == id && row.status == to))
     }
 
     /// 写入进度/速度（仅对 Pending / Running 任务有效）

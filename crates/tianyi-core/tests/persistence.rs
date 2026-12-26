@@ -394,3 +394,54 @@ fn a_failed_write_can_retry_the_latest_local_change() {
     let reloaded = TaskManager::new(Some(path));
     assert_eq!(reloaded.get(id).unwrap().file_size, 8_192);
 }
+
+#[test]
+fn stale_dirty_rows_cannot_restore_deletions_or_overwrite_terminal_states() {
+    let tmp = TempDir::new("stale-writer");
+    let path = tmp.path().join("tasks.json");
+    let owner = TaskManager::new(Some(path.clone()));
+    let deleted = owner.enqueue(task(0, "deleted")).unwrap();
+    let canceled = owner.enqueue(task(0, "canceled")).unwrap();
+    let stale = TaskManager::new(Some(path.clone()));
+
+    owner.remove(deleted);
+    assert!(owner.transition(canceled, TaskStatus::Canceled));
+    stale.set_progress(deleted, 123, 2_048, 1_000);
+    assert!(stale.flush_progress());
+    assert!(stale.get(deleted).is_none());
+    assert_eq!(stale.get(canceled).unwrap().status, TaskStatus::Canceled);
+    let disk = TaskManager::new(Some(path));
+    assert!(disk.get(deleted).is_none());
+    assert_eq!(disk.get(canceled).unwrap().status, TaskStatus::Canceled);
+}
+
+#[test]
+fn stale_state_transitions_are_rejected_and_reload_the_winner() {
+    let tmp = TempDir::new("stale-state");
+    let path = tmp.path().join("tasks.json");
+    let owner = TaskManager::new(Some(path.clone()));
+    let id = owner.enqueue(task(0, "same")).unwrap();
+    let stale = TaskManager::new(Some(path.clone()));
+
+    assert!(owner.transition(id, TaskStatus::Canceled));
+    assert!(!stale.transition(id, TaskStatus::Running));
+    assert_eq!(stale.get(id).unwrap().status, TaskStatus::Canceled);
+    let disk = TaskManager::new(Some(path));
+    assert_eq!(disk.get(id).unwrap().status, TaskStatus::Canceled);
+}
+
+#[test]
+fn a_stale_removal_cannot_delete_an_identical_replacement_with_a_reused_id() {
+    let tmp = TempDir::new("reused-id");
+    let path = tmp.path().join("tasks.json");
+    let first = TaskManager::new(Some(path.clone()));
+    let id = first.enqueue(task(0, "same")).unwrap();
+    let stale = TaskManager::new(Some(path.clone()));
+    first.remove(id);
+    let next = TaskManager::new(Some(path.clone()));
+    assert_eq!(next.enqueue(task(0, "same")).unwrap(), id);
+
+    stale.remove(id);
+    assert!(stale.get(id).is_some());
+    assert!(TaskManager::new(Some(path)).get(id).is_some());
+}

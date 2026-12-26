@@ -4,7 +4,8 @@ use super::Task;
 use crate::error::{Error, Result};
 use crate::fsutil::{corrupt_path, sibling_path, write_atomic};
 use crate::lock_or_recover;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -18,11 +19,22 @@ enum Change {
     Removed,
 }
 
+/// 只在磁盘数组中携带修订号。旧行没有此字段；不存在的行与没有修订号的行不同。
+/// 每次修改都分配新值，即使删除后同 ID、同名、同内容的任务也来自另一代。
+#[derive(Deserialize, Serialize)]
+struct DiskRow<T> {
+    #[serde(flatten)]
+    task: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<u64>,
+}
+
 /// 行和改动记录共用同一把锁，不能取得「旧行 + 新标记」这样的混合快照。
 #[derive(Default)]
 pub(super) struct Table {
     pub(super) rows: Vec<Task>,
     changes: HashMap<u64, Change>,
+    revisions: HashMap<u64, Option<u64>>,
 }
 
 impl Table {
@@ -46,7 +58,36 @@ impl Table {
         Self {
             rows: self.rows.clone(),
             changes: std::mem::take(&mut self.changes),
+            revisions: self.revisions.clone(),
         }
+    }
+
+    /// 标出全部外部变化，覆盖取快照后、本次写盘完成前才被本地线程修改的行。
+    fn conflicts(&self, disk: &Table) -> HashSet<u64> {
+        self.revisions
+            .keys()
+            .chain(disk.revisions.keys())
+            .copied()
+            .filter(|id| self.revisions.get(id) != disk.revisions.get(id))
+            .collect()
+    }
+
+    fn apply_to(&mut self, disk: &mut Table, conflicts: &HashSet<u64>) -> bool {
+        let before = self.changes.len();
+        self.changes.retain(|id, _| !conflicts.contains(id));
+        for (&id, change) in &self.changes {
+            match change {
+                Change::Touched => {
+                    disk.revisions.insert(id, Some(rand::random()));
+                }
+                Change::Removed => {
+                    disk.revisions.remove(&id);
+                }
+            }
+        }
+        let local = std::mem::take(&mut self.rows);
+        disk.rows = self.merge(std::mem::take(&mut disk.rows), local);
+        before != self.changes.len()
     }
 
     /// 只覆盖被标记的行。其他行以磁盘为准，包括其他进程已经删除的行。
@@ -64,13 +105,29 @@ impl Table {
     }
 
     /// 写盘过程中产生的进度或增删必须保留，交给下一轮写盘。
-    fn accept(&mut self, merged: Vec<Task>) {
+    fn accept(&mut self, merged: Table, conflicts: &HashSet<u64>) -> bool {
+        let before = self.changes.len();
+        self.changes.retain(|id, _| !conflicts.contains(id));
+        self.revisions = merged.revisions;
         self.rows = if self.changes.is_empty() {
-            merged
+            merged.rows
         } else {
             let local = std::mem::take(&mut self.rows);
-            self.merge(merged, local)
+            self.merge(merged.rows, local)
         };
+        before != self.changes.len()
+    }
+
+    fn encode(&self) -> Result<Vec<u8>> {
+        let rows: Vec<_> = self
+            .rows
+            .iter()
+            .map(|task| DiskRow {
+                task,
+                revision: self.revisions.get(&task.id).copied().flatten(),
+            })
+            .collect();
+        Ok(serde_json::to_vec(&rows)?)
     }
 
     /// 失败时归还快照中的标记；同一 id 的更新以更晚发生的操作为准。
@@ -91,32 +148,34 @@ pub(super) struct TableStore {
 
 impl TableStore {
     pub(super) fn new(path: Option<PathBuf>) -> Self {
-        let rows = path
+        let table = path
             .as_deref()
             .and_then(|path| {
-                if !path.exists() {
-                    return None;
-                }
-                // 启动和写入共用损坏留档流程。锁忙时只读，避免改名其他进程刚写好的文件。
-                let guard =
-                    crate::flock::lock_exclusive(&sibling_path(path, "lock"), LOCK_BUSY_TIMEOUT);
-                read_table(path, guard.is_some()).unwrap_or_else(|e| {
-                    log::warn!("无法读取任务表：{e}");
-                    None
-                })
+                // 生产写者原子替换整表，普通读取无需排队争写锁。损坏时加锁重读再留档。
+                let result = match read_table(path, false) {
+                    Err(Error::Serde(_)) => {
+                        let guard = crate::flock::lock_exclusive(
+                            &sibling_path(path, "lock"),
+                            LOCK_BUSY_TIMEOUT,
+                        );
+                        read_table(path, guard.is_some())
+                    }
+                    result => result,
+                };
+                result
+                    .inspect_err(|e| log::warn!("无法读取任务表：{e}"))
+                    .ok()
             })
             .unwrap_or_default();
-        let next = rows
+        let next = table
+            .rows
             .iter()
             .map(|task| task.id)
             .max()
             .unwrap_or(0)
             .saturating_add(1);
         Self {
-            table: Mutex::new(Table {
-                rows,
-                ..Default::default()
-            }),
+            table: Mutex::new(table),
             next_id: Mutex::new(next),
             path,
             writer: Mutex::new(()),
@@ -172,17 +231,30 @@ impl TableStore {
             .path
             .as_deref()
             .map(|path| read_table(path, true))
-            .transpose()?
-            .flatten();
+            .transpose()?;
         let mut snapshot = self.lock().snapshot();
-        let local = std::mem::take(&mut snapshot.rows);
-        let mut merged = match disk {
-            Some(disk) => snapshot.merge(disk, local),
-            None => local,
+        let (mut merged, conflicts, rejected) = if let Some(mut disk) = disk {
+            let conflicts = snapshot.conflicts(&disk);
+            let rejected = snapshot.apply_to(&mut disk, &conflicts);
+            (disk, conflicts, rejected)
+        } else {
+            let table = Table {
+                rows: std::mem::take(&mut snapshot.rows),
+                ..Default::default()
+            };
+            (table, HashSet::new(), false)
         };
         match self.append_and_write(&mut merged, additions) {
             Ok(ids) => {
-                self.lock().accept(merged);
+                let late_conflict = self.lock().accept(merged, &conflicts);
+                if rejected || late_conflict {
+                    let message = "任务已在其他实例修改，已放弃过期写入并同步最新状态";
+                    if ids.is_empty() {
+                        return Err(Error::Config(message.into()));
+                    }
+                    // 新任务已登记，不能返回失败引导调用者重复入队。
+                    log::warn!("{message}");
+                }
                 Ok(ids)
             }
             Err(e) => {
@@ -192,9 +264,10 @@ impl TableStore {
         }
     }
 
-    fn append_and_write(&self, merged: &mut Vec<Task>, additions: Vec<Task>) -> Result<Vec<u64>> {
+    fn append_and_write(&self, merged: &mut Table, additions: Vec<Task>) -> Result<Vec<u64>> {
         let mut ids = Vec::with_capacity(additions.len());
         let first = merged
+            .rows
             .iter()
             .map(|task| task.id)
             .max()
@@ -211,10 +284,11 @@ impl TableStore {
         for (i, mut task) in additions.into_iter().enumerate() {
             task.id = base + i as u64;
             ids.push(task.id);
-            merged.push(task);
+            merged.revisions.insert(task.id, Some(rand::random()));
+            merged.rows.push(task);
         }
         if let Some(path) = &self.path {
-            write_atomic(path, &serde_json::to_vec(merged)?)?;
+            write_atomic(path, &merged.encode()?)?;
             self.writes.fetch_add(1, Ordering::SeqCst);
         }
         Ok(ids)
@@ -222,14 +296,21 @@ impl TableStore {
 }
 
 /// 只有真实缺失或已成功留档才视为没有历史。权限错误、改名失败等必须阻止覆盖。
-fn read_table(path: &Path, archive: bool) -> Result<Option<Vec<Task>>> {
+fn read_table(path: &Path, archive: bool) -> Result<Table> {
     let data = match std::fs::read(path) {
         Ok(data) => data,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Table::default()),
         Err(e) => return Err(e.into()),
     };
-    match serde_json::from_slice(&data) {
-        Ok(rows) => Ok(Some(rows)),
+    match serde_json::from_slice::<Vec<DiskRow<Task>>>(&data) {
+        Ok(rows) => {
+            let mut table = Table::default();
+            for row in rows {
+                table.revisions.insert(row.task.id, row.revision);
+                table.rows.push(row.task);
+            }
+            Ok(table)
+        }
         Err(e) if archive => {
             let archived = corrupt_path(path);
             std::fs::rename(path, &archived)?;
@@ -238,7 +319,7 @@ fn read_table(path: &Path, archive: bool) -> Result<Option<Vec<Task>>> {
                 e.line(),
                 archived.display()
             );
-            Ok(None)
+            Ok(Table::default())
         }
         Err(e) => Err(e.into()),
     }
@@ -278,7 +359,11 @@ mod tests {
         table.remove_where(|row| row.id == 2);
         table.rows.push(row(4));
         table.touch(4);
-        table.accept(disk.clone());
+        let merged = Table {
+            rows: disk.clone(),
+            ..Default::default()
+        };
+        assert!(!table.accept(merged, &HashSet::new()));
         assert_eq!(
             table.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
             [1, 3, 4]
@@ -303,5 +388,33 @@ mod tests {
         let merged = table.merge(vec![row(1)], table.rows.clone());
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].id, 2);
+    }
+
+    #[test]
+    fn changes_arriving_during_commit_cannot_inherit_a_foreign_revision() {
+        let mut table = Table {
+            rows: vec![row(1), row(2)],
+            revisions: HashMap::from([(1, Some(10)), (2, Some(20))]),
+            ..Default::default()
+        };
+        let mut snapshot = table.snapshot();
+        let mut disk = Table {
+            rows: vec![row(1), row(2)],
+            revisions: HashMap::from([(1, Some(11)), (2, Some(20))]),
+            ..Default::default()
+        };
+        disk.rows[0].bytes_done = 7;
+        let conflicts = snapshot.conflicts(&disk);
+        assert!(!snapshot.apply_to(&mut disk, &conflicts));
+
+        for id in [1, 2] {
+            table.rows[id - 1].bytes_done = 3;
+            table.touch(id as u64);
+        }
+        assert!(table.accept(disk, &conflicts));
+        assert_eq!(table.rows[0].bytes_done, 7);
+        assert_eq!(table.rows[1].bytes_done, 3);
+        assert!(!table.changes.contains_key(&1));
+        assert!(table.changes.contains_key(&2));
     }
 }
