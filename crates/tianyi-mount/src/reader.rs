@@ -818,11 +818,48 @@ mod tests {
 
     #[tokio::test]
     async fn no_files_are_created_during_reads() {
+        // 系统临时目录会受其他进程和并发测试影响。在独立进程中同时隔离
+        // 当前目录和系统临时目录，不修改父进程的环境，也不按名称过滤任何文件。
+        const ROOT: &str = "TIANYI_READER_AUDIT_ROOT";
+        let Some(root) = std::env::var_os(ROOT) else {
+            let tmp =
+                std::env::temp_dir().join(format!("tianyi-read-audit-{}", std::process::id()));
+            std::fs::create_dir(&tmp).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "reader::tests::no_files_are_created_during_reads",
+                    "--nocapture",
+                ])
+                .env(ROOT, &tmp)
+                .env("TMP", &tmp)
+                .env("TEMP", &tmp)
+                .env("TMPDIR", &tmp)
+                .current_dir(&tmp)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "独立读取测试未通过：{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            // 子进程退出时也不允许遗留文件。
+            std::fs::remove_dir(tmp).unwrap();
+            return;
+        };
+        let expected = std::fs::canonicalize(root).unwrap();
+        assert_eq!(std::env::temp_dir().canonicalize().unwrap(), expected);
+        assert_eq!(
+            std::env::current_dir().unwrap().canonicalize().unwrap(),
+            expected
+        );
         let data = vec![3u8; 8192];
         let state = MockState::new(data);
         let base = spawn_mock(state).await;
         let tmp = std::env::temp_dir();
         let before = list_dir(&tmp);
+        assert!(before.is_empty());
         let r = reader(ReadLimits::default());
         let mut l = link(&base);
         for off in [0u64, 1000, 4000, 8000] {
@@ -836,12 +873,9 @@ mod tests {
 
     fn list_dir(p: &std::path::Path) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(p)
-            .map(|it| {
-                it.filter_map(|e| e.ok())
-                    .map(|e| e.file_name().to_string_lossy().to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
         v.sort();
         v
     }
