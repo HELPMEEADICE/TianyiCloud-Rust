@@ -1,6 +1,9 @@
 //! 传输任务管理器：上传/下载任务的队列、进度、暂停/恢复、持久化
 
 mod persistence;
+mod scope;
+
+pub use scope::TaskScope;
 
 use crate::error::{Error, Result};
 use persistence::TableStore;
@@ -250,6 +253,8 @@ pub struct Task {
     pub last_speed_time: u64,
     pub error: Option<String>,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "TaskScope::is_empty")]
+    pub scope: TaskScope,
 }
 
 impl Task {
@@ -275,6 +280,7 @@ impl Task {
             last_done: 0,
             last_speed_time: 0,
             error: None,
+            scope: TaskScope::default(),
             created_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|time| time.as_secs() as i64)
@@ -641,6 +647,7 @@ mod tests {
             last_speed_time: 0,
             error: None,
             created_at: 0,
+            scope: Default::default(),
         }
     }
 

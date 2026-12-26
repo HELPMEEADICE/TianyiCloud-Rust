@@ -684,6 +684,7 @@ mod tests {
             last_speed_time: 0,
             error: None,
             created_at: 1,
+            scope: Default::default(),
         }
     }
 

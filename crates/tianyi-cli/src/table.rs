@@ -563,6 +563,7 @@ mod tests {
             last_speed_time: 0,
             error: None,
             created_at: 1_700_000_000,
+            scope: Default::default(),
         };
         let v = task_value(&t);
         assert_eq!(v["progress_permille"], json!(250));

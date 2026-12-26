@@ -75,6 +75,7 @@ fn task(id: u64, file_name: &str) -> Task {
         last_speed_time: 0,
         error: None,
         created_at: 0,
+        scope: Default::default(),
     }
 }
 

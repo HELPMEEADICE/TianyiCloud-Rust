@@ -32,12 +32,7 @@ pub(in crate::transfer) fn part_path_of(
     source: &DownloadSource<'_>,
     size: u64,
 ) -> PathBuf {
-    let account = client.account();
-    let owner = if account.username.is_empty() {
-        &account.token.login_name
-    } else {
-        &account.username
-    };
+    let owner = crate::task::TaskScope::owner_key(client).unwrap_or_default();
     let (file_id, version) = match source {
         DownloadSource::Cloud(file) => {
             let version = if file.md5.is_empty() {
@@ -50,17 +45,10 @@ pub(in crate::transfer) fn part_path_of(
         #[cfg(test)]
         DownloadSource::Direct(_) => ("file-id", ""),
     };
-    let family = if account.is_family() {
-        account.family_id.as_str()
-    } else {
-        ""
-    };
     let tag = digest(
         dest,
         &[
             owner.as_bytes(),
-            &[u8::from(account.is_family())],
-            family.as_bytes(),
             file_id.as_bytes(),
             version.as_bytes(),
             &size.to_le_bytes(),

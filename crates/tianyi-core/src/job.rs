@@ -13,7 +13,7 @@ use crate::client::TianyiClient;
 use crate::config::AppConfig;
 use crate::error::Error;
 use crate::ratelimit::RateLimiter;
-use crate::task::{ControlState, Task, TaskDirection, TransferControl};
+use crate::task::{ControlState, Task, TaskDirection, TaskScope, TransferControl};
 use crate::transfer::{
     self, DownloadOptions, DownloadOutcome, ProgressCallback, UploadOptions, UploadOutcome,
 };
@@ -33,6 +33,8 @@ pub struct JobRequest {
     pub remote_size: u64,
     /// 本地路径：下载时为落盘目标文件，上传时为源文件/源目录
     pub local_path: PathBuf,
+    /// 从已登记任务继承的账号、云空间和远端版本。
+    pub scope: TaskScope,
 }
 
 impl JobRequest {
@@ -44,6 +46,7 @@ impl JobRequest {
             remote_name: file_name.to_string(),
             remote_size: file_size,
             local_path: dest,
+            scope: TaskScope::default(),
         }
     }
 
@@ -62,6 +65,7 @@ impl JobRequest {
             remote_name: name,
             remote_size: size,
             local_path,
+            scope: TaskScope::default(),
         }
     }
 }
@@ -75,6 +79,7 @@ impl From<&Task> for JobRequest {
             remote_name: task.file_name.clone(),
             remote_size: task.file_size,
             local_path: task.local_path.clone(),
+            scope: task.scope.clone(),
         }
     }
 }
@@ -144,16 +149,16 @@ pub async fn run(
         ControlState::Canceled => return JobOutcome::Canceled,
         ControlState::Running => {}
     }
+    let client = &client.clone_for_transfer();
+    if let Err(e) = req.scope.check(client) {
+        return from_error(&e);
+    }
     let result = match req.direction {
         TaskDirection::Download => {
             let Ok(size) = i64::try_from(req.remote_size) else {
                 return JobOutcome::Failed("下载文件大小超出范围".into());
             };
-            let file = crate::models::FileObject {
-                id: req.remote_id.clone(),
-                size,
-                ..Default::default()
-            };
+            let file = req.scope.download_file(&req.remote_id, size);
             transfer::download(
                 client,
                 &file,
@@ -268,6 +273,30 @@ mod tests {
             JobOutcome::Canceled
         );
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wrong_account_cannot_open_or_upload_a_bound_task() {
+        let client = TianyiClient::new(AppConfig::default(), Default::default());
+        client.set_account(|a| a.username = "original".into());
+        let mut task = Task::pending(
+            TaskDirection::Upload,
+            "sample".into(),
+            42,
+            "missing-file".into(),
+            "root".into(),
+        );
+        task.bind(&client).unwrap();
+        client.set_account(|a| a.username = "other".into());
+        let outcome = run(
+            &client,
+            &JobRequest::from(&task),
+            &options_for(&AppConfig::default(), None),
+            Arc::new(|_| panic!("unexpected progress")),
+            &TransferControl::new(),
+        )
+        .await;
+        assert_eq!(outcome, from_error(&task.check_scope(&client).unwrap_err()));
     }
 
     #[test]
