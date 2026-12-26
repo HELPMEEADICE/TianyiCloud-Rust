@@ -1017,6 +1017,25 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[test]
+    fn pending_progress_and_removal_survive_lock_failure() {
+        let path = tmp_json("deferred-mixed");
+        let tm = TaskManager::new(Some(path.clone()));
+        tm.add(sample_task(1, TaskStatus::Pending));
+        tm.add(sample_task(2, TaskStatus::Pending));
+        let lock = crate::fsutil::sibling_path(&path, "lock");
+        let held = crate::flock::try_lock_exclusive(&lock).unwrap();
+        tm.set_progress(2, 19, 100, 1234);
+        tm.remove(1);
+        drop(held);
+        assert!(tm.flush_progress());
+        let reloaded = TaskManager::new(Some(path));
+        assert_eq!(reloaded.list().len(), 1);
+        assert!(reloaded.get(1).is_none());
+        assert_eq!(reloaded.get(2).unwrap().bytes_done, 19);
+        assert_eq!(reloaded.next_id(), 3);
+    }
+
     fn tmp_json(name: &str) -> PathBuf {
         let seq = TMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(

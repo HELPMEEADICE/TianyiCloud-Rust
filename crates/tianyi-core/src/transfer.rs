@@ -1197,7 +1197,7 @@ mod tests {
     #[tokio::test]
     async fn test_compute_md5s_slice_md5() {
         let dir = std::env::temp_dir();
-        let path = dir.join("tianyi_md5_test.bin");
+        let path = dir.join(uuid::Uuid::new_v4().to_string());
         let mut f = std::fs::File::create(&path).unwrap();
         let data: Vec<u8> = (0..10 * 1024 * 1024 + 123)
             .map(|i| (i % 251) as u8)
@@ -1284,20 +1284,62 @@ mod tests {
         );
     }
 
-    async fn mock_upload_client() -> (
-        TianyiClient,
-        Arc<std::sync::atomic::AtomicU32>,
-        Arc<std::sync::atomic::AtomicBool>,
-        tokio::task::JoinHandle<()>,
-    ) {
+    #[tokio::test]
+    async fn upload_interrupt_at_entry_does_not_open_source() {
+        let client = test_client();
+        let control = TransferControl::new();
+        let (progress, seen) = collect_progress();
+        let missing = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let opts = UploadOptions::default();
+        assert!(control.pause());
+        let paused = upload(&client, "0", &missing, &opts, progress.clone(), &control).await;
+        assert!(matches!(paused, Ok(UploadOutcome::Paused)));
+        assert!(control.cancel());
+        let canceled = upload(&client, "0", &missing, &opts, progress, &control).await;
+        assert!(matches!(canceled, Ok(UploadOutcome::Canceled)));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rapid_upload_uses_existing_data_without_put() {
+        let (client, calls, server) = mock_upload_client(true).await;
+        let dir = tmp_dir("rapid");
+        let file = dir.join("sample");
+        std::fs::write(&file, b"12345").unwrap();
+        let (progress, seen) = collect_progress();
+        let result = upload(
+            &client,
+            "0",
+            &file,
+            &UploadOptions::default(),
+            progress,
+            &TransferControl::new(),
+        )
+        .await;
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(matches!(result, Ok(UploadOutcome::Completed(_))));
+        assert_eq!(calls.inits.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.commits.load(Ordering::SeqCst), 1);
+        assert!(calls.puts.lock().unwrap().is_empty());
+        assert_eq!(&*seen.lock().unwrap(), &[5]);
+    }
+
+    #[derive(Default)]
+    struct UploadCalls {
+        inits: AtomicU64,
+        commits: AtomicU64,
+        commit_lazy: std::sync::atomic::AtomicBool,
+        puts: std::sync::Mutex<Vec<(String, usize)>>,
+    }
+
+    async fn mock_upload_client(
+        existing: bool,
+    ) -> (TianyiClient, Arc<UploadCalls>, tokio::task::JoinHandle<()>) {
         use crate::config::AppConfig;
         use crate::models::{AccountConfig, TokenInfo};
-        use std::sync::atomic::{AtomicU32, Ordering};
-
-        let put_count = Arc::new(AtomicU32::new(0));
-        let put_count_clone = put_count.clone();
-        let commit_lazy = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let commit_lazy_clone = commit_lazy.clone();
+        let calls = Arc::new(UploadCalls::default());
+        let tracked = calls.clone();
 
         // 简单 HTTP 服务：根据路径返回对应 JSON，PUT 上传分片返回 200
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1310,9 +1352,8 @@ mod tests {
                     Ok(v) => v,
                     Err(_) => break,
                 };
-                let put_count = put_count_clone.clone();
+                let calls = tracked.clone();
                 let server_base = server_base.clone();
-                let commit_lazy = commit_lazy_clone.clone();
                 tokio::spawn(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     // 只读请求头（到 \r\n\r\n），避免等待 keep-alive 关闭连接
@@ -1354,6 +1395,12 @@ mod tests {
                             }
                             remaining = remaining.saturating_sub(n);
                         }
+                        assert_eq!(remaining, 0, "PUT body shorter than Content-Length");
+                        calls
+                            .puts
+                            .lock()
+                            .unwrap()
+                            .push((path.split('?').next().unwrap().to_owned(), cl));
                     }
 
                     let mut headers =
@@ -1375,17 +1422,18 @@ mod tests {
                             }
                         }
                     } else if path.starts_with("/person/initMultiUpload") {
-                        r#"{"code":"SUCCESS","data":{"uploadFileId":"U1","fileDataExists":0,"uploadType":0,"uploadHost":""}}"#.to_string()
+                        calls.inits.fetch_add(1, Ordering::SeqCst);
+                        serde_json::json!({"code":"SUCCESS","data":{"uploadFileId":"U1","fileDataExists":u8::from(existing),"uploadType":0,"uploadHost":""}}).to_string()
                     } else if path.starts_with("/person/getMultiUploadUrls") {
                         format!(
                             r#"{{"code":"SUCCESS","uploadUrls":{{"partNumber_1":{{"requestURL":"{server_base}/part1","requestHeader":"a=b&c=d"}},"partNumber_2":{{"requestURL":"{server_base}/part2","requestHeader":"e=f"}}}}}}"#
                         )
                     } else if path.starts_with("/part") {
-                        put_count.fetch_add(1, Ordering::SeqCst);
                         r#""#.to_string()
                     } else if path.starts_with("/person/commitMultiUploadFile") {
+                        calls.commits.fetch_add(1, Ordering::SeqCst);
                         if req.contains("lazyCheck") {
-                            commit_lazy.store(true, Ordering::SeqCst);
+                            calls.commit_lazy.store(true, Ordering::SeqCst);
                         }
                         r#"{"code":"SUCCESS","file":{"userFileId":"F1","fileName":"mock.bin","fileSize":0,"fileMd5":"","createDate":""}}"#.to_string()
                     } else {
@@ -1413,12 +1461,12 @@ mod tests {
         let mut client = TianyiClient::new(config, account);
         client.api_base = base.clone();
         client.set_upload_base(&base);
-        (client, put_count, commit_lazy, server)
+        (client, calls, server)
     }
 
     #[tokio::test]
     async fn nested_upload_preserves_parent_ids_and_total_progress() {
-        let (client, _, _, server) = mock_upload_client().await;
+        let (client, _, server) = mock_upload_client(false).await;
         let temp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let root = temp.join("资料");
         std::fs::create_dir_all(root.join("A + B/空目录")).unwrap();
@@ -1450,11 +1498,11 @@ mod tests {
     #[tokio::test]
     async fn test_upload_end_to_end_mock() {
         use std::io::Write;
-        let (client, put_count, commit_lazy, server) = mock_upload_client().await;
+        let (client, calls, server) = mock_upload_client(false).await;
 
         // 构造一个 2 分片的小文件（>1 分片才走分片路径）
         let dir = std::env::temp_dir();
-        let file_path = dir.join("tianyi_mock_upload.bin");
+        let file_path = dir.join(uuid::Uuid::new_v4().to_string());
         let mut f = std::fs::File::create(&file_path).unwrap();
         let data: Vec<u8> = (0..(10 * 1024 * 1024 + 7))
             .map(|i| (i % 253) as u8)
@@ -1492,15 +1540,17 @@ mod tests {
         assert_eq!(commit.user_file_id, "F1");
         assert_eq!(done.load(Ordering::SeqCst), data.len() as u64);
         assert_eq!(
-            put_count.load(Ordering::SeqCst),
+            calls.puts.lock().unwrap().len(),
             2,
             "both parts should be PUT"
         );
         assert!(
-            !commit_lazy.load(Ordering::SeqCst),
+            !calls.commit_lazy.load(Ordering::SeqCst),
             "commit must NOT carry lazyCheck without fileMd5/sliceMd5"
         );
 
+        assert_eq!(calls.inits.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.commits.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_file(&file_path);
         server.abort();
     }
