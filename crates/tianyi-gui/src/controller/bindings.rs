@@ -245,9 +245,8 @@ impl Controller {
     }
 
     fn bind_close(self: &Arc<Self>, ui: &MainWindow) {
-        // 用户点 × 时不再"直接把传输 future 丢掉"：先取消在途传输、把任务状态归一化
-        // 并落盘，再让窗口关闭。这条路径上**绝不等**传输 future 结束（那会把关窗卡住
-        // 几秒），只做"发取消信号 + 用当前状态落盘"。
+        // 先通知传输在检查点退出并保留断点，再保存暂停状态和最后进度。
+        // 在窗口回调中等待网络请求结束会阻塞事件循环。
         let c = Arc::clone(self);
         let weak = ui.as_weak();
         ui.window().on_close_requested(move || {
