@@ -48,11 +48,7 @@ pub fn generate_torrent(
     slice_size: i64,
     piece_hashes: &[u8],
 ) -> Result<Vec<u8>> {
-    let slice_md5 = if slice_md5s.len() > 1 {
-        crate::crypto::md5_of_joined(&slice_md5s.iter().map(|s| s.as_str()).collect::<Vec<_>>())
-    } else {
-        file_md5.to_string()
-    };
+    let slice_md5 = crate::crypto::slice_md5(file_md5, slice_md5s);
 
     let mut root = Vec::new();
     root.extend_from_slice(b"d");

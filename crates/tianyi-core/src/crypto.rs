@@ -127,7 +127,28 @@ pub fn md5_hex(data: &[u8]) -> String {
 
 /// 对字符串拼接的 MD5（用于 sliceMd5 计算）
 pub fn md5_of_joined(parts: &[&str]) -> String {
-    md5_hex(parts.join("\n").as_bytes())
+    joined_digest(parts)
+}
+
+// 上传初始化与 CAS torrent 采用相同的 sliceMd5 规则。保留零片或单片时直接取整文件 MD5。
+pub(crate) fn slice_md5(whole: &str, parts: &[String]) -> String {
+    if parts.len() < 2 {
+        whole.to_owned()
+    } else {
+        joined_digest(parts)
+    }
+}
+
+fn joined_digest(parts: &[impl AsRef<str>]) -> String {
+    use md5::{Digest, Md5};
+    let mut digest = Md5::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            digest.update(b"\n");
+        }
+        digest.update(part.as_ref().as_bytes());
+    }
+    hex::encode_upper(digest.finalize())
 }
 
 /// 计算分片大小（与 Go 端 `partSize` 一致）
@@ -146,6 +167,20 @@ pub fn part_size(size: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joined_and_slice_digests_match_protocol_bytes() {
+        let whole = md5_hex(b"full");
+        let parts = [md5_hex(b"first"), md5_hex(b"second"), md5_hex(b"third")];
+        for n in 0..=parts.len() {
+            let group = &parts[..n];
+            let refs: Vec<&str> = group.iter().map(String::as_str).collect();
+            let previous = md5_hex(group.join("\n").as_bytes());
+            assert_eq!(md5_of_joined(&refs), previous);
+            let expected = if n < 2 { &whole } else { &previous };
+            assert_eq!(&slice_md5(&whole, group), expected);
+        }
+    }
 
     #[test]
     fn test_part_size() {

@@ -21,11 +21,7 @@ pub async fn init_multipart_upload(
     params.insert("fileName".to_string(), urlencoding(file_name));
     params.insert("fileSize".to_string(), file_size.to_string());
     params.insert("sliceSize".to_string(), slice_size.to_string());
-    let slice_md5 = if slice_md5s.len() > 1 {
-        crypto::md5_of_joined(&slice_md5s.iter().map(|s| s.as_str()).collect::<Vec<_>>())
-    } else {
-        file_md5.to_string()
-    };
+    let slice_md5 = crypto::slice_md5(file_md5, slice_md5s);
     params.insert("fileMd5".to_string(), file_md5.to_string());
     params.insert("sliceMd5".to_string(), slice_md5);
     if is_family {
