@@ -184,6 +184,7 @@ async fn changing_space_during_progress_cannot_redirect_upload_commit() {
 struct UploadCalls {
     fail_commit: std::sync::atomic::AtomicBool,
     wrong_part: std::sync::atomic::AtomicBool,
+    duplicate_part: std::sync::atomic::AtomicBool,
     denied: std::sync::atomic::AtomicBool,
     inits: AtomicU64,
     commits: AtomicU64,
@@ -295,6 +296,16 @@ async fn mock_upload_client(
                     format!(
                         r#"{{"uploadUrls":{{"partNumber_0":{{"requestURL":"{server_base}/part0"}},"partNumber_2":{{"requestURL":"{server_base}/part2"}}}}}}"#
                     )
+                } else if path.starts_with("/person/getMultiUploadUrls")
+                    && calls.duplicate_part.load(Ordering::SeqCst)
+                {
+                    serde_json::json!({
+                        "uploadUrls": {
+                            "partNumber_1": {"requestURL": format!("{server_base}/part1")},
+                            "partNumber_01": {"requestURL": format!("{server_base}/part2")}
+                        }
+                    })
+                    .to_string()
                 } else if path.starts_with("/person/getMultiUploadUrls") {
                     format!(
                         r#"{{"code":"SUCCESS","uploadUrls":{{"partNumber_1":{{"requestURL":"{server_base}/part1","requestHeader":"a=b&c=d"}},"partNumber_2":{{"requestURL":"{server_base}/part2","requestHeader":"e=f"}}}}}}"#
@@ -1299,6 +1310,29 @@ async fn rapid_miss_reuses_init_and_empty_source_sends_no_extra_bytes() {
     assert_eq!(calls.inits.load(Ordering::SeqCst), 1);
     assert_eq!(calls.commits.load(Ordering::SeqCst), 1);
     assert_eq!(&*calls.puts.lock().unwrap(), &[("/part1".into(), 0)]);
+}
+
+#[tokio::test]
+async fn duplicate_numeric_authorizations_never_select_an_arbitrary_url() {
+    let (client, calls, server) = mock_upload_client(false).await;
+    calls.duplicate_part.store(true, Ordering::SeqCst);
+    let result = upload_source(
+        &client,
+        "0",
+        &MemoryUpload {
+            name: "sample",
+            data: b"abc",
+        },
+        &UploadOptions::default(),
+        Arc::new(|_| panic!("unexpected progress")),
+        &TransferControl::new(),
+    )
+    .await;
+    server.abort();
+    assert!(matches!(result, Err(crate::Error::Api(_))));
+    assert_eq!(calls.inits.load(Ordering::SeqCst), 1);
+    assert!(calls.puts.lock().unwrap().is_empty());
+    assert_eq!(calls.commits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

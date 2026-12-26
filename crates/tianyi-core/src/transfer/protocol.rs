@@ -98,6 +98,10 @@ pub async fn get_multi_upload_urls(
             "getMultiUploadUrls: no usable partNumber entries".into(),
         ));
     }
+    // JSON 键不同仍可能表示同一个数字（例如 partNumber_1 和 partNumber_01）。
+    if list.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(Error::Api("存在重复的上传分片授权".into()));
+    }
     Ok(list)
 }
 
