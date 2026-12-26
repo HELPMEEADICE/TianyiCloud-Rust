@@ -75,15 +75,17 @@ impl Error {
 
     /// 该错误是否提示「下载直链已失效，需要重新申请」
     pub fn is_url_expired(&self) -> bool {
-        matches!(self, Error::Network(msg) if msg.contains("403") || msg.contains("401") || msg.contains("410"))
+        matches!(self, Error::Network(msg)
+            if matches!(msg.strip_prefix("http ").and_then(|s| s.split_ascii_whitespace().next()),
+                Some("401" | "403" | "404" | "410")))
     }
 
     /// 给操作系统的稳定一句话描述（不含任何认证信息）
     pub fn brief(&self) -> String {
-        match self {
+        crate::stats::scrub(&match self {
             Error::Cloud(e) => format!("云端：{e}"),
             other => other.to_string(),
-        }
+        })
     }
 }
 

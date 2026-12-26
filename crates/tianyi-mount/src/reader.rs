@@ -21,6 +21,7 @@ use futures::StreamExt;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+pub use tianyi_core::transfer::parse_content_range;
 use tokio::sync::Semaphore;
 
 /// 读取侧的各种上限。默认值针对"视频拖动 + PDF 翻页 + 图片浏览"调过：
@@ -36,7 +37,7 @@ pub struct ReadLimits {
     /// 首次尝试之外的重试次数（0 表示不重试）
     pub max_retries: u32,
     /// 预读字节数：0 = 关闭（默认）。开启后**不额外发请求**，
-    /// 只是把同一次 Range 请求拉长，多出来的尾部留在句柄里供下一次读使用。
+    /// 只拉长同一次 Range 请求，校验整段后仅返回调用方请求的部分。
     pub readahead: u32,
 }
 
@@ -55,16 +56,25 @@ impl Default for ReadLimits {
 impl ReadLimits {
     /// 内存上界估算（并发 × 单次长度 + 读放大）：GUI 里可以展示给用户看
     pub fn memory_budget(&self) -> u64 {
-        (self.max_concurrency as u64) * (self.max_read as u64 + self.readahead as u64)
+        (self.max_concurrency.max(1) as u64)
+            .saturating_mul(u64::from(self.max_read) + u64::from(self.readahead.min(self.max_read)))
     }
 }
 
 /// 一条下载直链及其有效期
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DirectLink {
     pub url: String,
     fetched: Instant,
     ttl: Duration,
+}
+
+impl std::fmt::Debug for DirectLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectLink")
+            .field("ttl", &self.ttl)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DirectLink {
@@ -88,13 +98,16 @@ impl DirectLink {
 
 pub struct RangeReader {
     http: reqwest::Client,
-    sem: Arc<Semaphore>,
+    sem: Semaphore,
     limits: ReadLimits,
     stats: Arc<ReadStats>,
 }
 
 impl RangeReader {
     pub fn new(limits: ReadLimits, stats: Arc<ReadStats>) -> Result<Self> {
+        if limits.max_concurrency > Semaphore::MAX_PERMITS || limits.max_read == 0 {
+            return Err(Error::Other("Range 并发数过大或单次读取上限为零".into()));
+        }
         let http = reqwest::Client::builder()
             // 直链经常 302 到 CDN，但不能跟着无限跳（SSRF/环路防护）
             .redirect(reqwest::redirect::Policy::limited(3))
@@ -102,7 +115,7 @@ impl RangeReader {
             .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| Error::Network(format!("创建 HTTP 客户端失败：{e}")))?;
-        let sem = Arc::new(Semaphore::new(limits.max_concurrency.max(1)));
+        let sem = Semaphore::new(limits.max_concurrency.max(1));
         Ok(Self {
             http,
             sem,
@@ -139,9 +152,6 @@ impl RangeReader {
         // 1) 把请求长度收进内存与文件大小双重上界
         let remaining = file_size - offset;
         let want = (len as u64).min(remaining).min(self.limits.max_read as u64) as u32;
-        if want == 0 {
-            return Ok(Vec::new());
-        }
         // 2) 预读只在同一次请求里放大，且不越过 EOF
         let readahead = (self.limits.readahead as u64)
             .min(self.limits.max_read as u64)
@@ -158,8 +168,7 @@ impl RangeReader {
 
             let permit = self
                 .sem
-                .clone()
-                .acquire_owned()
+                .acquire()
                 .await
                 .map_err(|_| Error::Other("读取并发闸门已关闭".into()))?;
 
@@ -167,45 +176,28 @@ impl RangeReader {
             drop(permit);
 
             match outcome {
-                Ok(bytes) => {
+                Ok(mut bytes) => {
                     self.stats.record_read(bytes.len() as u64);
-                    let cut = (want as usize).min(bytes.len());
-                    let mut out = bytes;
-                    out.truncate(cut);
-                    if out.len() < want as usize {
-                        // 服务器提前截断（大文件尾部分片常见）：能确定是 EOF 就接受
-                        if offset + out.len() as u64 >= file_size {
-                            return Ok(out);
-                        }
-                        last_err = Some(Error::RangeMismatch(format!(
-                            "短读：期望 {want} 字节，实收 {}（offset={offset}）",
-                            out.len()
-                        )));
-                    } else {
-                        return Ok(out);
-                    }
+                    bytes.truncate(want as usize);
+                    return Ok(bytes);
                 }
                 Err(e) if e.is_fatal() => {
                     self.stats.record_error(e.brief());
                     return Err(e);
                 }
-                Err(Error::Network(msg)) if is_link_expired(&msg) => {
-                    // 直链过期：只刷新一次，避免把鉴权接口打爆
-                    if !refreshed {
-                        refreshed = true;
-                        match refresh().await {
-                            Ok(url) => {
-                                *link = DirectLink::new(url, link.ttl);
-                                log::info!("下载直链已刷新：{}", link.redacted());
-                                continue;
-                            }
-                            Err(e) => {
-                                self.stats.record_error(e.brief());
-                                return Err(e);
-                            }
+                Err(e) if e.is_url_expired() && !refreshed && attempts < max_attempts => {
+                    refreshed = true;
+                    match refresh().await {
+                        Ok(url) => {
+                            *link = DirectLink::new(url, link.ttl);
+                            log::info!("下载直链已刷新");
+                            continue;
+                        }
+                        Err(e) => {
+                            self.stats.record_error(e.brief());
+                            return Err(e);
                         }
                     }
-                    last_err = Some(Error::Network(msg));
                 }
                 Err(e) => {
                     last_err = Some(e);
@@ -248,27 +240,29 @@ impl RangeReader {
 
         match status {
             reqwest::StatusCode::PARTIAL_CONTENT => {
-                let cr = resp
+                let mut headers = resp
                     .headers()
-                    .get(reqwest::header::CONTENT_RANGE)
+                    .get_all(reqwest::header::CONTENT_RANGE)
+                    .iter();
+                let (start, stop, total) = headers
+                    .next()
                     .and_then(|v| v.to_str().ok())
-                    .map(str::to_string);
-                let Some(cr) = cr else {
-                    return Err(Error::RangeMismatch("206 响应缺少 Content-Range".into()));
-                };
-                let (start, _stop, total) = parse_content_range(&cr)
-                    .ok_or_else(|| Error::RangeMismatch(format!("无法解析 Content-Range：{cr}")))?;
-                if start != offset {
+                    .and_then(parse_content_range)
+                    .filter(|_| headers.next().is_none())
+                    .ok_or_else(|| {
+                        Error::RangeMismatch("206 响应缺少唯一有效的 Content-Range".into())
+                    })?;
+                let total =
+                    total.ok_or_else(|| Error::RangeMismatch("服务端未声明文件大小".into()))?;
+                if total != file_size {
                     return Err(Error::RangeMismatch(format!(
-                        "Content-Range 起点不符：请求 {offset}，响应 {start}"
+                        "文件大小已变化：本地 {file_size}，服务端 {total}（请刷新目录后重试）"
                     )));
                 }
-                if let Some(total) = total {
-                    if total != file_size {
-                        return Err(Error::RangeMismatch(format!(
-                            "文件大小已变化：本地 {file_size}，服务端 {total}（请刷新目录后重试）"
-                        )));
-                    }
+                if start != offset || stop != end {
+                    return Err(Error::RangeMismatch(format!(
+                        "Content-Range 范围不符：请求 {offset}-{end}，响应 {start}-{stop}"
+                    )));
                 }
                 self.collect_body(resp, fetch_len as usize).await
             }
@@ -295,22 +289,30 @@ impl RangeReader {
     /// 不用 `resp.bytes()`：如果服务端谎报 Content-Range 却发来一个巨大的响应体，
     /// 一把读完就会把内存打爆。这里边收边计数，超过上限立刻中止。
     async fn collect_body(&self, resp: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
-        let declared = resp.content_length().unwrap_or(0) as usize;
-        if declared > limit {
-            return Err(Error::RangeMismatch(format!(
-                "响应体 {declared} 字节超过请求上限 {limit}"
-            )));
+        if let Some(declared) = resp.content_length() {
+            if declared != limit as u64 {
+                return Err(Error::RangeMismatch(format!(
+                    "响应长度不符：请求 {limit} 字节，声明 {declared}"
+                )));
+            }
         }
-        let mut buf: Vec<u8> = Vec::with_capacity(declared.max(1024).min(limit));
+        // limit 由请求本身给出。即使响应未声明长度，也不会通过自动扩容超出预算。
+        let mut buf: Vec<u8> = Vec::with_capacity(limit);
         let mut stream = resp.bytes_stream();
         while let Some(piece) = stream.next().await {
             let piece = piece.map_err(|e| map_reqwest_error(e, self.limits.timeout))?;
-            if buf.len() + piece.len() > limit {
+            if piece.len() > limit - buf.len() {
                 return Err(Error::RangeMismatch(format!(
                     "响应体超过请求上限 {limit} 字节，已中止（不会把多余数据收进内存）"
                 )));
             }
             buf.extend_from_slice(&piece);
+        }
+        if buf.len() != limit {
+            return Err(Error::RangeMismatch(format!(
+                "短读：期望 {limit} 字节，实收 {}",
+                buf.len()
+            )));
         }
         Ok(buf)
     }
@@ -321,39 +323,13 @@ impl RangeReader {
     }
 }
 
-fn is_link_expired(msg: &str) -> bool {
-    ["http 401", "http 403", "http 410", "http 404"]
-        .iter()
-        .any(|p| msg.contains(p))
-}
-
 fn map_reqwest_error(e: reqwest::Error, timeout: Duration) -> Error {
     if e.is_timeout() {
         Error::Timeout(timeout)
     } else {
         // 只保留 reqwest 的分类信息，不带 URL（URL 里有签名）
-        Error::Network(format!("网络请求失败：{e}"))
+        Error::Network(format!("网络请求失败：{}", e.without_url()))
     }
-}
-
-/// 解析 `bytes start-end/total`（total 可能是 `*`）
-pub fn parse_content_range(raw: &str) -> Option<(u64, u64, Option<u64>)> {
-    let rest = raw.trim().strip_prefix("bytes")?.trim_start();
-    let (range, total) = match rest.split_once('/') {
-        Some((r, t)) => (r.trim(), Some(t.trim())),
-        None => (rest.trim(), None),
-    };
-    let (start, stop) = range.split_once('-')?;
-    let start = start.trim().parse::<u64>().ok()?;
-    let stop = stop.trim().parse::<u64>().ok()?;
-    let total = match total {
-        Some("*") | None => None,
-        Some(t) => Some(t.parse::<u64>().ok()?),
-    };
-    if stop < start {
-        return None;
-    }
-    Some((start, stop, total))
 }
 
 #[cfg(test)]
@@ -520,6 +496,101 @@ mod tests {
 
     fn link(url: &str) -> DirectLink {
         DirectLink::new(format!("{url}/file.bin"), Duration::from_secs(600))
+    }
+
+    #[tokio::test]
+    async fn no_retry_budget_means_no_link_refresh() {
+        let state = MockState::new(vec![0; 16]);
+        *state.deny_path.lock().unwrap() = Some("/never".into());
+        let mut url = link(&spawn_mock(state.clone()).await);
+        let r = reader(ReadLimits {
+            max_retries: 0,
+            ..Default::default()
+        });
+        let error = r
+            .read(&mut url, 16, 0, 3, || async { unreachable!() })
+            .await
+            .unwrap_err();
+        assert!(error.is_url_expired());
+        assert_eq!(state.requests().len(), 1);
+    }
+
+    #[test]
+    fn invalid_read_limits_do_not_panic_or_understate_the_budget() {
+        let mut limits = ReadLimits {
+            max_concurrency: 0,
+            ..Default::default()
+        };
+        assert_eq!(limits.memory_budget(), u64::from(limits.max_read));
+        limits.max_concurrency = usize::MAX;
+        assert!(RangeReader::new(limits, Arc::new(ReadStats::new())).is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_inconsistent_ranges_even_when_the_requested_bytes_arrive() {
+        for (range, body) in [
+            ("bytes 0-2/16", "abcd"),
+            ("bytes 0-5/16", "abcd"),
+            ("bytes 0-3/*", "abcd"),
+            ("bytes 0-3", "abcd"),
+            ("bytes 0-3/16", "abc"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut url = link(&format!("http://{}", listener.local_addr().unwrap()));
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut request = [0; 1024];
+                assert_ne!(sock.read(&mut request).await.unwrap(), 0);
+                let response = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: {range}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(response.as_bytes()).await.unwrap();
+            });
+            let r = reader(ReadLimits {
+                max_retries: 0,
+                readahead: 1,
+                ..Default::default()
+            });
+            let result = r
+                .read(&mut url, 16, 0, 3, || async { unreachable!() })
+                .await;
+            assert!(
+                matches!(result, Err(Error::RangeMismatch(_))),
+                "{range}: {result:?}"
+            );
+            assert_eq!(r.stats().snapshot().bytes_total, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_links_never_appear_in_diagnostics() {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut url = DirectLink::new(
+            format!(
+                "http://{}/file?sign=dummy-query",
+                socket.local_addr().unwrap()
+            ),
+            Duration::from_secs(60),
+        );
+        drop(socket);
+        let r = reader(ReadLimits {
+            max_retries: 0,
+            ..Default::default()
+        });
+        let error = r
+            .read(&mut url, 16, 0, 3, || async { unreachable!() })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Network(_)), "{error}");
+        for value in [
+            format!("{url:?}"),
+            error.to_string(),
+            error.brief(),
+            r.stats().snapshot().last_error.unwrap(),
+        ] {
+            assert!(!value.contains("dummy-query"));
+        }
     }
 
     #[tokio::test]
