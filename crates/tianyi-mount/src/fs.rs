@@ -11,15 +11,15 @@
 //! 刻意不缓存文件内容：既没有磁盘缓存，也没有跨请求的内容内存缓存
 //! （只有句柄级的单次返回，交给操作系统后即释放）。
 
+use crate::cache::Snapshots;
 use crate::error::{Error, Result};
 use crate::meta::{build_listing, DirCache, DirListing, Entry};
 use crate::reader::{DirectLink, RangeReader, ReadLimits};
 use crate::session::CloudSession;
 use crate::stats::{ReadStats, StatsSnapshot};
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tianyi_core::{FileObject, Space};
 
@@ -83,9 +83,9 @@ pub struct CloudFs {
     backend: Arc<dyn CloudBackend>,
     dirs: DirCache,
     reader: RangeReader,
-    urls: Mutex<HashMap<String, DirectLink>>,
+    urls: Snapshots<DirectLink>,
     stats: Arc<ReadStats>,
-    capacity: Mutex<Option<(u64, u64, Instant)>>,
+    capacity: Snapshots<(u64, u64, Instant)>,
     label: String,
     root_id: String,
     space: Space,
@@ -112,14 +112,14 @@ impl CloudFs {
         opts: FsOptions,
     ) -> Result<Self> {
         let stats = Arc::new(ReadStats::new());
-        let reader = RangeReader::new(opts.limits.clone(), stats.clone())?;
+        let reader = RangeReader::new(opts.limits, stats.clone())?;
         Ok(Self {
             backend,
             dirs: DirCache::new(opts.dir_ttl, opts.dir_capacity),
             reader,
-            urls: Mutex::new(HashMap::new()),
+            urls: Snapshots::new(4096),
             stats,
-            capacity: Mutex::new(None),
+            capacity: Snapshots::new(1),
             label: opts.volume_label,
             root_id: tianyi_core::cloudpath::ROOT_FOLDER_ID.to_string(),
             space,
@@ -173,8 +173,8 @@ impl CloudFs {
     /// 清空全部缓存（云端数据可能被其他客户端改过时调用）
     pub fn invalidate_all(&self) {
         self.dirs.clear();
-        self.lock_urls().clear();
-        *self.lock_capacity() = None;
+        self.urls.clear();
+        self.capacity.clear();
     }
 
     /// 路径 → 条目
@@ -219,37 +219,28 @@ impl CloudFs {
 
     /// 目录 id → 目录列表（缓存优先）
     pub async fn listing(&self, folder_id: &str) -> Result<Arc<DirListing>> {
-        if let Some(hit) = self.dirs.get(folder_id)? {
-            return Ok(hit);
-        }
-        self.listing_refresh(folder_id).await
+        self.listing_inner(folder_id, false).await
     }
 
-    /// 强制刷新一个目录
-    ///
-    /// 刷新失败但手里有旧数据时**回退到旧数据**并记一条 warn：
-    /// 网络抖动不该让整个目录在资源管理器里变成"空文件夹"。
+    /// 强制刷新一个目录，网络错误时保留旧快照。
     pub async fn listing_refresh(&self, folder_id: &str) -> Result<Arc<DirListing>> {
-        match self.backend.list(folder_id).await {
-            Ok(items) => {
-                let listing = build_listing(folder_id, items);
-                self.dirs.put(listing);
-                self.dirs
-                    .get(folder_id)?
-                    .ok_or_else(|| Error::Other("目录写入缓存后立刻读不到".into()))
-            }
-            Err(e) => match self.dirs.get_stale(folder_id) {
-                Some(stale) => {
-                    log::warn!("刷新目录 {folder_id} 失败，回退到缓存快照：{}", e.brief());
-                    self.stats.record_error(e.brief());
-                    Ok(stale)
-                }
-                None => {
-                    self.stats.record_error(e.brief());
-                    Err(e)
-                }
-            },
-        }
+        self.listing_inner(folder_id, true).await
+    }
+
+    async fn listing_inner(&self, folder_id: &str, force: bool) -> Result<Arc<DirListing>> {
+        let listing = self
+            .dirs
+            .load(folder_id, force, async {
+                let items = self.backend.list(folder_id).await?;
+                Ok(build_listing(folder_id, items))
+            })
+            .await;
+        listing.or_else(|error| {
+            self.stats.record_error(error.brief());
+            let stale = self.dirs.get_stale(folder_id).ok_or(error)?;
+            log::warn!("刷新目录失败，回退到缓存快照");
+            Ok(stale)
+        })
     }
 
     /// 读一个文件区间（唯一的内容入口）
@@ -260,90 +251,80 @@ impl CloudFs {
         if len == 0 || offset >= entry.size {
             return Ok(Vec::new());
         }
-        let mut link = self.link_for(&entry.id).await?;
-        let backend = self.backend.clone();
-        let id = entry.id.clone();
-        let outcome = self
-            .reader
-            .read(&mut link, entry.size, offset, len, || {
-                let backend = backend.clone();
-                let id = id.clone();
-                async move { backend.download_url(&id).await }
-            })
-            .await;
-        // 直链被刷新过就存回去，避免每个 Range 都重新申请
-        self.put_link(&entry.id, link);
-
-        if let Err(e) = &outcome {
-            match e {
-                // 文件大小变了 / 文件被删了：缓存里的元数据已经不可信
-                Error::RangeMismatch(msg) if msg.contains("文件大小") => self.invalidate_all(),
-                Error::Cloud(tianyi_core::Error::NotFound(_)) => self.invalidate_all(),
-                _ => {}
-            }
+        let outcome = self.read_range(entry, offset, len).await;
+        // 无论是申请直链、刷新直链还是校验正文失败，已删除或元数据不一致都需要重新解析。
+        if let Err(
+            Error::RangeMismatch(_)
+            | Error::NotFound(_)
+            | Error::Cloud(tianyi_core::Error::NotFound(_)),
+        ) = &outcome
+        {
+            self.invalidate_all();
         }
         outcome
     }
 
-    /// 容量（缓存 60 秒；失败返回 (0,0) 而不是让挂载失败）
-    pub async fn capacity(&self) -> (u64, u64) {
-        {
-            let guard = self.lock_capacity();
-            if let Some((total, free, at)) = *guard {
-                if at.elapsed() < Duration::from_secs(60) {
-                    return (total, free);
-                }
-            }
+    async fn read_range(&self, entry: &Entry, offset: u64, len: u32) -> Result<Vec<u8>> {
+        let fetch = || async {
+            let url = self.backend.download_url(&entry.id).await?;
+            Ok(DirectLink::new(url, self.url_ttl))
+        };
+        let current = self
+            .urls
+            .load(&entry.id, |v| v.is_fresh(), fetch())
+            .await
+            .inspect_err(|e| self.stats.record_error(e.brief()))?;
+        let mut link = (*current).clone();
+        let result = self
+            .reader
+            .read(&mut link, entry.size, offset, len, || async {
+                // 其他并发读若已更新直链，复用它。旧请求完成后不会覆盖新直链。
+                let fresh = self
+                    .urls
+                    .load(
+                        &entry.id,
+                        |v| v.is_fresh() && !Arc::ptr_eq(v, &current),
+                        fetch(),
+                    )
+                    .await?;
+                Ok(fresh.url.clone())
+            })
+            .await;
+        if result.as_ref().is_err_and(Error::is_url_expired) {
+            self.urls.invalidate_if_current(&entry.id, &current);
         }
-        match self.backend.capacity().await {
-            Ok((total, free)) => {
-                *self.lock_capacity() = Some((total, free, Instant::now()));
-                (total, free)
-            }
+        result
+    }
+
+    /// 每个挂载独占一个容量快照，失败时不影响目录读取。
+    pub async fn capacity(&self) -> (u64, u64) {
+        match self
+            .capacity
+            .load(
+                &self.root_id,
+                |v| v.2.elapsed() < Duration::from_secs(60),
+                async {
+                    let (total, free) = self.backend.capacity().await?;
+                    Ok((total, free, Instant::now()))
+                },
+            )
+            .await
+        {
+            Ok(value) => (value.0, value.1),
             Err(e) => {
                 log::debug!("容量查询失败：{}", e.brief());
                 (0, 0)
             }
         }
     }
-
-    async fn link_for(&self, file_id: &str) -> Result<DirectLink> {
-        {
-            let guard = self.lock_urls();
-            if let Some(link) = guard.get(file_id) {
-                if link.is_fresh() {
-                    return Ok(link.clone());
-                }
-            }
-        }
-        let url = self.backend.download_url(file_id).await?;
-        let link = DirectLink::new(url, self.url_ttl);
-        self.put_link(file_id, link.clone());
-        Ok(link)
-    }
-
-    fn put_link(&self, file_id: &str, link: DirectLink) {
-        let mut guard = self.lock_urls();
-        // 直链表按文件数增长，加上限避免长时间挂载后无限膨胀
-        if guard.len() > 4096 && !guard.contains_key(file_id) {
-            guard.clear();
-        }
-        guard.insert(file_id.to_string(), link);
-    }
-
-    fn lock_urls(&self) -> std::sync::MutexGuard<'_, HashMap<String, DirectLink>> {
-        self.urls.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn lock_capacity(&self) -> std::sync::MutexGuard<'_, Option<(u64, u64, Instant)>> {
-        self.capacity.lock().unwrap_or_else(|e| e.into_inner())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -402,13 +383,20 @@ mod tests {
             self.list_calls.fetch_add(1, Ordering::SeqCst);
             let items = self.dirs.lock().unwrap().get(folder_id).cloned();
             Box::pin(async move {
+                tokio::task::yield_now().await;
                 items.ok_or_else(|| Error::Cloud(tianyi_core::Error::NotFound("no dir".into())))
             })
         }
         fn download_url<'a>(&'a self, _file_id: &'a str) -> BoxFut<'a, Result<String>> {
             self.url_calls.fetch_add(1, Ordering::SeqCst);
             let url = self.url.clone();
-            Box::pin(async move { Ok(url) })
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                if url.is_empty() {
+                    return Err(Error::Cloud(tianyi_core::Error::NotFound("no file".into())));
+                }
+                Ok(url)
+            })
         }
         fn capacity<'a>(&'a self) -> BoxFut<'a, Result<(u64, u64)>> {
             let fail = self.cap_fail.load(Ordering::SeqCst);
@@ -597,6 +585,51 @@ mod tests {
         fs.resolve(&["文档".into()]).await.unwrap();
         fs.resolve(&["文档".into()]).await.unwrap();
         assert_eq!(backend.list_calls(), 1, "第二次解析必须命中缓存");
+    }
+
+    #[tokio::test]
+    async fn zero_ttl_returns_current_listing_without_reusing_it() {
+        let backend = MockBackend::new("");
+        let fs = fs_with(
+            backend.clone(),
+            FsOptions {
+                dir_ttl: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        for _ in 0..2 {
+            assert_eq!(fs.listing("-11").await.unwrap().len(), 3);
+        }
+        assert_eq!(backend.list_calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn parallel_reads_share_directory_and_url_but_not_file_contents() {
+        let url = spawn_range_server((0..16).collect(), true).await;
+        let backend = MockBackend::new(&url);
+        let fs = fs_with(backend.clone(), FsOptions::default());
+        let (a, b) = tokio::join!(fs.listing("-11"), fs.listing("-11"));
+        let a = a.unwrap();
+        assert!(Arc::ptr_eq(&a, &b.unwrap()));
+        assert_eq!(backend.list_calls(), 1);
+        let entry = a.lookup("a.txt").unwrap();
+        let (head, tail) = tokio::join!(fs.read(entry, 0, 2), fs.read(entry, 14, 2));
+        assert_eq!(head.unwrap(), [0, 1]);
+        assert_eq!(tail.unwrap(), [14, 15]);
+        assert_eq!(backend.url_calls(), 1);
+        assert_eq!(fs.stats().requests, 2);
+    }
+
+    #[tokio::test]
+    async fn missing_file_at_link_acquisition_invalidates_metadata() {
+        let fs = fs_with(MockBackend::new(""), FsOptions::default());
+        let entry = fs.resolve(&["a.txt".into()]).await.unwrap();
+        assert!(matches!(
+            fs.read(&entry, 0, 1).await,
+            Err(Error::Cloud(tianyi_core::Error::NotFound(_)))
+        ));
+        assert_eq!(fs.cached_dir_count(), 0);
+        assert_eq!(fs.stats().errors, 1);
     }
 
     #[tokio::test]

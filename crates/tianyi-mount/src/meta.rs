@@ -10,10 +10,11 @@
 //! * 有 TTL（默认 30 秒）与容量上限（默认 64 个目录），过期/超限即丢弃；
 //! * 目录列表只在「首次访问该目录」时拉取，绝不预先遍历整棵云盘树。
 
+use crate::cache::Snapshots;
 use crate::error::Result;
 use crate::paths;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tianyi_core::FileObject;
 
@@ -143,87 +144,59 @@ pub fn build_listing(folder_id: &str, mut items: Vec<FileObject>) -> DirListing 
 /// 目录缓存：TTL + 容量上限
 #[derive(Debug)]
 pub struct DirCache {
-    inner: Mutex<Inner>,
+    snapshots: Snapshots<DirListing>,
     ttl: Duration,
-    capacity: usize,
-}
-
-#[derive(Debug, Default)]
-struct Inner {
-    map: HashMap<String, (Arc<DirListing>, u64)>,
-    seq: u64,
 }
 
 impl DirCache {
     pub fn new(ttl: Duration, capacity: usize) -> Self {
         Self {
-            inner: Mutex::new(Inner::default()),
+            snapshots: Snapshots::new(capacity),
             ttl,
-            capacity: capacity.max(1),
         }
     }
 
-    /// 命中且未过期才返回
     pub fn get(&self, folder_id: &str) -> Result<Option<Arc<DirListing>>> {
-        let mut g = self.lock();
-        let Some((listing, _seq)) = g.map.get(folder_id) else {
-            return Ok(None);
-        };
-        if listing.fetched_at().elapsed() > self.ttl {
-            // 刻意不删除：刷新失败时 [DirCache::get_stale] 还要用它兜底
-            return Ok(None);
-        }
-        let listing = listing.clone();
-        g.seq = g.seq.wrapping_add(1);
-        let seq_now = g.seq;
-        if let Some(slot) = g.map.get_mut(folder_id) {
-            slot.1 = seq_now;
-        }
-        Ok(Some(listing))
+        Ok(self
+            .get_stale(folder_id)
+            .filter(|dir| dir.fetched_at().elapsed() < self.ttl))
     }
 
-    /// 不看 TTL 直接取（刷新失败时回退用，避免一次网络抖动让目录整个消失）
+    /// 刷新失败时仍可取上一次成功的快照。
     pub fn get_stale(&self, folder_id: &str) -> Option<Arc<DirListing>> {
-        self.lock()
-            .map
-            .get(folder_id)
-            .map(|(listing, _)| listing.clone())
+        self.snapshots.get(folder_id)
     }
 
     pub fn put(&self, listing: DirListing) {
-        let mut g = self.lock();
-        g.seq = g.seq.wrapping_add(1);
-        let seq = g.seq;
-        g.map
-            .insert(listing.folder_id.clone(), (Arc::new(listing), seq));
-        while g.map.len() > self.capacity {
-            // 淘汰最久未使用的（seq 最小）。容量是 64 量级，线性扫描足够。
-            let victim = g
-                .map
-                .iter()
-                .min_by_key(|(_, (_, s))| *s)
-                .map(|(k, _)| k.clone());
-            match victim {
-                Some(k) => {
-                    g.map.remove(&k);
-                }
-                None => break,
-            }
-        }
+        let listing = Arc::new(listing);
+        self.snapshots.put(&listing.folder_id, listing.clone());
     }
 
-    /// 手动刷新（GUI 的「刷新」按钮 / CLI 的 mount refresh）
+    pub(crate) async fn load(
+        &self,
+        folder_id: &str,
+        force: bool,
+        fetch: impl std::future::Future<Output = Result<DirListing>>,
+    ) -> Result<Arc<DirListing>> {
+        self.snapshots
+            .load(
+                folder_id,
+                |dir| !force && dir.fetched_at().elapsed() < self.ttl,
+                fetch,
+            )
+            .await
+    }
+
     pub fn invalidate(&self, folder_id: &str) {
-        self.lock().map.remove(folder_id);
+        self.snapshots.invalidate(folder_id);
     }
 
     pub fn clear(&self) {
-        let mut g = self.lock();
-        g.map.clear();
+        self.snapshots.clear();
     }
 
     pub fn len(&self) -> usize {
-        self.lock().map.len()
+        self.snapshots.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -235,11 +208,7 @@ impl DirCache {
     }
 
     pub fn capacity(&self) -> usize {
-        self.capacity
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.snapshots.capacity
     }
 }
 
