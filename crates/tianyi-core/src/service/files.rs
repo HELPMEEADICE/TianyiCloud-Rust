@@ -11,24 +11,98 @@ use std::{
     sync::Arc,
 };
 
-struct FileSession<'a> {
-    service: &'a CloudService,
+/// 绑定一次操作的登录与空间。按 ID 访问不重新遍历路径，也不改变前端的排序。
+pub struct FileSession<'a> {
+    service: Option<&'a CloudService>,
     client: Arc<TianyiClient>,
 }
 
+/// 可按选择顺序逐项提交的写操作。目标是已经解析的目录 ID。
+pub enum FileChange {
+    CopyTo(String),
+    MoveTo(String),
+    Delete,
+}
+
 impl FileSession<'_> {
+    /// 已经持有独立视图的调用者负责检查它是否仍属于当前界面。
+    pub fn pinned(client: &Arc<TianyiClient>) -> Self {
+        Self {
+            service: None,
+            client: Arc::clone(client),
+        }
+    }
+
     fn current(&self) -> Result<&TianyiClient> {
-        if !CloudService::is_current(&lock_or_recover(&self.service.state), &self.client) {
+        if self.service.is_some_and(|service| {
+            !CloudService::is_current(&lock_or_recover(&service.state), &self.client)
+        }) {
             return Err(Error::Session("当前账号或空间已经切换".into()));
         }
         Ok(&self.client)
     }
 
+    async fn read<T, F, Fut>(&self, fetch: F) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        match self.service {
+            Some(service) => service.read_on(&self.client, fetch).await,
+            None => self.client.read_with_refresh(fetch).await,
+        }
+    }
+
+    pub async fn children(&self, folder_id: &str) -> Result<Vec<FileObject>> {
+        self.read(|| self.client.list_files(folder_id)).await
+    }
+
+    pub async fn search(&self, keyword: &str) -> Result<Vec<FileObject>> {
+        self.read(|| self.client.search_files(keyword)).await
+    }
+
+    pub async fn download_url(&self, id: &str) -> Result<String> {
+        self.read(|| self.client.get_download_url(id)).await
+    }
+
+    pub async fn capacity(&self) -> Result<CapacityView> {
+        let family = self.client.is_family();
+        let cap = self.read(|| self.client.get_capacity()).await?;
+        let (space, info) = if family {
+            (Space::Family, cap.family_capacity_info)
+        } else {
+            (Space::Personal, cap.cloud_capacity_info)
+        };
+        Ok(CapacityView {
+            total: info.total_size,
+            used: info.used_size,
+            free: info.free_size,
+            space,
+        })
+    }
+
+    /// 写请求不进入 read 的重试路径。
+    pub async fn change(&self, file: &FileObject, change: &FileChange) -> Result<()> {
+        let client = self.current()?;
+        match change {
+            FileChange::MoveTo(dst) => client.move_to(file, dst).await,
+            FileChange::CopyTo(dst) => client.copy_to(file, dst).await,
+            FileChange::Delete => client.delete(file).await,
+        }
+    }
+
+    /// 每次发送之前复核所有权。None 表示视图已失效，已发出的操作不能撤回。
+    pub async fn change_batch<'a>(
+        &self,
+        files: &'a [FileObject],
+        change: &FileChange,
+        current: impl Fn() -> bool,
+    ) -> Option<Vec<(&'a FileObject, Error)>> {
+        apply_changes(files, current, |file| self.change(file, change)).await
+    }
+
     async fn list_raw(&self, folder_id: &str) -> Result<Vec<FileObject>> {
-        let mut items = self
-            .service
-            .read_on(&self.client, || self.client.list_files(folder_id))
-            .await?;
+        let mut items = self.children(folder_id).await?;
         sort_items(&mut items);
         Ok(items)
     }
@@ -66,7 +140,7 @@ impl FileSession<'_> {
 impl CloudService {
     fn files(&self) -> Result<FileSession<'_>> {
         Ok(FileSession {
-            service: self,
+            service: Some(self),
             client: self.require_client()?,
         })
     }
@@ -168,28 +242,30 @@ impl CloudService {
                 path.display()
             )));
         }
-        let client = files.current()?;
-        client.delete(&obj).await?;
+        files.change(&obj, &FileChange::Delete).await?;
         Ok(obj)
     }
 
     /// 移动到目标目录
     pub async fn move_to(&self, src: &CloudPath, dst_dir: &CloudPath) -> Result<FileObject> {
-        let files = self.files()?;
-        let obj = files.resolve_object(src).await?;
-        let dst_id = files.resolve_dir(dst_dir).await?;
-        let client = files.current()?;
-        client.move_to(&obj, &dst_id).await?;
-        Ok(obj)
+        self.relocate(src, dst_dir, FileChange::MoveTo).await
     }
 
     /// 复制到目标目录
     pub async fn copy_to(&self, src: &CloudPath, dst_dir: &CloudPath) -> Result<FileObject> {
+        self.relocate(src, dst_dir, FileChange::CopyTo).await
+    }
+
+    async fn relocate(
+        &self,
+        src: &CloudPath,
+        dst_dir: &CloudPath,
+        change: fn(String) -> FileChange,
+    ) -> Result<FileObject> {
         let files = self.files()?;
         let obj = files.resolve_object(src).await?;
         let dst_id = files.resolve_dir(dst_dir).await?;
-        let client = files.current()?;
-        client.copy_to(&obj, &dst_id).await?;
+        files.change(&obj, &change(dst_id)).await?;
         Ok(obj)
     }
 
@@ -203,38 +279,17 @@ impl CloudService {
                 path.display()
             )));
         }
-        self.read_on(&files.client, || files.client.get_download_url(&obj.id))
-            .await
+        files.download_url(&obj.id).await
     }
 
     /// 容量（按当前空间取值）
     pub async fn capacity(&self) -> Result<CapacityView> {
-        let client = self.require_client()?;
-        let space = if client.is_family() {
-            Space::Family
-        } else {
-            Space::Personal
-        };
-        let cap = self.read_on(&client, || client.get_capacity()).await?;
-        let info = if space == Space::Family {
-            cap.family_capacity_info
-        } else {
-            cap.cloud_capacity_info
-        };
-        Ok(CapacityView {
-            total: info.total_size,
-            used: info.used_size,
-            free: info.free_size,
-            space,
-        })
+        self.files()?.capacity().await
     }
 
     /// 搜索（服务端搜索，返回文件名匹配项）
     pub async fn search(&self, keyword: &str) -> Result<Vec<FileObject>> {
-        let client = self.require_client()?;
-        let mut items = self
-            .read_on(&client, || client.search_files(keyword))
-            .await?;
+        let mut items = self.files()?.search(keyword).await?;
         sort_items(&mut items);
         Ok(items)
     }
@@ -253,6 +308,26 @@ impl CloudService {
     }
 }
 
+async fn apply_changes<'a, F>(
+    files: &'a [FileObject],
+    current: impl Fn() -> bool,
+    mut send: impl FnMut(&'a FileObject) -> F,
+) -> Option<Vec<(&'a FileObject, Error)>>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    let mut failed = Vec::new();
+    for file in files {
+        if !current() {
+            return None;
+        }
+        if let Err(error) = send(file).await {
+            failed.push((file, error));
+        }
+    }
+    Some(failed)
+}
+
 /// 目录优先，同类按名称忽略大小写排序。
 pub fn sort_items(items: &mut [FileObject]) {
     items.sort_by(|a, b| {
@@ -262,4 +337,58 @@ pub fn sort_items(items: &mut [FileObject]) {
             an.cmp(&bn).then_with(|| a.name.cmp(&b.name))
         })
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn batch_writes_continue_in_order_without_replaying_failed_requests() {
+        let targets = ["a", "b", "c", "d"].map(|id| FileObject {
+            id: id.into(),
+            name: format!("{id}.txt"),
+            ..Default::default()
+        });
+        let mut attempts = Vec::new();
+        let failed = apply_changes(
+            &targets,
+            || true,
+            |file| {
+                attempts.push(file.id.clone());
+                std::future::ready(if file.id == "a" || file.id == "c" {
+                    Err(Error::Api("offline".into()))
+                } else {
+                    Ok(())
+                })
+            },
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(file, error)| format!("{}: {error}", file.name))
+        .collect::<Vec<_>>();
+        assert_eq!(attempts, ["a", "b", "c", "d"]);
+        assert_eq!(
+            failed,
+            ["a.txt: api error: offline", "c.txt: api error: offline"]
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_view_stops_the_rest_of_a_batch() {
+        let sent = std::cell::Cell::new(0);
+        let targets = [FileObject::default(), FileObject::default()];
+        let result = apply_changes(
+            &targets,
+            || sent.get() == 0,
+            |_| {
+                sent.set(sent.get() + 1);
+                std::future::ready(Ok(()))
+            },
+        )
+        .await;
+        assert!(result.is_none());
+        assert_eq!(sent.get(), 1);
+    }
 }

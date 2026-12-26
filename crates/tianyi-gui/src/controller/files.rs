@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tianyi_core::file::{self, FileKind};
 use tianyi_core::models::FileObject;
+use tianyi_core::service::{FileChange as BatchChange, FileSession};
 use tianyi_core::task::Task;
 use tianyi_core::Space;
 
@@ -375,10 +376,7 @@ impl Controller {
         );
 
         self.directory.spawn(gen, &self.backend, async move {
-            match client
-                .read_with_refresh(|| client.list_files(&folder_id))
-                .await
-            {
+            match FileSession::pinned(&client).children(&folder_id).await {
                 Ok(mut files) => {
                     if this.directory.current() != gen {
                         return; // 已被更新的请求取代
@@ -459,23 +457,13 @@ impl Controller {
         let Some(client) = self.client() else { return };
         let this = Arc::clone(self);
         self.backend.spawn(async move {
-            let Ok(cap) = client.read_with_refresh(|| client.get_capacity()).await else {
+            let Ok(cap) = FileSession::pinned(&client).capacity().await else {
                 return;
             };
             if !this.current_client(&client) {
                 return;
             }
-            let (total, used) = if client.is_family() {
-                (
-                    cap.family_capacity_info.total_size,
-                    cap.family_capacity_info.used_size,
-                )
-            } else {
-                (
-                    cap.cloud_capacity_info.total_size,
-                    cap.cloud_capacity_info.used_size,
-                )
-            };
+            let (total, used) = (cap.total, cap.used);
             let total_s = file::format_size(total.max(0) as u64);
             let used_s = file::format_size(used.max(0) as u64);
             let ratio = if total > 0 {
@@ -803,6 +791,9 @@ impl Controller {
         let name = t("state.default_folder_name");
         let this = Arc::clone(self);
         self.backend.spawn(async move {
+            if !this.current_client(&client) {
+                return;
+            }
             let result = client.create_folder(&folder_id, name).await;
             this.finish_file_change(client, move |c, _| match result {
                 Ok(_) => {
@@ -847,6 +838,9 @@ impl Controller {
         let Some(client) = self.client() else { return };
         let this = Arc::clone(self);
         self.backend.spawn(async move {
+            if !this.current_client(&client) {
+                return;
+            }
             let result = client.rename(&file, &new_name).await;
             this.finish_file_change(client, move |c, ui| {
                 if ui.get_renaming_id().as_str() == file.id {
@@ -957,10 +951,24 @@ impl Controller {
         if matches!(change, BatchChange::Delete) {
             self.set_status(tf("status.deleting", &[("count", &count)]));
         }
-        let (done, partial) = change.messages();
+        let (done, partial) = match &change {
+            BatchChange::CopyTo(_) => ("toast.copied_items", "error.copy_partial_failed"),
+            BatchChange::MoveTo(_) => ("toast.moved_items", "error.move_partial_failed"),
+            BatchChange::Delete => ("toast.deleted", "error.delete_partial_failed"),
+        };
         let this = Arc::clone(self);
         self.backend.spawn(async move {
-            let failed = apply_changes(&targets, |file| change.apply(&client, file)).await;
+            let view = FileSession::pinned(&client);
+            let Some(failed) = view
+                .change_batch(&targets, &change, || this.current_client(&client))
+                .await
+            else {
+                return;
+            };
+            let failed: Vec<_> = failed
+                .into_iter()
+                .map(|(file, error)| format!("{}: {error}", file.name))
+                .collect();
             this.finish_file_change(client, move |c, _| {
                 if failed.is_empty() {
                     c.notice("success", tf(done, &[("count", &count)]));
@@ -997,10 +1005,12 @@ impl Controller {
         self.backend.spawn(async move {
             let mut links = Vec::new();
             let mut failure = None;
+            let view = FileSession::pinned(&client);
             for f in targets {
-                let result = client
-                    .read_with_refresh(|| client.get_download_url(&f.id))
-                    .await;
+                if !this.current_client(&client) {
+                    return;
+                }
+                let result = view.download_url(&f.id).await;
                 if !this.current_client(&client) {
                     return;
                 }
@@ -1129,10 +1139,7 @@ impl Controller {
             if this.search.current() != gen {
                 return;
             }
-            match client
-                .read_with_refresh(|| client.search_files(&keyword))
-                .await
-            {
+            match FileSession::pinned(&client).search(&keyword).await {
                 Ok(mut files) => {
                     if this.search.current() != gen {
                         return;
@@ -1213,9 +1220,7 @@ impl Controller {
                     return;
                 }
             }
-            let result = client
-                .read_with_refresh(|| client.get_download_url(&id))
-                .await;
+            let result = FileSession::pinned(&client).download_url(&id).await;
             if !this.current_client(&client) {
                 return;
             }
@@ -1272,47 +1277,6 @@ impl Controller {
         self.set_status(tf("status.opened", &[("name", &name)]));
         true
     }
-}
-
-enum BatchChange {
-    CopyTo(String),
-    MoveTo(String),
-    Delete,
-}
-
-impl BatchChange {
-    async fn apply(&self, client: &TianyiClient, file: &FileObject) -> tianyi_core::Result<()> {
-        match self {
-            Self::CopyTo(dst) => client.copy_to(file, dst).await,
-            Self::MoveTo(dst) => client.move_to(file, dst).await,
-            Self::Delete => client.delete(file).await,
-        }
-    }
-
-    fn messages(&self) -> (&'static str, &'static str) {
-        match self {
-            Self::CopyTo(_) => ("toast.copied_items", "error.copy_partial_failed"),
-            Self::MoveTo(_) => ("toast.moved_items", "error.move_partial_failed"),
-            Self::Delete => ("toast.deleted", "error.delete_partial_failed"),
-        }
-    }
-}
-
-/// 每个目标按选择顺序执行一次。部分失败不影响后续目标，不重放已提交的写请求。
-async fn apply_changes<'a, F>(
-    files: &'a [FileObject],
-    mut send: impl FnMut(&'a FileObject) -> F,
-) -> Vec<String>
-where
-    F: std::future::Future<Output = tianyi_core::Result<()>>,
-{
-    let mut failed = Vec::new();
-    for file in files {
-        if let Err(error) = send(file).await {
-            failed.push(format!("{}: {error}", file.name));
-        }
-    }
-    failed
 }
 
 fn download_tasks(files: Vec<FileObject>, dir: &Path) -> Vec<Task> {
@@ -1820,30 +1784,6 @@ mod space_tests {
     use super::*;
     use crate::ui_tests::{boot, settle};
     use tianyi_core::task::TaskStatus;
-
-    #[tokio::test]
-    async fn batch_writes_continue_in_order_without_replaying_failed_requests() {
-        let targets = ["a", "b", "c", "d"].map(|id| FileObject {
-            id: id.into(),
-            name: format!("{id}.txt"),
-            ..Default::default()
-        });
-        let mut attempts = Vec::new();
-        let failed = apply_changes(&targets, |file| {
-            attempts.push(file.id.clone());
-            std::future::ready(if file.id == "a" || file.id == "c" {
-                Err(tianyi_core::Error::Api("offline".into()))
-            } else {
-                Ok(())
-            })
-        })
-        .await;
-        assert_eq!(attempts, ["a", "b", "c", "d"]);
-        assert_eq!(
-            failed,
-            ["a.txt: api error: offline", "c.txt: api error: offline"]
-        );
-    }
 
     #[test]
     fn two_download_batches_preserve_search_cursor_and_release_hidden_details() {

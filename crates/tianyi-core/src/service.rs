@@ -370,7 +370,7 @@ impl CloudService {
 }
 
 mod files;
-pub use files::sort_items;
+pub use files::{sort_items, FileChange, FileSession};
 
 #[cfg(test)]
 mod tests {

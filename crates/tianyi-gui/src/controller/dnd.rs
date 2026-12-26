@@ -1,6 +1,7 @@
 //! 拖拽：网盘内移动、拖出下载与清理。
 use super::*;
 use std::sync::Arc;
+use tianyi_core::service::{FileChange, FileSession};
 // 拖出下载只在 Windows 上有实现，下面这些符号全部只在 `cfg(windows)` 的
 // 函数体里出现；不带门控时非 Windows 目标会逐个报 unused_imports，
 // 而 CI 的 clippy 作业是 `-D warnings`，会直接红。
@@ -58,7 +59,12 @@ impl Controller {
         let folder_id = folder_id.to_string();
         let this = Arc::clone(self);
         self.backend.spawn(async move {
-            let result = client.move_to(&file, &folder_id).await;
+            if !this.current_client(&client) {
+                return;
+            }
+            let result = FileSession::pinned(&client)
+                .change(&file, &FileChange::MoveTo(folder_id))
+                .await;
             this.finish_file_change(client, move |c, _| match result {
                 Ok(()) => {
                     c.notice("success", tf("toast.moved", &[("name", &src.name)]));
