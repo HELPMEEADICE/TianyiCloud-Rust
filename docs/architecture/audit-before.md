@@ -4,7 +4,7 @@
 
 从 `main` 的 `c7d5a4aea27a42bbe925c0484072694d0c096b15` 建立本地分支 `refactor/architecture-decoupling`。开始时 git status 干净，无暂存、未暂存或未跟踪文件。检查最近十次提交，重点保护 Windows 控制台、挂载卸载与交错关闭，以及既有界面基线。仓库无 AGENTS.md。核对 README、CONTRIBUTING、工作区与成员清单、工具链、CI 与发布流程、CLI、挂载及历史 UI 和优化报告，以下判断以代码为准。
 
-[依赖图](dependencies-before.md) 与 [实施计划](refactoring-plan.md) 配套阅读。基于项目目录的 `python tools/architecture-metrics.py` 统计五个成员 src 和 tests 下 Rust 文件，含空行和注释，不含 build.rs、examples、Slint、生成物。测试行包括 tests 目录、ui_tests.rs 和语法树中直接标记 cfg(test)/test/tokio::test 的项，其他行归生产。模块为生产 mod 声明，函数按 function_item（含方法与内嵌函数），分支代理值为函数内 if、match 臂、for、while、loop 数量，未计算精确圈复杂度。重复窗口为每文件生产行去首尾空白并排除空行及 // 注释后连续 10 行完全相同的多余出现次数，窗口可重叠。Python 3.14，tree-sitter 0.27.0，tree-sitter-rust 0.24.2，仅分析时使用。
+[依赖图](dependencies-before.md) 与 [实施计划](refactoring-plan.md) 配套阅读。基于项目目录的 `python tools/architecture-metrics.py` 统计五个成员 src 和 tests 下 Rust 文件，含空行和注释，不含 build.rs、examples、Slint、生成物。测试行包括 tests 目录、tests.rs、以 _tests.rs 结尾的文件 和语法树中直接标记 cfg(test)/test/tokio::test 的项，其他行归生产。模块为生产 mod 声明，函数按 function_item（含方法与内嵌函数），分支代理值为函数内 if、match 臂、for、while、loop 数量，未计算精确圈复杂度。重复窗口为每文件生产行去首尾空白并排除空行及 // 注释后连续 10 行完全相同的多余出现次数，窗口可重叠。Python 3.14，tree-sitter 0.27.0，tree-sitter-rust 0.24.2，仅分析时使用。
 
 | 指标 | 基准值 |
 |---|---:|

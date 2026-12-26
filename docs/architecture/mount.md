@@ -36,7 +36,7 @@ flowchart TD
 
 ### 会话与后端
 
-`prepare` 根据指定账号及空间打开独立的 `CloudService`，保存本次账号、空间和家庭 ID 快照。显式指定但不存在的账号会失败。未指定时使用 core 的已保存账号选择规则。挂载不写空间偏好，认证刷新及条件回写由 core 负责。换账号、换空间要新建挂载。
+`prepare` 根据指定账号及空间打开独立的 `CloudService`，保存本次账号、空间和已知家庭 ID。账号缺少家庭 ID 时，目录和直链读取先通过 OnceCell 协调解析，失败可在后续读取中再试。该结果只保留在本次挂载内。显式指定但不存在的账号会失败。未指定时使用 core 的已保存账号选择规则。挂载不写空间偏好，认证刷新及条件回写由 core 负责。换账号、换空间要新建挂载。
 
 `CloudBackend` 仅要求 `list`、`download_url` 和 `capacity`。`CloudSession` 保留原公开方法，生产调用只对可重放的读取使用 `call`。列表保留云端原始顺序直到 `meta::build_listing`，在此统一按目录优先、名字小写、对象 ID 排序，再分配清洗后的唯一名称。`Entry` 作为操作系统一侧的元数据，隔离云端字段和时间格式。测试可直接以 `Arc<dyn CloudBackend>` 构造 `CloudFs`。
 

@@ -113,37 +113,41 @@ GUI 里有独立的「云盘挂载」页（空间选择 / 盘符选择 / 只读�
 
 ## 项目结构
 
+[架构与数据流](docs/architecture/architecture.md) · [模块边界](docs/architecture/module-boundaries.md) · [验证方法](docs/architecture/testing.md) · [扩展指南](docs/architecture/extension-guide.md) · [重构记录](docs/architecture/refactoring-summary.md)
+
 ```
 crates/
 ├── tianyi-core/               # 纯 Rust 核心库（无 UI、无图形依赖，GUI/CLI 共用）
 │   └── src/
-│       ├── api.rs             # 登录（密码/二维码）、会话刷新
-│       ├── client.rs          # 签名请求、文件列表/操作、批量任务、下载链接
-│       ├── service.rs         # 共享服务：账号选择、会话失效自动刷新、路径→id 解析、云盘操作
+│       ├── api.rs             # 密码、验证码和二维码登录
+│       ├── client.rs、client/  # 请求签名、会话刷新与文件端点
+│       ├── service.rs、service/ # 账号选择、会话生命周期、路径解析和文件操作
 │       ├── cloudpath.rs       # 云端路径解析（. / .. / 中文 / 空格）与本地文件名消毒
 │       ├── job.rs             # 一次上传/下载作业的执行体（GUI 与 CLI 共用）
 │       ├── store.rs           # 配置存储：主目录→临时目录→内存态降级链、读-改-写
 │       ├── flock.rs           # 跨进程排他文件锁（std 原生，零依赖）
 │       ├── crypto.rs          # 签名/AES/RSA/MD5/分片大小计算
-│       ├── transfer.rs        # 上传（秒传/分片）、下载（定长分片 + 协作式检查点）
-│       ├── task.rs            # 任务状态机、TransferControl、跨进程合并式持久化
+│       ├── transfer.rs、transfer/ # 上传来源、协议、目录、分片下载与断点
+│       ├── task.rs、task/      # 任务状态机、协作式控制、任务归属与持久化
 │       ├── torrent.rs         # CAS torrent 生成与解析（bencode）
 │       ├── theme.rs           # 系统深色偏好探测（Windows/macOS/Linux）
 │       ├── models.rs          # API 数据结构
 │       ├── config.rs          # 账号/配置持久化（%APPDATA%/tianyi-cloud-rust）
 │       └── file.rs            # 文件类型识别、容量/时间/进度格式化
+├── tianyi-mount/              # 只读虚拟文件系统，默认启用 Linux FUSE
+│   └── src/                   # CloudFs / 元数据 / Range 读取 / WinFsp / FUSE
 ├── tianyi-gui/                # Slint 桌面 UI（带 slint / winit / rfd / arboard）
 │   ├── examples/              # ui_preview（界面截图）、icon_sheet（图标总览）
 │   ├── ui/                    # 组件树、设计令牌、Fluent 图标、页面
 │   ├── lang/                  # 编译期打包的 .po（tianyi-gui.po）
-│   └── src/                   # controller / backend / dragout / ui_tests / lib.rs（run）
+│   └── src/                   # controller / backend / preview / dragout / ui_tests / lib.rs（run）
 ├── tianyi-cli/                # Headless 命令行（clap + rustyline，无图形依赖）
 │   └── src/
 │       ├── args.rs            # 类型化参数（clap derive）
 │       ├── context.rs         # 配置、会话、输出模式、交互策略
 │       ├── output.rs          # stdout/stderr 分工、JSON 信封
 │       ├── error.rs           # 稳定错误码与退出码
-│       ├── cmd/               # account / files / transfer 三组命令
+│       ├── cmd/               # 账号、文件、任务、挂载等命令
 │       ├── repl.rs            # 交互式 Shell 与 NDJSON 会话
 │       ├── notify.rs          # 验证码落盘、终端二维码
 │       └── interrupt.rs       # Ctrl+C：先暂停再取消
@@ -243,11 +247,11 @@ Windows 上含 GUI 的 Release 使用窗口子系统。双击启动时不会创�
 - **多进程共写任务表是「按任务合并」而不是完全互斥**：GUI 与 CLI 同时改同一份 `tasks.json` 时，
   写入前会抢 `tasks.json.lock` 排他锁、并做「我动过的任务以我为准、我没动过的以磁盘为准」的合并，
   因此不会互相顶掉对方的进度或删除结果；但两个进程改**同一条**任务时仍然是后写者赢。需要严格互斥时请只在一个前端里操作传输。
-- **`cancel_loading` 只丢结果不取消请求**：非搜索态点「取消」会停止渲染并提示「已取消加载」，真实网络请求仍会跑完（本轮不引入请求级取消）。
+- **取消加载**会终止当前目录或搜索任务。已投递到界面的回调还会检查账号、空间与请求代际。取消界面请求无法撤销已经发送的云端写操作。
 - **配置降级未实跑**：配置目录不可写时退到 `%TEMP%\tianyi-cloud-fallback`，日志随之同源；但 Windows 上 `dirs::config_dir()` 走 `SHGetKnownFolderPath`、不读 `APPDATA` 环境变量，无法强制触发该分支，目前只有单测 + 代码链覆盖。
 - **Mica / Acrylic**：未引入 Windows App SDK，窗口背景为纯色（Mica 需平台 API 且跨平台不可用），保留系统原生标题栏以保证拖动/贴边/双击最大化/DPI 缩放在所有场景可靠。
 - **拖出下载**仅 Windows 实现；Linux/macOS 上会在状态栏提示不支持。
-- 极端情况下（进程被强制结束）`.part` 文件可能残留，下次下载同文件时会从合法前缀继续。
+- 下载断点位于目标目录的 `.tianyi-<摘要>.part`。保留旧前缀的兼容读取，校验不匹配时不覆盖旧文件。恢复已绑定任务需使用原账号和云空间。旧任务无法自动识别原账号，请在手动恢复前确认。详见[传输兼容说明](docs/architecture/transfer.md)。
 
 ## 免责声明
 
