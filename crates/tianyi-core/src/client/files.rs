@@ -1,5 +1,5 @@
 //! 文件、批量任务、空间和容量端点。
-use super::{consts, TianyiClient};
+use super::TianyiClient;
 use crate::models::*;
 use crate::{Error, Result};
 use std::collections::HashMap;
@@ -38,9 +38,9 @@ impl TianyiClient {
             }
 
             let url = if is_family {
-                format!("{}/family/file/listFiles.action", consts::API_URL)
+                format!("{}/family/file/listFiles.action", self.api_url())
             } else {
-                format!("{}/listFiles.action", consts::API_URL)
+                format!("{}/listFiles.action", self.api_url())
             };
 
             let text = match self.signed_get_json(&url, params, is_family).await {
@@ -107,9 +107,9 @@ impl TianyiClient {
         }
 
         let url = if is_family {
-            format!("{}/family/file/getFileDownloadUrl.action", consts::API_URL)
+            format!("{}/family/file/getFileDownloadUrl.action", self.api_url())
         } else {
-            format!("{}/getFileDownloadUrl.action", consts::API_URL)
+            format!("{}/getFileDownloadUrl.action", self.api_url())
         };
 
         let text = self.signed_get_json(&url, params, is_family).await?;
@@ -135,16 +135,13 @@ impl TianyiClient {
         } else {
             params.insert("parentFolderId".to_string(), parent_id.to_string());
         }
-        #[cfg(test)]
-        let base = &self.api_base;
-        #[cfg(not(test))]
-        let base = consts::API_URL;
+        let base = self.api_url();
         let url = if is_family {
             format!("{base}/family/file/createFolder.action")
         } else {
             format!("{base}/createFolder.action")
         };
-        let text = self.signed_get_json(&url, params, is_family).await?;
+        let text = self.signed_get_json_once(&url, &params, is_family).await?;
         let resp: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| Error::Api(format!("parse folder: {e}")))?;
         // 与目录列表共用 ID 解析规则，避免数字 ID 被当成空的下级 parentFolderId。
@@ -182,7 +179,7 @@ impl TianyiClient {
             form.push(("familyId", self.account().family_id.clone()));
         }
 
-        let url = format!("{}/batch/createBatchTask.action", consts::API_URL);
+        let url = format!("{}/batch/createBatchTask.action", self.api_url());
         let text = self.signed_post_form(&url, &form, is_family).await?;
         let resp: CreateBatchTaskResp =
             serde_json::from_str(&text).map_err(|e| Error::Api(format!("parse task: {e}")))?;
@@ -196,7 +193,7 @@ impl TianyiClient {
             ("type", task_type.to_string()),
             ("taskId", task_id.to_string()),
         ];
-        let url = format!("{}/batch/checkBatchTask.action", consts::API_URL);
+        let url = format!("{}/batch/checkBatchTask.action", self.api_url());
         let text = self.signed_post_form(&url, &form, is_family).await?;
         let resp: BatchTaskStateResp = serde_json::from_str(&text)
             .map_err(|e| Error::Api(format!("parse task state: {e}")))?;
@@ -253,11 +250,11 @@ impl TianyiClient {
         params.insert(name_key.to_string(), new_name.to_string());
 
         let url = if is_family {
-            format!("{}/family/file/{}", consts::API_URL, endpoint)
+            format!("{}/family/file/{}", self.api_url(), endpoint)
         } else {
-            format!("{}/{}", consts::API_URL, endpoint)
+            format!("{}/{}", self.api_url(), endpoint)
         };
-        self.signed_get_json(&url, params, is_family).await?;
+        self.signed_get_json_once(&url, &params, is_family).await?;
         Ok(())
     }
 
@@ -283,7 +280,7 @@ impl TianyiClient {
 
     /// 获取容量信息
     pub async fn get_capacity(&self) -> Result<CapacityResp> {
-        let url = format!("{}/portal/getUserSizeInfo.action", consts::API_URL);
+        let url = format!("{}/portal/getUserSizeInfo.action", self.api_url());
         let text = self.signed_get_json(&url, HashMap::new(), false).await?;
         let resp: CapacityResp =
             serde_json::from_str(&text).map_err(|e| Error::Api(format!("parse capacity: {e}")))?;
@@ -292,7 +289,7 @@ impl TianyiClient {
 
     /// 获取家庭云列表
     pub async fn get_family_list(&self) -> Result<Vec<FamilyInfo>> {
-        let url = format!("{}/family/manage/getFamilyList.action", consts::API_URL);
+        let url = format!("{}/family/manage/getFamilyList.action", self.api_url());
         let text = self.signed_get_json(&url, HashMap::new(), true).await?;
         let resp: FamilyListResp = serde_json::from_str(&text)
             .map_err(|e| Error::Api(format!("parse family list: {e}")))?;
@@ -343,9 +340,9 @@ impl TianyiClient {
                 params.insert("familyId".to_string(), self.account().family_id.clone());
             }
             let url = if is_family {
-                format!("{}/family/file/searchFiles.action", consts::API_URL)
+                format!("{}/family/file/searchFiles.action", self.api_url())
             } else {
-                format!("{}/searchFiles.action", consts::API_URL)
+                format!("{}/searchFiles.action", self.api_url())
             };
             let text = self.signed_get_json(&url, params, is_family).await?;
             let resp: SearchResp = serde_json::from_str(&text)
@@ -389,7 +386,7 @@ impl TianyiClient {
 
     /// 获取当前用户信息（用于登录态检查）
     pub async fn get_user_info(&self) -> Result<String> {
-        let url = format!("{}/getUserInfo.action", consts::API_URL);
+        let url = format!("{}/getUserInfo.action", self.api_url());
         let text = self.signed_get_json(&url, HashMap::new(), false).await?;
         Ok(text)
     }

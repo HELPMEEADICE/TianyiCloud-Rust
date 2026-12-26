@@ -396,3 +396,88 @@ async fn invalid_refresh_body_does_not_replace_the_existing_session_or_replay() 
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(before, client.token());
 }
+
+#[tokio::test]
+async fn mutating_gets_do_not_repeat_on_gateway_failure() {
+    for folder in [false, true] {
+        let (base, hits) = spawn_mock_server(503, 1, r#"{"id":"unexpected"}"#).await;
+        let mut client = test_client();
+        client.api_base = base;
+        let result = if folder {
+            client.create_folder("7", "folder").await.map(|_| ())
+        } else {
+            client
+                .rename(
+                    &crate::FileObject {
+                        id: "8".into(),
+                        ..Default::default()
+                    },
+                    "next",
+                )
+                .await
+        };
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(result.unwrap_err().http_status(), Some(503));
+    }
+}
+
+#[tokio::test]
+async fn file_endpoints_preserve_family_parameters_and_batch_forms() {
+    const CREATED: &str = r#"{"taskId":"t"}"#;
+    const FINISHED: &str = r#"{"failedCount":0,"process":100,"skipCount":0,"subTaskCount":1,"successedCount":1,"taskId":"t","taskStatus":4}"#;
+    let (base, server) = scripted_server(vec![
+        r#"{"id":42}"#,
+        "{}",
+        CREATED,
+        FINISHED,
+        CREATED,
+        FINISHED,
+        CREATED,
+        FINISHED,
+    ])
+    .await;
+    let mut client = test_client().for_space(Space::Family);
+    client.set_account(|a| a.family_id = "10".into());
+    client.api_base = base;
+    let obj = crate::FileObject {
+        id: "42".into(),
+        name: "example".into(),
+        is_dir: true,
+        ..Default::default()
+    };
+    client.create_folder("100", "folder").await.unwrap();
+    client.rename(&obj, "new").await.unwrap();
+    client.move_to(&obj, "101").await.unwrap();
+    client.copy_to(&obj, "102").await.unwrap();
+    client.delete(&obj).await.unwrap();
+    let requests = server.await.unwrap();
+    assert!(requests[0].starts_with("GET /family/file/createFolder.action?"));
+    assert!(requests[0].contains("parentId=100"));
+    assert!(requests[1].starts_with("GET /family/file/renameFolder.action?"));
+    assert!(requests[1].contains("destFolderName=new"));
+    for (i, op) in [(2, "MOVE"), (4, "COPY"), (6, "DELETE")] {
+        let req = &requests[i];
+        assert!(req.starts_with("POST /batch/createBatchTask.action?"));
+        assert!(req.contains("familyId=10"));
+        assert!(req.contains(&format!("type={op}")));
+        assert!(req.contains("taskInfos="));
+        assert!(requests[i + 1].starts_with("POST /batch/checkBatchTask.action?"));
+        assert!(requests[i + 1].contains("taskId=t"));
+    }
+    assert!(requests[2].contains("targetFolderId=101"));
+    assert!(requests[4].contains("targetFolderId=102"));
+    assert!(!requests[6].contains("targetFolderId="));
+}
+
+#[tokio::test]
+async fn invalid_session_in_a_filename_is_not_an_auth_error() {
+    let body = r#"{"fileListAO":{"count":1,"fileList":[{"id":12,"name":"InvalidSessionKey","size":5,"md5":"","lastOpTime":"","createDate":""}],"folderList":[]}}"#;
+    let (base, hits) = spawn_mock_server(200, 0, body).await;
+    let mut client = test_client();
+    client.api_base = base;
+    let entries = client.list_files("9").await.unwrap();
+    assert_eq!(entries[0].name, "InvalidSessionKey");
+    assert_eq!(entries[0].id, "12");
+    assert_eq!(entries[0].parent_id, "9");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}

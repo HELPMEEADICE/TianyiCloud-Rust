@@ -4,15 +4,14 @@ use crate::{crypto, retry, Error, RespErr, Result};
 use reqwest::header::{HeaderMap, HeaderValue};
 use std::collections::HashMap;
 
-impl TianyiClient {
-    /// 对参数进行 AES 加密
-    fn encrypt_params(&self, params: &HashMap<String, String>, is_family: bool) -> Result<String> {
-        let tok = self.token();
-        let secret = if is_family {
-            tok.family_session_secret.clone()
-        } else {
-            tok.session_secret.clone()
-        };
+// 一次请求只读取一次凭据，防止并发刷新使参数加密和签名使用不同的会话。
+struct SigningKeys {
+    key: String,
+    secret: String,
+}
+
+impl SigningKeys {
+    fn encrypt(&self, params: &HashMap<String, String>) -> Result<String> {
         if params.is_empty() {
             return Ok(String::new());
         }
@@ -27,63 +26,94 @@ impl TianyiClient {
             buf.push('=');
             buf.push_str(&params[*k]);
         }
-        crypto::aes_ecb_encrypt(&buf, &secret[..16.min(secret.len())])
+        let secret = self
+            .secret
+            .get(..16)
+            .ok_or_else(|| Error::Crypto("会话密钥长度或编码无效".into()))?;
+        crypto::aes_ecb_encrypt(&buf, secret)
     }
 
-    /// 生成签名头
-    fn signature_header(
-        &self,
-        url: &str,
-        method: &str,
-        params_enc: &str,
-        is_family: bool,
-    ) -> HeaderMap {
-        let (session_key, session_secret) = if is_family {
-            self.session_keys_family()
-        } else {
-            self.session_keys_personal()
-        };
+    fn headers(&self, url: &str, method: &str, params_enc: &str) -> Result<HeaderMap> {
         let date = crypto::http_date();
         let mut headers = HeaderMap::new();
-        if let Ok(v) = HeaderValue::from_str(&date) {
-            headers.insert("Date", v);
-        }
-        if let Ok(v) = HeaderValue::from_str(&session_key) {
-            let mut v = v;
-            v.set_sensitive(true);
-            headers.insert("SessionKey", v);
-        }
-        let xid = uuid::Uuid::new_v4().to_string();
-        if let Ok(v) = HeaderValue::from_str(&xid) {
-            headers.insert("X-Request-ID", v);
-        }
-        let sig = crypto::signature(
-            &session_secret,
-            &session_key,
-            method,
-            url,
-            &date,
-            params_enc,
-        );
-        if let Ok(v) = HeaderValue::from_str(&sig) {
-            let mut v = v;
-            v.set_sensitive(true);
-            headers.insert("Signature", v);
-        }
-        headers
+        let mut insert = |name: &'static str, text: &str, sensitive| -> Result<()> {
+            let mut value = HeaderValue::from_str(text)
+                .map_err(|_| Error::Api(format!("请求头 {name} 格式无效")))?;
+            value.set_sensitive(sensitive);
+            headers.insert(name, value);
+            Ok(())
+        };
+        insert("Date", &date, false)?;
+        insert("SessionKey", &self.key, true)?;
+        insert("X-Request-ID", &uuid::Uuid::new_v4().to_string(), false)?;
+        let sig = crypto::signature(&self.secret, &self.key, method, url, &date, params_enc);
+        insert("Signature", &sig, true)?;
+        Ok(headers)
     }
+}
 
-    fn session_keys_personal(&self) -> (String, String) {
-        let tok = self.token();
-        (tok.session_key.clone(), tok.session_secret.clone())
+async fn json_response(request: reqwest::RequestBuilder) -> Result<String> {
+    let response = request.send().await?;
+    let status = response.status();
+    let bytes = response.bytes().await?;
+    let text = String::from_utf8_lossy(&bytes);
+    // 只匹配错误字段。正常目录、文件名或下载地址包含相同文字时不能误判会话失效。
+    let parsed = serde_json::from_str::<RespErr>(&text);
+    let invalid = |s: &str| {
+        s.contains("userSessionBO is null")
+            || s.contains("InvalidSessionKey")
+            || s.contains("invalid_session_key")
+    };
+    if parsed.as_ref().map_or_else(
+        |_| invalid(&text),
+        |err| {
+            [
+                &err.msg,
+                &err.res_message,
+                &err.message,
+                &err.error_msg,
+                &err.code,
+                &err.error_code,
+            ]
+            .iter()
+            .any(|value| invalid(value))
+        },
+    ) {
+        return Err(Error::Session("session invalid".into()));
     }
+    if !status.is_success() {
+        return Err(Error::status(status));
+    }
+    if let Ok(error) = parsed {
+        if error.has_error() {
+            return Err(Error::from_resp(&error));
+        }
+    }
+    Ok(text.into_owned())
+}
 
-    fn session_keys_family(&self) -> (String, String) {
-        let tok = self.token();
-        (
-            tok.family_session_key.clone(),
-            tok.family_session_secret.clone(),
-        )
+async fn raw_response(request: reqwest::RequestBuilder) -> Result<bytes::Bytes> {
+    let response = request.send().await?;
+    if !response.status().is_success() {
+        return Err(Error::status(response.status()));
+    }
+    Ok(response.bytes().await?)
+}
+
+impl TianyiClient {
+    fn signing_keys(&self, family: bool) -> SigningKeys {
+        let token = self.token();
+        if family {
+            SigningKeys {
+                key: token.family_session_key,
+                secret: token.family_session_secret,
+            }
+        } else {
+            SigningKeys {
+                key: token.session_key,
+                secret: token.session_secret,
+            }
+        }
     }
 
     /// 发起带签名的请求，返回 JSON 文本（自动处理会话失效）
@@ -98,128 +128,64 @@ impl TianyiClient {
         is_family: bool,
     ) -> Result<String> {
         retry::with_retry(&retry::RetryPolicy::default(), || {
-            self.signed_get_json_once(url, params.clone(), is_family)
+            self.signed_get_json_once(url, &params, is_family)
         })
         .await
     }
 
-    /// 单次带签名 GET（无重试，供 [`TianyiClient::signed_get_json`] 调用）
-    ///
-    /// 参数以明文 query 形式发送，签名不含 params（与 OpenList 的文件操作一致）
-    async fn signed_get_json_once(
+    /// GET 也可能执行写操作。创建、改名只能使用单次发送入口。
+    pub(super) async fn signed_get_json_once(
         &self,
         url: &str,
-        params: HashMap<String, String>,
+        params: &HashMap<String, String>,
         is_family: bool,
     ) -> Result<String> {
-        let mut query: Vec<(String, String)> = crypto::client_suffix();
-        query.extend(params.iter().map(|(k, v)| (k.clone(), v.clone())));
-        let headers = self.signature_header(url, "GET", "", is_family);
-        let resp = self
-            .http
-            .get(url)
-            .query(&query)
-            .headers(headers)
-            .send()
-            .await?;
-        let status = resp.status();
-        let body = resp.bytes().await?;
-        let text = String::from_utf8_lossy(&body).to_string();
-
-        if text.contains("userSessionBO is null") || text.contains("InvalidSessionKey") {
-            return Err(Error::Session("session invalid".into()));
-        }
-
-        if !status.is_success() {
-            return Err(Error::status(status));
-        }
-
-        // 业务错误
-        if let Ok(er) = serde_json::from_str::<RespErr>(&text) {
-            if er.has_error() {
-                return Err(Error::from_resp(&er));
-            }
-        }
-        Ok(text)
+        let headers = self.signing_keys(is_family).headers(url, "GET", "")?;
+        json_response(
+            self.http
+                .get(url)
+                .query(&crypto::client_suffix())
+                .query(params)
+                .headers(headers),
+        )
+        .await
     }
 
-    /// 发起带签名的 POST 表单请求（明文表单，签名不含 params）
     pub(super) async fn signed_post_form(
         &self,
         url: &str,
         form: &[(&str, String)],
         is_family: bool,
     ) -> Result<String> {
-        let headers = self.signature_header(url, "POST", "", is_family);
-        let query: Vec<(String, String)> = crypto::client_suffix();
-
-        let resp = self
-            .http
-            .post(url)
-            .query(&query)
-            .headers(headers)
-            .form(&form)
-            .send()
-            .await?;
-        let status = resp.status();
-        let body = resp.bytes().await?;
-        let text = String::from_utf8_lossy(&body).to_string();
-
-        if text.contains("userSessionBO is null") || text.contains("InvalidSessionKey") {
-            return Err(Error::Session("session invalid".into()));
-        }
-
-        if !status.is_success() {
-            return Err(Error::status(status));
-        }
-
-        if let Ok(er) = serde_json::from_str::<RespErr>(&text) {
-            if er.has_error() {
-                return Err(Error::from_resp(&er));
-            }
-        }
-        Ok(text)
+        let headers = self.signing_keys(is_family).headers(url, "POST", "")?;
+        json_response(
+            self.http
+                .post(url)
+                .query(&crypto::client_suffix())
+                .headers(headers)
+                .form(form),
+        )
+        .await
     }
 
-    /// 发起带签名的 GET，params 加密进 `params` 查询参数（供上传接口使用）
     async fn signed_get_json_encrypted(
         &self,
         url: &str,
         params: HashMap<String, String>,
         is_family: bool,
     ) -> Result<String> {
-        let enc_params = self.encrypt_params(&params, is_family)?;
-        let mut query: Vec<(String, String)> = crypto::client_suffix();
-        if !enc_params.is_empty() {
-            query.push(("params".to_string(), enc_params.clone()));
-        }
-        let headers = self.signature_header(url, "GET", &enc_params, is_family);
-
-        let resp = self
+        let keys = self.signing_keys(is_family);
+        let encoded = keys.encrypt(&params)?;
+        let headers = keys.headers(url, "GET", &encoded)?;
+        let mut request = self
             .http
             .get(url)
-            .query(&query)
-            .headers(headers)
-            .send()
-            .await?;
-        let status = resp.status();
-        let body = resp.bytes().await?;
-        let text = String::from_utf8_lossy(&body).to_string();
-
-        if text.contains("userSessionBO is null") || text.contains("InvalidSessionKey") {
-            return Err(Error::Session("session invalid".into()));
+            .query(&crypto::client_suffix())
+            .headers(headers);
+        if !encoded.is_empty() {
+            request = request.query(&[("params", encoded)]);
         }
-
-        if !status.is_success() {
-            return Err(Error::status(status));
-        }
-
-        if let Ok(er) = serde_json::from_str::<RespErr>(&text) {
-            if er.has_error() {
-                return Err(Error::from_resp(&er));
-            }
-        }
-        Ok(text)
+        json_response(request).await
     }
 
     /// 带签名的 GET（返回原始 JSON 文本）
@@ -257,38 +223,13 @@ impl TianyiClient {
     /// 幂等 GET：失败时按 [`retry::RetryPolicy`] 做指数退避重试（最多 3 次）。
     pub async fn get_raw(&self, url: &str, query: HashMap<String, String>) -> Result<bytes::Bytes> {
         retry::with_retry(&retry::RetryPolicy::default(), || {
-            self.get_raw_once(url, query.clone())
+            raw_response(self.http.get(url).query(&query))
         })
         .await
     }
 
-    /// 单次无签名 GET（无重试）
-    async fn get_raw_once(
-        &self,
-        url: &str,
-        query: HashMap<String, String>,
-    ) -> Result<bytes::Bytes> {
-        let mut req = self.http.get(url);
-        if !query.is_empty() {
-            req = req.query(&query);
-        }
-        let resp = req.send().await?;
-        let status = resp.status();
-        let body = resp.bytes().await?;
-        if !status.is_success() {
-            return Err(Error::status(status));
-        }
-        Ok(body)
-    }
-
     /// 无签名 POST 表单
     pub async fn post_raw(&self, url: &str, form: &[(&str, String)]) -> Result<bytes::Bytes> {
-        let resp = self.http.post(url).form(form).send().await?;
-        let status = resp.status();
-        let body = resp.bytes().await?;
-        if !status.is_success() {
-            return Err(Error::status(status));
-        }
-        Ok(body)
+        raw_response(self.http.post(url).form(form)).await
     }
 }
