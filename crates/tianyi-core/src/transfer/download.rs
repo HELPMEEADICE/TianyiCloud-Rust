@@ -147,8 +147,8 @@ enum RoundEnd {
 /// 下载文件（支持暂停 / 恢复 / 取消 / 断点续传）
 ///
 /// 暂停语义：入口处若已经是暂停态，立即返回 [`DownloadOutcome::Paused`]
-/// （不创建任何文件、不联网）；传输过程中暂停则在分片边界挂起，
-/// future 与文件句柄都保活，恢复后从同一个偏移继续写。
+/// （不创建任何文件、不联网）。活跃实例在分片边界挂起，保留文件句柄，
+/// 前台暂停或退出应用则返回暂停结果并保留已落盘前缀。
 ///
 /// `.part` 文件名由 `part_path_of` 决定，任何时刻它的内容都是目标文件的
 /// 合法前缀（见 `DownloadRound` 的前缀不变量），因此它的长度可以直接
@@ -228,6 +228,7 @@ pub(super) async fn download_impl(
                 .await
                 {
                     Ok(url) => url,
+                    Err(Error::Paused) => return Ok(DownloadOutcome::Paused),
                     Err(Error::Canceled) => return Ok(DownloadOutcome::Canceled),
                     Err(e) => return Err(e),
                 };

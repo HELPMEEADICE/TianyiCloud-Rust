@@ -644,6 +644,59 @@ async fn test_download_completes_and_reports_monotonic_progress() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn foreground_pause_keeps_prefix_and_returns_without_resume() {
+    let data = b"abcdef";
+    let (url, server) = spawn_range_server(data.to_vec(), false).await;
+    let dir = tmp_dir("foreground-pause");
+    let dest = dir.join("sample");
+    let opts = DownloadOptions {
+        chunk_size: 3,
+        ..Default::default()
+    };
+    let control = TransferControl::for_foreground();
+    let pauser = control.clone();
+    let progress: ProgressCallback = Arc::new(move |n| {
+        if n == 3 {
+            assert!(pauser.pause());
+        }
+    });
+    let client = test_client();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        download_impl(
+            &client,
+            DownloadSource::Direct(&url),
+            6,
+            &dest,
+            &opts,
+            progress,
+            &control,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(outcome, DownloadOutcome::Paused);
+    assert_eq!(std::fs::read(mock_part(&dest, 6)).unwrap(), b"abc");
+    assert!(!dest.exists());
+    let resumed = download_impl(
+        &client,
+        DownloadSource::Direct(&url),
+        6,
+        &dest,
+        &opts,
+        Arc::new(|_| {}),
+        &TransferControl::for_foreground(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed, DownloadOutcome::Completed);
+    assert_eq!(std::fs::read(dest).unwrap(), data);
+    server.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// 暂停：同一个 future 挂起（不失败），`.part` 仍是合法前缀；恢复后继续跑完
 #[tokio::test]
 async fn test_download_pause_parks_then_resumes() {

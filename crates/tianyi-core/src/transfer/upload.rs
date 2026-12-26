@@ -53,7 +53,7 @@ impl Default for UploadOptions {
 pub enum UploadOutcome {
     /// 已完成（服务端已提交）
     Completed(CommitFile),
-    /// 用户暂停（未提交任何内容，`upload_file_id` 会话保留在活着的 future 里）
+    /// 入口暂停、前台暂停或退出应用，未提交远端文件。
     Paused,
     /// 用户取消（未提交，已上传的分片由服务端自行回收）
     Canceled,
@@ -71,9 +71,8 @@ fn into_upload_result(e: Error) -> Result<UploadOutcome> {
 /// 上传入口
 ///
 /// 暂停语义：入口处若已经是暂停态，立即返回 [`UploadOutcome::Paused`]
-/// （不打开文件、不联网、不算 MD5）；传输过程中暂停则在检查点挂起，
-/// 整个 future 保活——`upload_file_id` 会话与已算好的 MD5 都还在，
-/// 恢复后直接从下一个分片继续，不会重新初始化也不会重新计算哈希。
+/// （不打开文件、不联网、不算 MD5）。活跃实例暂停时在检查点挂起，
+/// 保留上传会话与哈希。前台暂停或退出应用时结束实例，再次上传需重新初始化。
 pub async fn upload(
     client: &TianyiClient,
     parent_folder_id: &str,

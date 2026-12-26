@@ -106,24 +106,28 @@ fn transition_allowed(from: TaskStatus, to: TaskStatus) -> bool {
 pub enum ControlState {
     /// 正常传输
     Running,
-    /// 用户暂停：传输在下一个检查点挂起，恢复后从原处继续
+    /// 用户暂停。控制器决定在下一个检查点挂起还是退出并保留进度。
     Paused,
     /// 用户取消：传输在下一个检查点退出（终态）
     Canceled,
 }
 
-/// 协作式传输控制：UI 线程与 tokio 传输任务之间的暂停/恢复/取消开关
-///
-/// 内部用 `tokio::sync::watch` 传递状态。`checkpoint()` 先读当前值，
-/// 发现 `Paused` 才 `changed().await`，因此不会丢失唤醒，也不会忙等；
-/// 该 future 是取消安全的（被 drop 不会消费掉状态）。
-///
-/// `TransferControl` 可自由 `clone()`（全部字段都是轻量的 watch 句柄），
-/// 且同时实现 `Send + Sync`，可以跨线程共享、也可以塞进 `Arc<dyn Fn>` 回调。
+/// 用户暂停可在同一实例内恢复。退出应用时还需唤醒已挂起的检查点，
+/// 结束实例并保留进度。这两种情况在任务列表中均显示为暂停。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Signal {
+    Running,
+    Parked,
+    Suspended,
+    Canceled,
+}
+
+/// 协作式传输控制。所有克隆共享同一条 watch 通道，独立控制器互不影响。
 #[derive(Clone)]
 pub struct TransferControl {
-    tx: tokio::sync::watch::Sender<ControlState>,
-    rx: tokio::sync::watch::Receiver<ControlState>,
+    tx: tokio::sync::watch::Sender<Signal>,
+    rx: tokio::sync::watch::Receiver<Signal>,
+    on_pause: Signal,
 }
 
 impl std::fmt::Debug for TransferControl {
@@ -141,83 +145,95 @@ impl Default for TransferControl {
 }
 
 impl TransferControl {
-    /// 新建控制器，初始状态为 `Running`
+    /// GUI 活跃任务在暂停时挂起，恢复后继续执行同一个 future。
     pub fn new() -> Self {
-        let (tx, rx) = tokio::sync::watch::channel(ControlState::Running);
-        TransferControl { tx, rx }
+        let (tx, rx) = tokio::sync::watch::channel(Signal::Running);
+        Self {
+            tx,
+            rx,
+            on_pause: Signal::Parked,
+        }
     }
 
-    /// 当前状态
+    /// 前台命令没有恢复活跃 future 的入口。暂停时从检查点返回，
+    /// 由下次启动的任务创建新控制器继续传输。
+    pub fn for_foreground() -> Self {
+        Self {
+            on_pause: Signal::Suspended,
+            ..Self::new()
+        }
+    }
+
+    /// 同一任务 ID 的重试也会创建新实例，旧实例的迟到回调不能修改新实例。
+    pub fn same_transfer(&self, other: &Self) -> bool {
+        self.tx.same_channel(&other.tx)
+    }
+
     pub fn state(&self) -> ControlState {
-        *self.rx.borrow()
+        match *self.rx.borrow() {
+            Signal::Running => ControlState::Running,
+            Signal::Parked | Signal::Suspended => ControlState::Paused,
+            Signal::Canceled => ControlState::Canceled,
+        }
     }
 
-    /// 请求暂停；仅当状态由 `Running` 变成 `Paused` 时返回 true
-    ///
-    /// 已经暂停或已取消时是无副作用的空操作（返回 false）——取消是终态，
-    /// 暂停请求不能把它复活。
+    /// 只有运行中可以暂停。
     pub fn pause(&self) -> bool {
-        self.tx.send_if_modified(|s| {
-            if *s == ControlState::Running {
-                *s = ControlState::Paused;
-                true
-            } else {
-                false
-            }
-        })
+        self.transition(Signal::Running, self.on_pause)
     }
 
-    /// 请求恢复；仅当状态由 `Paused` 变成 `Running` 时返回 true
-    ///
-    /// 取消是终态：`cancel()` 之后调用本方法不会复活任务。
+    /// 只恢复挂起的活跃实例。已取消或退出的实例不能复活。
     pub fn resume(&self) -> bool {
+        self.transition(Signal::Parked, Signal::Running)
+    }
+
+    fn transition(&self, from: Signal, to: Signal) -> bool {
         self.tx.send_if_modified(|s| {
-            if *s == ControlState::Paused {
-                *s = ControlState::Running;
-                true
-            } else {
-                false
+            if *s != from {
+                return false;
             }
+            *s = to;
+            true
         })
     }
 
-    /// 取消传输；仅当状态真正变成 `Canceled` 时返回 true（幂等、终态）
+    /// 登出或关闭应用时结束当前实例，包括已经挂起的检查点。保留下载前缀。
+    pub fn suspend(&self) -> bool {
+        self.stop(Signal::Suspended)
+    }
+
+    /// 用户取消当前实例，要求清理本次下载的临时文件。
     pub fn cancel(&self) -> bool {
+        self.stop(Signal::Canceled)
+    }
+
+    fn stop(&self, to: Signal) -> bool {
         self.tx.send_if_modified(|s| {
-            if *s == ControlState::Canceled {
-                false
-            } else {
-                *s = ControlState::Canceled;
-                true
+            if matches!(s, Signal::Suspended | Signal::Canceled) {
+                return false;
             }
+            *s = to;
+            true
         })
     }
 
-    /// 是否已取消
     pub fn is_canceled(&self) -> bool {
         self.state() == ControlState::Canceled
     }
 
-    /// 协作式检查点
-    ///
-    /// - `Running`：立即返回 `Ok(())`，传输继续；
-    /// - `Canceled`：返回 `Err(Error::Canceled)`；
-    /// - `Paused`：挂起当前 future，直到用户 `resume()`（继续）或 `cancel()`（返回
-    ///   `Err(Error::Canceled)`）。挂起期间不消耗 CPU，也不会丢失唤醒。
+    /// 运行中继续。活跃暂停时挂起等待恢复或结束，前台暂停或退出返回
+    /// `Error::Paused`，取消返回 `Error::Canceled`。
     pub async fn checkpoint(&self) -> Result<()> {
-        // 每次检查点各自持有一个 receiver 副本：被 drop 的 future 不会消费掉状态，
-        // 因此该 future 是取消安全的。
+        // 每个检查点独立等待，不消费其他检查点的唤醒。
         let mut rx = self.rx.clone();
         loop {
-            match *rx.borrow() {
-                ControlState::Running => return Ok(()),
-                ControlState::Canceled => return Err(Error::Canceled),
-                // 暂停：等待状态变化后重新判断（不忙等、不丢唤醒）
-                ControlState::Paused => {}
+            match *rx.borrow_and_update() {
+                Signal::Running => return Ok(()),
+                Signal::Canceled => return Err(Error::Canceled),
+                Signal::Suspended => return Err(Error::Paused),
+                Signal::Parked => {}
             }
             if rx.changed().await.is_err() {
-                // 所有发送端都被丢弃：不可能再收到恢复/取消信号，
-                // 按取消处理，避免传输永久挂起。
                 return Err(Error::Canceled);
             }
         }
@@ -1079,6 +1095,39 @@ mod tests {
         assert!(matches!(err, Error::Canceled));
         assert!(err.is_interrupted());
         assert_eq!(err.to_string(), "传输已取消");
+    }
+
+    #[tokio::test]
+    async fn foreground_pause_ends_the_instance_without_canceling() {
+        let control = TransferControl::for_foreground();
+        let copy = control.clone();
+        assert!(copy.same_transfer(&control));
+        assert!(!copy.same_transfer(&TransferControl::for_foreground()));
+        assert!(copy.pause());
+        assert_eq!(control.state(), ControlState::Paused);
+        let result = tokio::time::timeout(Duration::from_secs(1), control.checkpoint()).await;
+        assert!(matches!(result, Ok(Err(Error::Paused))));
+        assert!(!control.resume());
+        assert!(!control.cancel());
+        assert!(!control.is_canceled());
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_parked_checkpoints_and_respects_prior_cancellation() {
+        let control = TransferControl::new();
+        assert!(control.pause());
+        let future = control.checkpoint();
+        tokio::pin!(future);
+        assert!(futures::poll!(&mut future).is_pending());
+        assert!(control.suspend());
+        assert_eq!(control.state(), ControlState::Paused);
+        let result = tokio::time::timeout(Duration::from_secs(1), future).await;
+        assert!(matches!(result, Ok(Err(Error::Paused))));
+        assert!(!control.resume());
+        let canceled = TransferControl::new();
+        assert!(canceled.cancel());
+        assert!(!canceled.suspend());
+        assert!(matches!(canceled.checkpoint().await, Err(Error::Canceled)));
     }
 
     /// 暂停后同一个 checkpoint future 挂起，resume 后完成 Ok
