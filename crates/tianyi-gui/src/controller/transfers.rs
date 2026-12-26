@@ -304,13 +304,7 @@ impl Controller {
 
         // 一次作业的执行体在 tianyi-core::job 里：GUI 与 CLI 共用同一份
         // 「按方向选参数 + 处理暂停/取消/失败」的逻辑，谁也不会悄悄跑偏。
-        let req = job::JobRequest {
-            direction: task.direction,
-            remote_id: task.remote_folder_id.clone(),
-            remote_name: task.file_name.clone(),
-            remote_size: task.file_size,
-            local_path: task.local_path.clone(),
-        };
+        let req = job::JobRequest::from(&task);
         let job_opts = job::options_for(&cfg, rate);
         let outcome = job::run(&client, &req, &job_opts, progress, &control).await;
         let shutting_down = self.shutting_down.load(Ordering::SeqCst);
