@@ -9,6 +9,8 @@
 //!   避免高频跨线程重绘。
 
 mod dnd;
+#[cfg(test)]
+mod event_tests;
 mod files;
 mod mount;
 mod ratelimit;
