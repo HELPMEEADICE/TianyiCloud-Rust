@@ -27,7 +27,8 @@ base64.workspace = true
 clap = { version = "4", features = ["derive", "wrap_help"] }
 # REPL：历史 / 补全 / 行编辑。关闭默认 feature（不需要文件历史、自定义键位与 dirs），
 # 历史由本 crate 自己读写，依赖更少。
-rustyline = { version = "19", default-features = false }
+# 19.0.0 使用 Rust 1.92 尚未稳定的 cfg_select!，升级前先运行 MSRV 门禁。
+rustyline = { version = "18.0.1", default-features = false }
 # 隐藏输入（密码）：Unix 用 termios、Windows 用控制台 API，不引入手写平台代码
 rpassword = "7"
 # 终端二维码：纯文本渲染（半块字符），不依赖任何图形库
