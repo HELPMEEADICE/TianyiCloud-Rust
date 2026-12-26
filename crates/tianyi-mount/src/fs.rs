@@ -624,6 +624,46 @@ mod tests {
         let entry = fs.resolve(&["a.txt".into()]).await.unwrap();
         let out = fs.read(&entry, 8, 4).await.unwrap();
         assert_eq!(out, data[8..12].to_vec());
+
+        #[cfg(all(target_os = "linux", feature = "fuse"))]
+        if std::env::var("TIANYI_FUSE_KERNEL_TEST").as_deref() == Ok("1") {
+            tokio::task::spawn_blocking(move || verify_kernel_mount(fs, &data))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "fuse"))]
+    fn verify_kernel_mount(fs: CloudFs, data: &[u8]) {
+        use crate::mount::{mount, MountOptions};
+        use std::os::unix::fs::FileExt;
+
+        let root = std::env::temp_dir().join(format!("tianyi-fuse-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let options = MountOptions {
+            mount_point: root.to_str().unwrap().to_owned(),
+            ..Default::default()
+        };
+        let handle = mount(Arc::new(fs), options).unwrap();
+        assert_eq!(handle.status().backend, "fuse");
+        let mut children = std::fs::read_dir(root.join("文档")).unwrap();
+        assert_eq!(children.next().unwrap().unwrap().file_name(), "inner.bin");
+        assert!(children.next().is_none());
+        drop(children);
+        let path = root.join("a.txt");
+        let first = std::fs::File::open(&path).unwrap();
+        let second = std::fs::File::open(&path).unwrap();
+        drop(first);
+        let mut buf = [0; 4];
+        second.read_exact_at(&mut buf, 8).unwrap();
+        assert_eq!(buf, data[8..12]);
+        assert_eq!(second.read_at(&mut buf, 16).unwrap(), 0);
+        drop(second);
+        assert!(std::fs::File::options().write(true).open(path).is_err());
+        handle.unmount().unwrap();
+        assert!(!handle.status().mounted);
+        std::fs::remove_dir(root).unwrap();
+        println!("TIANYI_FUSE_KERNEL_OK");
     }
 
     #[tokio::test]
@@ -636,6 +676,38 @@ mod tests {
         fs.read(&entry, 0, 4).await.unwrap();
         fs.read(&entry, 4, 4).await.unwrap();
         assert_eq!(backend.url_calls(), 1, "直链必须复用");
+    }
+
+    async fn denied_link(requests: usize) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for _ in 0..requests {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let denied = b"HTTP/1.0 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+                socket.write_all(denied).await.unwrap();
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_refreshed_link_survives_late_invalidation_of_the_old_generation() {
+        let base = spawn_range_server((0..16).collect(), true).await;
+        let backend = MockBackend::new(&base);
+        let fs = fs_with(backend.clone(), FsOptions::default());
+        let entry = fs.resolve(&["a.txt".into()]).await.unwrap();
+        let old = Arc::new(DirectLink::new(denied_link(1).await, fs.url_ttl));
+        fs.urls.put(&entry.id, old.clone());
+        assert_eq!(fs.read(&entry, 0, 2).await.unwrap(), [0, 1]);
+        fs.urls.invalidate_if_current(&entry.id, &old);
+        assert_eq!(fs.read(&entry, 14, 2).await.unwrap(), [14, 15]);
+        assert_eq!(backend.url_calls(), 1);
+        assert_eq!(fs.stats().errors, 0);
     }
 
     #[tokio::test]

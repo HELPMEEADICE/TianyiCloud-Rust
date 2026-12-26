@@ -783,6 +783,29 @@ mod tests {
     }
 
     #[test]
+    fn closing_one_context_keeps_the_other_open_snapshot_alive() {
+        let context = |size| {
+            let entry = crate::inode::test_entry("same", "a.txt", false, size);
+            Box::into_raw(Box::new(OpenContext { entry })).cast()
+        };
+        let first = context(7);
+        let second = context(19);
+        let mut info = FileInfo::default();
+        let fs = std::ptr::null_mut();
+        // SAFETY: 这两个回调不访问 fs。每个独立 Box 仅移交一次 Close。
+        // 查询期间 second 仍存活，info 是独占且对齐的本地输出。
+        let status = unsafe {
+            cb_close(fs, first);
+            let status = cb_get_file_info(fs, second, &mut info);
+            cb_close(fs, second);
+            status
+        };
+        assert_eq!(status, STATUS_SUCCESS);
+        assert_eq!(info.FileSize, 19);
+        assert_ne!(info.FileAttributes & FILE_ATTRIBUTE_READONLY, 0);
+    }
+
+    #[test]
     fn volume_params_request_a_read_only_unicode_volume() {
         let p = build_volume_params("天翼云盘", "\\TianyiCloud-alice\\Personal");
         assert_ne!(p.Flags & VP_FLAG_READ_ONLY_VOLUME, 0, "必须声明只读卷");

@@ -907,6 +907,17 @@ mod tests {
     use crate::inode::test_entry as entry;
 
     #[test]
+    fn only_missing_cloud_objects_map_to_enoent() {
+        let missing = Error::Cloud(tianyi_core::Error::NotFound("missing".into()));
+        assert_eq!(errno_for(&missing), posix::ENOENT);
+        assert_eq!(errno_for(&Error::NotFound("x".into())), posix::ENOENT);
+        assert_eq!(errno_for(&Error::Network("http 404".into())), posix::EIO);
+        assert_eq!(errno_for(&Error::RangeMismatch("x".into())), posix::EIO);
+        assert_eq!(errno_for(&Error::ReadOnly("x".into())), posix::EROFS);
+        assert_eq!(errno_for(&Error::Timeout(OP_TIMEOUT)), posix::ETIMEDOUT);
+    }
+
+    #[test]
     fn files_are_read_only_and_blocks_follow_512_bytes() {
         let file = entry("f", "f", false, 513);
         let a = attr_of(7, &file, 1000, 1000);

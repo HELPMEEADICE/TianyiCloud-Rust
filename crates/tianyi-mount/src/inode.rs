@@ -287,6 +287,20 @@ mod tests {
     }
 
     #[test]
+    fn lookup_promotes_an_enumerated_inode_without_leaking_a_reference() {
+        let mut t = table();
+        let child = entry("d", "doc", true, 0);
+        let path = vec![child.name.clone()];
+        let ino = t.ensure(child.clone(), path.clone(), ROOT_INO, false);
+        assert_eq!(t.ensure(child.clone(), path.clone(), ROOT_INO, true), ino);
+        assert_eq!(t.ensure(child, path, ROOT_INO, false), ino);
+        assert_eq!(t.record(ino).unwrap().lookups, 1);
+        t.forget(ino, 1);
+        assert!(t.record(ino).is_none());
+        assert!(!t.by_id.contains_key("d"));
+    }
+
+    #[test]
     fn forget_removes_the_entry_once_the_last_reference_is_gone() {
         let mut t = table();
         let ino = t.upsert(
