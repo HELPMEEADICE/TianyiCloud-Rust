@@ -671,7 +671,7 @@ pub fn start(
     options: &MountOptions,
     target: &MountTarget,
 ) -> Result<(Arc<PlatformMount>, &'static str)> {
-    options.validate_policy()?;
+    options.validate_for(&cloud)?;
     let api = sys::api().map_err(Error::WinFspMissing)?;
     let letter = target
         .drive_letter()

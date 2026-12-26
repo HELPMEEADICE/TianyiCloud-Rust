@@ -445,6 +445,28 @@ mod tests {
         CloudFs::new(backend, Space::Personal, "tester", opts).unwrap()
     }
 
+    #[test]
+    fn mount_rejects_options_for_another_account_or_space_before_starting_a_driver() {
+        let fs = fs_with(MockBackend::new(""), FsOptions::default());
+        let mut options = crate::mount::MountOptions {
+            account: Some(" tester ".into()),
+            ..Default::default()
+        };
+        assert!(options.validate_for(&fs).is_ok());
+        options.account = Some("another".into());
+        assert!(matches!(
+            options.validate_for(&fs),
+            Err(Error::InvalidMountPoint(_))
+        ));
+        options.account = None;
+        assert!(options.validate_for(&fs).is_ok());
+        options.space = Space::Family;
+        assert!(matches!(
+            options.validate_for(&fs),
+            Err(Error::InvalidMountPoint(_))
+        ));
+    }
+
     /// 自定义 UNC 不写恢复记录，直接启动适配器也不会扫描用户此前的挂载。
     #[cfg(windows)]
     #[test]

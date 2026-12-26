@@ -155,6 +155,7 @@ pub fn prepare(
     store: tianyi_core::ConfigStore,
     options: &MountOptions,
 ) -> Result<(Arc<crate::session::CloudSession>, Arc<CloudFs>)> {
+    options.validate_policy()?;
     let session = Arc::new(crate::session::CloudSession::open(
         store,
         options.account.as_deref(),
@@ -282,8 +283,20 @@ impl Default for MountOptions {
 }
 
 impl MountOptions {
+    /// prepare 与 mount 可由不同调用点组合，任何平台副作用之前都要复核实际身份。
+    pub(crate) fn validate_for(&self, fs: &CloudFs) -> Result<()> {
+        self.validate_policy()?;
+        let account = self.account.as_deref().map(str::trim).unwrap_or_default();
+        if self.space != fs.space() || (!account.is_empty() && account != fs.username()) {
+            return Err(Error::InvalidMountPoint(
+                "挂载选项与已准备的账号或云空间不一致".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// 在扫描旧挂载、创建目录或启动驱动前拒绝当前实现不支持的模式。
-    pub(crate) fn validate_policy(&self) -> Result<()> {
+    fn validate_policy(&self) -> Result<()> {
         if !self.read_only {
             return Err(Error::InvalidMountPoint(
                 "本实现只支持只读挂载（read_only 必须为 true）".into(),
@@ -431,7 +444,7 @@ impl Drop for MountHandle {
 
 /// 启动挂载（平台分发）
 pub fn mount(fs: Arc<CloudFs>, options: MountOptions) -> Result<MountHandle> {
-    options.validate_policy()?;
+    options.validate_for(&fs)?;
     let target = options.target()?;
     #[cfg(windows)]
     crate::win::netuse::cleanup_stale();

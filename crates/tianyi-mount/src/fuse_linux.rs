@@ -185,7 +185,7 @@ pub fn start(
             )))
         }
     };
-    options.validate_policy()?;
+    options.validate_for(&cloud)?;
     let dir = prepare_mount_dir(&dir)?;
 
     let mount_point = dir.display().to_string();
