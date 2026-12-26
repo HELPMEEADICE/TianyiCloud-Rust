@@ -8,10 +8,12 @@ use crate::fs::CloudFs;
 use crate::paths;
 use crate::stats::StatsSnapshot;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::SystemTime;
 use tianyi_core::Space;
+
+mod worker;
+pub use worker::PlatformMount;
 
 /// Windows 上 `GetDriveTypeW` 的返回值：网络驱动器
 ///
@@ -290,6 +292,21 @@ impl Default for MountOptions {
 }
 
 impl MountOptions {
+    /// 在扫描旧挂载、创建目录或启动驱动前拒绝当前实现不支持的模式。
+    pub(crate) fn validate_policy(&self) -> Result<()> {
+        if !self.read_only {
+            return Err(Error::InvalidMountPoint(
+                "本实现只支持只读挂载（read_only 必须为 true）".into(),
+            ));
+        }
+        if !self.zero_disk_cache {
+            return Err(Error::InvalidMountPoint(
+                "本实现只支持零磁盘文件缓存挂载（zero_disk_cache 必须为 true）".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// 解析后的挂载目标
     pub fn target(&self) -> Result<MountTarget> {
         parse_mount_target(&self.mount_point)
@@ -328,74 +345,6 @@ pub struct MountStatus {
     /// 读路径的内存上界（并发 × 单次长度），用于向用户证明"有界"
     pub memory_budget: u64,
     pub last_error: Option<String>,
-}
-
-/// 平台挂载实现需要提供的最小能力
-pub struct PlatformMount {
-    /// 卸载（必须幂等）
-    unmount: Box<dyn Fn() + Send + Sync>,
-    /// 后台线程句柄（join 之后挂载资源才真正释放）
-    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    stopped: AtomicBool,
-    /// 平台实际发生的挂载点（WinFsp 传 NULL 时由系统分配盘符，这里回读真实值）
-    actual_mount_point: Mutex<String>,
-}
-
-impl PlatformMount {
-    pub fn new(
-        unmount: Box<dyn Fn() + Send + Sync>,
-        thread: std::thread::JoinHandle<()>,
-        actual_mount_point: String,
-    ) -> Self {
-        Self {
-            unmount,
-            thread: Mutex::new(Some(thread)),
-            stopped: AtomicBool::new(false),
-            actual_mount_point: Mutex::new(actual_mount_point),
-        }
-    }
-
-    /// 幂等卸载
-    pub fn stop(&self) -> Result<()> {
-        if self.stopped.swap(true, Ordering::SeqCst) {
-            return Ok(());
-        }
-        (self.unmount)();
-        Ok(())
-    }
-
-    /// 等待后台线程结束
-    ///
-    /// 这里刻意用「监护线程 + 超时」而不是裸 join：卸载路径上一个永远不返回的
-    /// 后台线程会让 GUI 关不掉、CLI 退不出。超时后打印 warn 并放行——
-    /// 进程退出时操作系统会回收挂载（WinFsp/FUSE 都会跟着句柄释放）。
-    pub fn join_timeout(&self, dur: std::time::Duration) -> bool {
-        let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-            return true;
-        };
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("tianyi-mount-join".into())
-            .spawn(move || {
-                let _ = handle.join();
-                let _ = tx.send(());
-            })
-            .ok();
-        match rx.recv_timeout(dur) {
-            Ok(()) => true,
-            Err(_) => {
-                log::warn!("挂载后台线程在 {dur:?} 内没有退出，已放行（进程退出时会回收）");
-                false
-            }
-        }
-    }
-
-    pub fn actual_mount_point(&self) -> String {
-        self.actual_mount_point
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
 }
 
 /// 一次活着的挂载
@@ -444,7 +393,7 @@ impl MountHandle {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         MountStatus {
-            mounted: !self.platform.stopped.load(Ordering::SeqCst),
+            mounted: self.platform.is_active(),
             mount_point: self.mount_point(),
             unc_path: self.options.effective_unc(self.fs.username()),
             label: self.fs.label().to_string(),
@@ -467,14 +416,13 @@ impl MountHandle {
     /// 卸载并等待后台线程退出（最长 [UNMOUNT_TIMEOUT]）
     pub fn unmount(&self) -> Result<()> {
         self.platform.stop()?;
-        self.platform.join_timeout(UNMOUNT_TIMEOUT);
-        Ok(())
+        self.platform.join(UNMOUNT_TIMEOUT)
     }
 
     /// 阻塞等待挂载结束（CLI 前台挂载用）
     pub fn wait(&self) {
         loop {
-            if self.platform.stopped.load(Ordering::SeqCst) {
+            if !self.platform.is_active() {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -484,14 +432,16 @@ impl MountHandle {
 
 impl Drop for MountHandle {
     fn drop(&mut self) {
-        // 句柄被丢弃时绝不留孤儿挂载：尽力卸载 + 有界等待
-        let _ = self.platform.stop();
-        self.platform.join_timeout(UNMOUNT_TIMEOUT);
+        // 显式卸载若已超时，负责 join 的线程仍在运行，避免 Drop 重复等待。
+        if self.platform.request_stop() {
+            self.platform.join_timeout(UNMOUNT_TIMEOUT);
+        }
     }
 }
 
 /// 启动挂载（平台分发）
 pub fn mount(fs: Arc<CloudFs>, options: MountOptions) -> Result<MountHandle> {
+    options.validate_policy()?;
     let target = options.target()?;
     #[cfg(windows)]
     crate::win::netuse::cleanup_stale();
@@ -658,5 +608,17 @@ mod tests {
         assert!(o.read_only);
         assert!(o.zero_disk_cache);
         assert!(!o.mount_point.is_empty());
+        assert!(o.validate_policy().is_ok());
+        for (read_only, zero_disk_cache) in [(false, true), (true, false), (false, false)] {
+            let invalid = MountOptions {
+                read_only,
+                zero_disk_cache,
+                ..o.clone()
+            };
+            assert!(matches!(
+                invalid.validate_policy(),
+                Err(Error::InvalidMountPoint(_))
+            ));
+        }
     }
 }

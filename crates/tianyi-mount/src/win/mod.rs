@@ -43,6 +43,24 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// 每个挂载实例的宿主状态
 struct Host {
     cloud: Arc<CloudFs>,
+    stopped: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl Host {
+    fn signal_stop(&self) {
+        *self.stopped.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.wake.notify_all();
+    }
+
+    fn wait_for_stop(&self) {
+        let stopped = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
+        drop(
+            self.wake
+                .wait_while(stopped, |flag| !*flag)
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+    }
 }
 
 static HOSTS: OnceLock<Mutex<HashMap<usize, Arc<Host>>>> = OnceLock::new();
@@ -541,8 +559,14 @@ unsafe extern "system" fn cb_read_directory(
     })
 }
 
-unsafe extern "system" fn cb_dispatcher_stopped(_fs: *mut FspFileSystem, normally: BOOLEAN) {
-    protect_void(|| log::info!("WinFsp dispatcher 已停止（normal={normally}）"));
+unsafe extern "system" fn cb_dispatcher_stopped(fs: *mut FspFileSystem, normally: BOOLEAN) {
+    protect_void(|| {
+        // 外部卸载或驱动停止也要唤醒拥有 fs 的线程，由它按同一顺序回收资源。
+        if let Some(host) = host_of(fs) {
+            host.signal_stop();
+        }
+        log::info!("WinFsp dispatcher 已停止（normal={normally}）");
+    });
 }
 
 fn build_volume_params(label: &str, unc_prefix: &str) -> VolumeParams {
@@ -633,6 +657,7 @@ pub fn start(
     options: &MountOptions,
     target: &MountTarget,
 ) -> Result<(Arc<PlatformMount>, &'static str)> {
+    options.validate_policy()?;
     let api = sys::api().map_err(Error::WinFspMissing)?;
     let letter = target
         .drive_letter()
@@ -641,9 +666,13 @@ pub fn start(
     let unc = options.effective_unc(cloud.username());
     let params = build_volume_params(cloud.label(), &unc);
 
-    let stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let host = Arc::new(Host {
+        cloud,
+        stopped: Mutex::new(false),
+        wake: Condvar::new(),
+    });
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<std::result::Result<(), String>>();
-    let stop_thread = stop.clone();
+    let worker_host = host.clone();
     let mp = mount_point.clone();
 
     let thread = std::thread::Builder::new()
@@ -665,12 +694,7 @@ pub fn start(
                     )));
                     return;
                 }
-                register_host(
-                    fs,
-                    Arc::new(Host {
-                        cloud: cloud.clone(),
-                    }),
-                );
+                register_host(fs, worker_host.clone());
 
                 let wide_mount = to_wide(&mp);
                 let status = (api.set_mount_point)(fs, wide_mount.as_ptr() as PWSTR);
@@ -696,25 +720,10 @@ pub fn start(
                     return;
                 }
 
-                log::info!(
-                    "WinFsp 网络文件系统已挂载：{mp}（UNC {unc}，卷标 {}）",
-                    cloud.label()
-                );
-                let _ = ready_tx.send(Ok(()));
-
-                // 等待卸载信号：不轮询、不 sleep，纯条件变量
-                let (lock, cvar) = &*stop_thread;
-                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while !*stopped {
-                    let (guard, timeout) = cvar
-                        .wait_timeout(stopped, Duration::from_millis(500))
-                        .unwrap_or_else(|e| e.into_inner());
-                    stopped = guard;
-                    if timeout.timed_out() && *stopped {
-                        break;
-                    }
+                log::info!("WinFsp 网络文件系统已挂载：{mp}");
+                if ready_tx.send(Ok(())).is_ok() {
+                    worker_host.wait_for_stop();
                 }
-                drop(stopped);
 
                 // 卸载顺序按 WinFsp 文档：先摘挂载点，再停 dispatcher，最后释放对象
                 (api.remove_mount_point)(fs);
@@ -728,33 +737,19 @@ pub fn start(
         })
         .map_err(|e| Error::WinFsp(format!("创建工作线程失败：{e}")))?;
 
-    match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
-        Ok(Ok(())) => {}
-        Ok(Err(msg)) => {
-            let _ = thread.join();
-            return Err(Error::WinFsp(msg));
-        }
-        Err(_) => {
-            // 超时：让线程自行退出，避免半挂载状态残留
-            let (lock, cvar) = &*stop;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            cvar.notify_all();
-            let _ = thread.join();
-            return Err(Error::WinFsp(format!(
-                "WinFsp 在 {STARTUP_TIMEOUT:?} 内没有完成挂载（盘符 {mount_point}）"
-            )));
-        }
-    }
-
-    let stop_for_unmount = stop.clone();
-    let unmount = Box::new(move || {
-        let (lock, cvar) = &*stop_for_unmount;
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        cvar.notify_all();
-    });
-
-    let platform = PlatformMount::new(unmount, thread, mount_point);
-    Ok((Arc::new(platform), "winfsp"))
+    let platform = PlatformMount::new(
+        Box::new(move || host.signal_stop()),
+        thread,
+        mount_point.clone(),
+    );
+    let error = match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
+        Ok(Ok(())) => return Ok((Arc::new(platform), "winfsp")),
+        Ok(Err(msg)) => msg,
+        Err(_) => format!("WinFsp 在 {STARTUP_TIMEOUT:?} 内没有完成挂载（盘符 {mount_point}）"),
+    };
+    platform.stop()?;
+    platform.join_timeout(crate::mount::UNMOUNT_TIMEOUT);
+    Err(Error::WinFsp(error))
 }
 
 /// 挂载是否真的以"网络驱动器"出现在系统里（验收用）

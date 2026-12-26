@@ -191,13 +191,8 @@ pub fn start(
             )))
         }
     };
+    options.validate_policy()?;
     let dir = prepare_mount_dir(&dir)?;
-    if !options.read_only {
-        // 写路径根本没有实现：与其让用户以为能编辑，不如挂载前就说清楚
-        return Err(Error::InvalidMountPoint(
-            "本实现只支持只读挂载（read_only 必须为 true）".into(),
-        ));
-    }
 
     let mount_point = dir.display().to_string();
     let (ready_tx, ready_rx) = mpsc::channel::<std::result::Result<(), String>>();
@@ -210,7 +205,7 @@ pub fn start(
              且有 fusermount3 或 root 权限）"
         ))
     })?;
-    let unmounter: Arc<Mutex<SessionUnmounter>> = Arc::new(Mutex::new(session.unmount_callable()));
+    let unmounter = Mutex::new(session.unmount_callable());
 
     let log_dir = mount_point.clone();
     let thread = std::thread::Builder::new()
@@ -234,33 +229,25 @@ pub fn start(
         })
         .map_err(|e| Error::Other(format!("创建 FUSE 会话线程失败：{e}")))?;
 
-    match ready_rx.recv_timeout(READY_TIMEOUT) {
+    let platform = PlatformMount::new(
+        Box::new(move || unmount_session(&unmounter)),
+        thread,
+        mount_point.clone(),
+    );
+    let error = match ready_rx.recv_timeout(READY_TIMEOUT) {
         Ok(Ok(())) => {
             log::info!(
                 "FUSE 只读挂载已就绪：{mount_point}（空间 {}）",
                 options.space.as_str()
             );
+            return Ok((Arc::new(platform), BACKEND));
         }
-        Ok(Err(msg)) => {
-            unmount_session(&unmounter);
-            let _ = thread.join();
-            return Err(Error::NotReady(msg));
-        }
-        Err(_) => {
-            unmount_session(&unmounter);
-            let _ = thread.join();
-            return Err(Error::NotReady(format!(
-                "FUSE 在 {READY_TIMEOUT:?} 内没有完成挂载初始化（{mount_point}）"
-            )));
-        }
-    }
-
-    let unmount = {
-        let unmounter = unmounter.clone();
-        Box::new(move || unmount_session(&unmounter))
+        Ok(Err(msg)) => msg,
+        Err(_) => format!("FUSE 在 {READY_TIMEOUT:?} 内没有完成挂载初始化（{mount_point}）"),
     };
-    let platform = PlatformMount::new(unmount, thread, mount_point);
-    Ok((Arc::new(platform), BACKEND))
+    platform.stop()?;
+    platform.join_timeout(crate::mount::UNMOUNT_TIMEOUT);
+    Err(Error::NotReady(error))
 }
 
 /// 幂等的卸载动作
