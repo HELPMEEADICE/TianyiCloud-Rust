@@ -285,7 +285,10 @@ fn split_command_line(command: &str) -> Vec<String> {
 /// 两次查询之间环境可能改变。第二次返回所需长度大于实际缓冲区时不能使用内容。
 #[cfg(any(windows, test))]
 fn expanded_value(original: &str, buf: &[u16], written: u32) -> String {
-    match buf.get(..written as usize).and_then(|s| s.strip_suffix(&[0])) {
+    match buf
+        .get(..written as usize)
+        .and_then(|s| s.strip_suffix(&[0]))
+    {
         Some(value) => String::from_utf16_lossy(value),
         None => original.to_owned(),
     }

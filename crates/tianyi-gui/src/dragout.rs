@@ -234,6 +234,9 @@ fn dropfiles_has_a_wide_header_and_exactly_one_list_terminator() {
     assert_eq!(&data[..4], &20u32.to_le_bytes());
     assert_eq!(&data[4..16], &[0u8; 12]);
     assert_eq!(&data[16..20], &1u32.to_le_bytes());
-    let wide: Vec<_> = "甲\0B\0\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let wide: Vec<_> = "甲\0B\0\0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
     assert_eq!(&data[20..], &wide);
 }
