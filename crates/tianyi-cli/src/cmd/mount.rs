@@ -231,6 +231,12 @@ fn render_mounted(
     out
 }
 
+/// 快照失败不应中断挂载。连续失败只提示一次，仅报告类别，避免输出路径或原始错误。
+fn snapshot_warning(failing: &mut bool, result: std::io::Result<()>) -> Option<std::io::ErrorKind> {
+    let was_failing = std::mem::replace(failing, result.is_err());
+    result.err().filter(|_| !was_failing).map(|e| e.kind())
+}
+
 /// mount：真的挂载，然后前台阻塞到卸载
 pub async fn mount(r: &mut Runner, args: MountArgs) -> CliResult<Output> {
     let root = r.ctx.config_root().clone();
@@ -285,7 +291,16 @@ pub async fn mount(r: &mut Runner, args: MountArgs) -> CliResult<Output> {
     let mut guard = RegisteredMount::register(&root, &record, || handle.unmount())?;
     let control = control_path(&root, &mount_point);
     let snapshot = snapshot_path(&root, &mount_point);
-    write_snapshot(&snapshot, &handle, pid).ok();
+    let mut failing = false;
+    let mut publish_snapshot = || {
+        let result = write_snapshot(&snapshot, &handle, pid);
+        if let Some(kind) = snapshot_warning(&mut failing, result) {
+            printer.diag(&format!(
+                "警告：挂载状态快照写入失败（{kind}），mounts 统计可能过期，将自动重试"
+            ));
+        }
+    };
+    publish_snapshot();
 
     #[cfg(windows)]
     let drive_type = Some(probe_drive_type(&mount_point).await);
@@ -330,7 +345,7 @@ pub async fn mount(r: &mut Runner, args: MountArgs) -> CliResult<Output> {
         }
         ticks = ticks.wrapping_add(1);
         if ticks.is_multiple_of(SNAPSHOT_EVERY) {
-            write_snapshot(&snapshot, &handle, pid).ok();
+            publish_snapshot();
         }
     }
     guard.finish().map_err(map_mount_error)?;
@@ -602,6 +617,19 @@ mod tests {
 
     fn runner() -> Runner {
         Runner::new(Context::for_test(false, true), InterruptHub::new())
+    }
+
+    #[test]
+    fn snapshot_warns_once_per_failure_streak() {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+
+        let mut failing = false;
+        let mut observe = |result| snapshot_warning(&mut failing, result);
+        assert_eq!(observe(Err(PermissionDenied.into())), Some(PermissionDenied));
+        assert_eq!(observe(Err(NotFound.into())), None);
+        assert_eq!(observe(Ok(())), None);
+        assert_eq!(observe(Ok(())), None);
+        assert_eq!(observe(Err(NotFound.into())), Some(NotFound));
     }
 
     fn record(mount_point: &str, pid: u32) -> MountRecord {
