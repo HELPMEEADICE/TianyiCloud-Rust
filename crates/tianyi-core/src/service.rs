@@ -1,21 +1,10 @@
-//! 共享会话与云盘操作服务：GUI 与 CLI 的同一套业务语义
-//!
-//! 分层意图（对应 docs/CLI.md 的架构图）：
-//!
-//! * [TianyiClient] 只管「协议」：签名、加密、分页、批量任务轮询；
-//! * 本模块管「语义」：哪个账号、哪个云空间、路径怎么解析成 id、会话失效后怎么刷新并
-//!   回写 token、家庭云哪些操作要额外带 familyId；
-//! * GUI 控制器与 CLI 命令都只调用这一层，不再各自拼参数。
-//!
-//! 会话失效的处理是这里最关键的一条：天翼云在 session key 过期时返回
-//! UserInvalidOpenToken / InvalidSessionKey，此时 [TianyiClient::refresh_session]
-//! 会用 refresh token 换一套新 key。CLI 是**每次调用一个新进程**，刷新后必须把新
-//! token 写回 accounts.json，否则下一个命令又要重新登录。因此 [CloudService::call]
-//! 统一做「失效 → 刷新 → 存盘 → 重试一次」，业务代码不必各自实现。
+//! 应用会话和云端路径操作。每个服务拥有独立的当前账号与空间。
+//! 刷新和条件回写由登录实例负责。切换空间时替换客户端视图，旧任务继续使用原视图。
 
 use crate::api::{self, LoginNotifier};
 use crate::client::TianyiClient;
 use crate::cloudpath::{CloudPath, ROOT_FOLDER_ID};
+use crate::config::AppConfig;
 use crate::error::{Error, Result};
 use crate::lock_or_recover;
 use crate::models::{AccountConfig, FileObject, FolderObject, TokenInfo};
@@ -62,6 +51,7 @@ pub struct CapacityView {
 }
 
 /// 服务内部可变状态
+#[derive(Default)]
 struct State {
     client: Option<Arc<TianyiClient>>,
     username: String,
@@ -79,15 +69,86 @@ pub struct CloudService {
 impl CloudService {
     /// 用配置存储构造服务（此时还没有会话）
     pub fn new(store: ConfigStore) -> Self {
-        CloudService {
+        Self {
             store,
-            state: Mutex::new(State {
-                client: None,
-                username: String::new(),
-                space: Space::Personal,
-                family_id: String::new(),
-                expired: false,
-            }),
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    /// 挂载等独立使用方的入口。只读所选账号，不改变 last_account 或磁盘上的空间偏好。
+    /// 仅在没有明确选择、也没有上次账号时允许回落到唯一账号。
+    pub fn open_scoped(store: ConfigStore, account: Option<&str>, space: Space) -> Result<Self> {
+        let svc = Self::new(store);
+        let cfg = svc.store.load_config()?;
+        let mut acc = svc.saved_account(&cfg, account, true)?;
+        acc.space_type = space.as_str().to_owned();
+        svc.activate(cfg, acc);
+        Ok(svc)
+    }
+
+    fn saved_account(
+        &self,
+        cfg: &AppConfig,
+        preferred: Option<&str>,
+        allow_single: bool,
+    ) -> Result<AccountConfig> {
+        let accounts = self.store.load_accounts()?;
+        let name = preferred
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some(cfg.last_account.trim()).filter(|s| !s.is_empty()))
+            .or_else(|| match accounts.accounts.as_slice() {
+                [only] if allow_single => Some(&only.username),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                Error::NotAuthenticated(
+                    "还没有登录过任何账号，请先在图形界面或 CLI 登录（多账号时用 --account 指定）"
+                        .into(),
+                )
+            })?;
+        let acc = accounts
+            .find(name)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("账号不存在：{name}")))?;
+        if acc.token.access_token.is_empty() && acc.token.session_key.is_empty() {
+            return Err(Error::NotAuthenticated(format!(
+                "账号 {name} 没有可用的登录态，请重新登录"
+            )));
+        }
+        Ok(acc)
+    }
+
+    fn activate(&self, cfg: AppConfig, acc: AccountConfig) -> Arc<TianyiClient> {
+        let space = if acc.is_family() {
+            Space::Family
+        } else {
+            Space::Personal
+        };
+        let username = acc.username.clone();
+        let family_id = acc.family_id.clone();
+        let client = Arc::new(TianyiClient::with_store(cfg, acc, self.store.clone()));
+        *lock_or_recover(&self.state) = State {
+            client: Some(client.clone()),
+            username,
+            space,
+            family_id,
+            expired: false,
+        };
+        client
+    }
+
+    fn is_current(state: &State, client: &Arc<TianyiClient>) -> bool {
+        state
+            .client
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, client))
+    }
+
+    fn set_expired(&self, client: &Arc<TianyiClient>, expired: bool) {
+        let mut state = lock_or_recover(&self.state);
+        if Self::is_current(&state, client) {
+            state.expired = expired;
         }
     }
 
@@ -133,90 +194,56 @@ impl CloudService {
     /// 「没有可用的已保存会话」，这不是错误——CLI 的 status / 需要登录的命令各自处理。
     pub async fn restore(&self, preferred: Option<&str>) -> Result<SessionInfo> {
         let cfg = self.store.load_config()?;
-        let accounts = self.store.load_accounts()?;
-        let wanted = preferred
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| (!cfg.last_account.is_empty()).then(|| cfg.last_account.clone()));
-        let Some(name) = wanted else {
-            return Ok(SessionInfo::default());
-        };
-        let Some(acc) = accounts.find(&name).cloned() else {
-            // 配置记着上次账号、账号表里却没有：如实说明，不要静默当成未登录
-            return Ok(SessionInfo {
-                authenticated: false,
-                username: name,
-                ..Default::default()
-            });
-        };
-        if acc.token.access_token.is_empty() && acc.token.session_key.is_empty() {
-            return Ok(SessionInfo {
-                authenticated: false,
-                username: acc.username.clone(),
-                ..Default::default()
-            });
-        }
-        let space = if acc.is_family() {
-            Space::Family
-        } else {
-            Space::Personal
-        };
-        let family_id = acc.family_id.clone();
-        let client = Arc::new(TianyiClient::new(cfg, acc));
-        self.install(client.clone(), &client.account().username, space, family_id);
-
-        // 尽力刷新：拿到新 session key 就回写，失败要区分「网络抖」和「明确失效」
-        if !client.token().access_token.is_empty() {
-            match client.refresh_session().await {
-                Ok(()) => self.persist_token(&client),
-                Err(e) if e.is_session_invalid() => {
-                    log::warn!("已保存会话确认失效：{e}");
-                    lock_or_recover(&self.state).expired = true;
-                }
-                Err(e) => log::warn!("恢复会话时刷新失败（稍后会自动重试）：{e}"),
+        let acc = match self.saved_account(&cfg, preferred, false) {
+            Ok(account) => account,
+            Err(Error::NotFound(_) | Error::NotAuthenticated(_)) => {
+                let username = preferred
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&cfg.last_account)
+                    .to_owned();
+                *lock_or_recover(&self.state) = State {
+                    username,
+                    ..Default::default()
+                };
+                return Ok(self.session());
             }
-        }
+            Err(e) => return Err(e),
+        };
+        let client = self.activate(cfg, acc);
+        self.refresh_saved(&client).await;
         Ok(self.session())
     }
 
-    /// 直接用已保存的账号建立会话（account use）
-    ///
-    /// 与 [CloudService::restore] 的差别是**必须成功**：账号不存在或没有可用 token 时
-    /// 报错，而不是返回一个未认证快照。
-    pub async fn use_account(&self, username: &str) -> Result<SessionInfo> {
-        let cfg = self.store.load_config()?;
-        let accounts = self.store.load_accounts()?;
-        let acc = accounts
-            .find(username)
-            .cloned()
-            .ok_or_else(|| Error::NotFound(format!("账号不存在：{username}")))?;
-        if acc.token.access_token.is_empty() && acc.token.session_key.is_empty() {
-            return Err(Error::NotAuthenticated(format!(
-                "账号 {username} 没有可用的登录态，请重新登录"
-            )));
-        }
-        let space = if acc.is_family() {
-            Space::Family
-        } else {
-            Space::Personal
-        };
-        let family_id = acc.family_id.clone();
-        let client = Arc::new(TianyiClient::new(cfg.clone(), acc));
-        self.install(client.clone(), username, space, family_id);
-        match client.refresh_session().await {
-            Ok(()) => self.persist_token(&client),
-            Err(e) if e.is_session_invalid() => {
-                lock_or_recover(&self.state).expired = true;
-                return Err(Error::Session(format!(
-                    "账号 {username} 的登录态已失效：{e}"
-                )));
+    /// 网络暂时不可达时保留已有签名凭据。明确失效时禁止记住该账号选择。
+    async fn refresh_saved(&self, client: &Arc<TianyiClient>) {
+        if !client.token().access_token.is_empty() {
+            match client.refresh_session().await {
+                Ok(()) => {}
+                Err(e) if e.is_session_invalid() => self.set_expired(client, true),
+                Err(e) => log::warn!("刷新已保存会话失败，保留本地凭据：{e}"),
             }
-            Err(e) => log::warn!("切换账号后刷新失败（稍后会自动重试）：{e}"),
         }
-        // 记住这次选择：下次不带 --account 就是它
-        let _ = self
-            .store
-            .update_config(|cfg| cfg.last_account = username.to_string());
+    }
+
+    /// 显式选择账号，成功后才记住选择。
+    pub async fn use_account(&self, username: &str) -> Result<SessionInfo> {
+        if username.trim().is_empty() {
+            return Err(Error::NotFound("账号不存在".into()));
+        }
+        let cfg = self.store.load_config()?;
+        let acc = self.saved_account(&cfg, Some(username), false)?;
+        let client = self.activate(cfg, acc);
+        self.refresh_saved(&client).await;
+        if self.session().expired {
+            return Err(Error::Session(format!("账号 {username} 的登录态已失效")));
+        }
+        self.store.update_config(|cfg| {
+            let state = lock_or_recover(&self.state);
+            if Self::is_current(&state, &client) {
+                cfg.last_account.clone_from(&state.username);
+            }
+        })?;
         Ok(self.session())
     }
 
@@ -262,14 +289,7 @@ impl CloudService {
         })?;
         self.store
             .update_config(|cfg| cfg.last_account = username.clone())?;
-        let space = if acc.is_family() {
-            Space::Family
-        } else {
-            Space::Personal
-        };
-        let family_id = acc.family_id.clone();
-        let client = Arc::new(TianyiClient::new(cfg, acc));
-        self.install(client, &username, space, family_id);
+        self.activate(cfg, acc);
         Ok(self.session())
     }
 
@@ -277,14 +297,7 @@ impl CloudService {
     ///
     /// 与 GUI 的行为保持一致：用户点退出后再进来，仍能在账号列表里一键切回。
     pub fn logout(&self) -> Result<SessionInfo> {
-        {
-            let mut st = lock_or_recover(&self.state);
-            st.client = None;
-            st.username = String::new();
-            st.space = Space::Personal;
-            st.family_id = String::new();
-            st.expired = false;
-        }
+        *lock_or_recover(&self.state) = State::default();
         self.store.update_config(|cfg| cfg.last_account.clear())?;
         Ok(self.session())
     }
@@ -292,30 +305,27 @@ impl CloudService {
     /// 切换到指定云空间（家庭云会先取到 familyId）
     pub async fn switch_space(&self, space: Space) -> Result<()> {
         let client = self.require_client()?;
-        match space {
-            Space::Personal => {
-                client.set_account(|acc| acc.space_type = "personal".to_string());
-                lock_or_recover(&self.state).space = Space::Personal;
-                Ok(())
-            }
-            Space::Family => {
-                client.set_account(|acc| acc.space_type = "family".to_string());
-                match client.ensure_family_id().await {
-                    Ok(id) => {
-                        let mut st = lock_or_recover(&self.state);
-                        st.space = Space::Family;
-                        st.family_id = id;
-                        Ok(())
-                    }
-                    Err(e) => {
-                        // 回退个人云：否则后续每个请求都会带着 familyId 打过去
-                        client.set_account(|acc| acc.space_type = "personal".to_string());
-                        lock_or_recover(&self.state).space = Space::Personal;
-                        Err(e)
-                    }
-                }
-            }
+        let next = client.for_space(space);
+        let resolved = if space == Space::Family {
+            next.read_with_refresh(|| next.ensure_family_id())
+                .await
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
+        let mut state = lock_or_recover(&self.state);
+        if !Self::is_current(&state, &client) {
+            return Err(Error::Session("当前账号或空间已经切换".into()));
         }
+        let (view, space) = if resolved.is_ok() {
+            (next, space)
+        } else {
+            (client.for_space(Space::Personal), Space::Personal)
+        };
+        state.space = space;
+        state.family_id = view.family_id();
+        state.client = Some(Arc::new(view));
+        resolved
     }
 
     /// 家庭云可用性检查：给不支持的操作给出明确错误
@@ -328,27 +338,6 @@ impl CloudService {
         Ok(())
     }
 
-    fn install(&self, client: Arc<TianyiClient>, username: &str, space: Space, family_id: String) {
-        let mut st = lock_or_recover(&self.state);
-        st.client = Some(client);
-        st.username = username.to_string();
-        st.space = space;
-        st.family_id = family_id;
-        st.expired = false;
-    }
-
-    /// 把客户端里最新的 token 写回账号表（失败只记日志）
-    fn persist_token(&self, client: &Arc<TianyiClient>) {
-        let username = lock_or_recover(&self.state).username.clone();
-        if username.is_empty() {
-            return;
-        }
-        let token = client.token();
-        if let Err(e) = self.store.save_token(&username, &token) {
-            log::warn!("回写 token 失败（不影响本次会话）：{e}");
-        }
-    }
-
     /// 带「会话失效 → 刷新 → 存盘 → 重试一次」的统一调用
     ///
     /// 只对**幂等**操作使用：列目录、查容量、搜文件、取直链都是只读的，重试安全。
@@ -359,18 +348,13 @@ impl CloudService {
         Fut: Future<Output = Result<T>>,
     {
         let client = self.require_client()?;
-        match f(client.clone()).await {
-            Err(e) if e.is_session_invalid() => {
-                log::info!("会话失效，尝试刷新后重试");
-                client.refresh_session().await.map_err(|e| {
-                    lock_or_recover(&self.state).expired = true;
-                    Error::Session(format!("会话已失效，请重新登录：{e}"))
-                })?;
-                self.persist_token(&client);
-                f(client).await
-            }
-            other => other,
+        let result = client.read_with_refresh(|| f(client.clone())).await;
+        match &result {
+            Err(e) if e.is_session_invalid() => self.set_expired(&client, true),
+            Ok(_) => self.set_expired(&client, false),
+            _ => {}
         }
+        result
     }
 
     // ==================================================================
@@ -679,7 +663,16 @@ mod tests {
             second.require_client().unwrap().token().session_key,
             "offline-b"
         );
+        let previous = second.require_client().unwrap();
         second.switch_space(Space::Personal).await.unwrap();
+        assert!(previous.is_family());
+        assert!(!second.require_client().unwrap().is_family());
+        second.set_expired(&previous, true);
+        assert!(!second.session().expired);
+        let missing = second.restore(Some("absent")).await.unwrap();
+        assert_eq!(missing.username, "absent");
+        assert!(!missing.authenticated);
+        assert!(second.require_client().is_err());
         assert_eq!(first.session().username, "offline-a");
         assert_eq!(
             first.store().load_config().unwrap().last_account,
