@@ -3,12 +3,89 @@
 use crate::task::TransferControl;
 use crate::{Error, Result};
 use md5::{Digest, Md5};
+use std::fs::Metadata;
 use std::io::SeekFrom;
 use std::path::Path;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 const HASH_BLOCK: usize = 1024 * 1024;
+
+#[cfg(windows)]
+fn link_count(file: &std::fs::File) -> std::io::Result<u32> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    // fileapi.h 的 BY_HANDLE_FILE_INFORMATION。每个 FILETIME 由两个 DWORD 构成。
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileInfo {
+        _attributes: u32,
+        _creation_time: [u32; 2],
+        _access_time: [u32; 2],
+        _write_time: [u32; 2],
+        _volume_serial: u32,
+        _size_high: u32,
+        _size_low: u32,
+        links: u32,
+        _index_high: u32,
+        _index_low: u32,
+    }
+    const _: () = {
+        assert!(std::mem::size_of::<FileInfo>() == 52);
+        assert!(std::mem::align_of::<FileInfo>() == 4);
+        assert!(std::mem::offset_of!(FileInfo, links) == 40);
+    };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(file: RawHandle, info: *mut FileInfo) -> i32;
+    }
+
+    let mut info = FileInfo::default();
+    // SAFETY: file 拥有已打开的普通文件句柄，整个同步调用期间保持有效。
+    // 输出独占且满足上述 ABI。系统不接管句柄、不保留指针，失败时不使用输出。
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.links)
+}
+
+pub(super) enum Access {
+    InspectLegacy,
+    Write,
+}
+
+/// 在同一个打开的句柄上核对链接数，检查前绝不截断。旧格式只读并持锁至迁移结束。
+pub(super) async fn open_checked(path: &Path, access: Access) -> Result<(File, Metadata)> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let write = matches!(access, Access::Write);
+        let file = std::fs::OpenOptions::new()
+            .create(write)
+            .truncate(false)
+            .read(true)
+            .write(write)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(Error::Transfer("下载临时路径不是普通文件".into()));
+        }
+        #[cfg(unix)]
+        let links = std::os::unix::fs::MetadataExt::nlink(&meta);
+        #[cfg(windows)]
+        let links = link_count(&file)?;
+        #[cfg(any(unix, windows))]
+        if links != 1 {
+            return Err(Error::Transfer("下载临时文件链接数异常".into()));
+        }
+        if !write {
+            file.try_lock().map_err(std::io::Error::from)?;
+        }
+        Ok((File::from_std(file), meta))
+    })
+    .await
+    .map_err(|_| Error::Transfer("下载临时文件检查线程异常".into()))?
+}
 
 pub(super) struct Prefix<'a> {
     path: &'a Path,
@@ -24,18 +101,7 @@ impl<'a> Prefix<'a> {
         size: u64,
         version: &str,
     ) -> Result<Self> {
-        let file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)
-            .await?;
-        let meta = file.metadata().await?;
-        #[cfg(unix)]
-        if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
-            return Err(Error::Transfer("下载临时文件存在其他链接".into()));
-        }
+        let (file, meta) = open_checked(path, Access::Write).await?;
         let written = if resume && meta.len() <= size {
             meta.len()
         } else {

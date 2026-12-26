@@ -12,7 +12,7 @@ pub(super) use destination::part_path_of;
 use destination::DestinationLock;
 use futures::stream::StreamExt;
 use log::{info, warn};
-use prefix::Prefix;
+use prefix::{open_checked, Access, Prefix};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -92,18 +92,12 @@ async fn migrate_legacy(
     if !meta.is_file() || meta.len() == 0 || meta.len() > file_size {
         return Ok(());
     }
-    #[cfg(unix)]
-    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
-        return Ok(());
-    }
-    let Ok(file) = tokio::fs::File::open(&legacy).await else {
+    let Ok((mut reader, opened)) = open_checked(&legacy, Access::InspectLegacy).await else {
         return Ok(());
     };
-    let file = file.into_std().await;
-    if file.try_lock().is_err() {
+    if opened.len() != meta.len() || opened.modified().ok() != meta.modified().ok() {
         return Ok(());
     }
-    let mut reader = tokio::fs::File::from_std(file);
     let client = link.client;
     let mut buffer = vec![0u8; 64 * 1024];
     for (offset, len) in chunk_ranges(meta.len(), 0, DEFAULT_CHUNK_SIZE) {

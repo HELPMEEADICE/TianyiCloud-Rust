@@ -313,7 +313,7 @@ async fn corrupt_complete_prefix_cannot_replace_an_existing_destination() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn hard_linked_prefix_is_never_truncated_or_published() {
     let dir = tmp_dir("hard-linked-prefix");
@@ -336,6 +336,34 @@ async fn hard_linked_prefix_is_never_truncated_or_published() {
     assert_eq!(std::fs::read(other).unwrap(), b"keep");
     assert_eq!(std::fs::read(part).unwrap(), b"keep");
     assert!(!dest.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn hard_linked_legacy_prefix_is_skipped_even_if_its_bytes_match() {
+    let dir = tmp_dir("hard-linked-legacy");
+    let dest = dir.join("result.txt");
+    let legacy = dest.with_extension("download.part");
+    let other = dir.join("other");
+    std::fs::write(&other, b"abc").unwrap();
+    std::fs::hard_link(&other, &legacy).unwrap();
+    let (url, server) = spawn_range_server(b"abcdef".to_vec(), false).await;
+    let result = download_impl(
+        &test_client(),
+        DownloadSource::Direct(&url),
+        6,
+        &dest,
+        &DownloadOptions::default(),
+        Arc::new(|_| {}),
+        &TransferControl::new(),
+    )
+    .await;
+    server.abort();
+    assert_eq!(result.unwrap(), DownloadOutcome::Completed);
+    assert_eq!(std::fs::read(dest).unwrap(), b"abcdef");
+    assert_eq!(std::fs::read(other).unwrap(), b"abc");
+    assert_eq!(std::fs::read(legacy).unwrap(), b"abc");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
