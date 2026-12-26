@@ -6,7 +6,7 @@
 
 use windows::core::implement;
 use windows::Win32::Foundation::{
-    GlobalFree, BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, POINT,
+    GlobalFree, BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_POINTER,
 };
 use windows::Win32::System::Com::{
     IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, FORMATETC,
@@ -34,45 +34,37 @@ struct DropSourceData {
 
 impl DropSourceData {
     fn build_dropfiles(paths: &[std::path::PathBuf]) -> Vec<u8> {
+        use std::os::windows::ffi::OsStrExt;
+
         let mut out = Vec::new();
-        let dropfiles = DROPFILES {
-            pFiles: std::mem::size_of::<DROPFILES>() as u32,
-            pt: POINT::default(),
-            fNC: BOOL(0),
-            fWide: BOOL(1),
-        };
-        let header = unsafe {
-            std::slice::from_raw_parts(
-                &dropfiles as *const DROPFILES as *const u8,
-                std::mem::size_of::<DROPFILES>(),
-            )
-        };
-        out.extend_from_slice(header);
+        // DROPFILES 由偏移、POINT 的两个坐标、fNC、fWide 五个 32 位字段组成。
+        const _: () = assert!(std::mem::size_of::<DROPFILES>() == 20);
+        for field in [20u32, 0, 0, 0, 1] {
+            out.extend_from_slice(&field.to_le_bytes());
+        }
         for p in paths {
-            let lossy = p.to_string_lossy();
-            let wide = lossy.encode_utf16().chain(std::iter::once(0));
+            let wide = p.as_os_str().encode_wide().chain(std::iter::once(0));
             for u in wide {
                 out.extend_from_slice(&u.to_le_bytes());
             }
         }
         out.extend_from_slice(&0u16.to_le_bytes()); // 结尾双 NUL
-        out.extend_from_slice(&0u16.to_le_bytes());
         out
     }
 }
 
 impl IDataObject_Impl for DropSourceData_Impl {
     fn GetData(&self, pformatetcin: *const FORMATETC) -> windows_core::Result<STGMEDIUM> {
+        self.QueryGetData(pformatetcin).ok()?;
+        // SAFETY: 分配与源切片等长且不重叠的 HGLOBAL，锁住后才写入。失败时释放，
+        // 成功时只解锁，STGMEDIUM 接收方通过 ReleaseStgMedium 释放这份副本。
         unsafe {
-            let fmt = &*pformatetcin;
-            if fmt.cfFormat != self.cf {
-                return Err(windows::core::Error::from_win32());
-            }
             let hglobal = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, self.hdrop_bytes.len())?;
             let dst = GlobalLock(hglobal);
             if dst.is_null() {
+                let err = windows::core::Error::from_win32();
                 let _ = GlobalFree(hglobal);
-                return Err(windows::core::Error::from_win32());
+                return Err(err);
             }
             std::ptr::copy_nonoverlapping(
                 self.hdrop_bytes.as_ptr(),
@@ -98,13 +90,14 @@ impl IDataObject_Impl for DropSourceData_Impl {
     }
 
     fn QueryGetData(&self, pformatetc: *const FORMATETC) -> windows_core::HRESULT {
-        unsafe {
-            let fmt = &*pformatetc;
-            if fmt.cfFormat == self.cf {
-                windows::core::HRESULT(0)
-            } else {
-                windows::core::HRESULT(0x80040064u32 as i32) // DV_E_FORMATETC
-            }
+        // SAFETY: COM 调用方在回调期间提供对齐且可读的 FORMATETC，空指针单独拒绝。
+        let Some(fmt) = (unsafe { pformatetc.as_ref() }) else {
+            return E_POINTER;
+        };
+        if fmt.cfFormat == self.cf && fmt.tymed & TYMED_HGLOBAL.0 as u32 != 0 {
+            windows::core::HRESULT(0)
+        } else {
+            windows::core::HRESULT(0x80040064u32 as i32) // DV_E_FORMATETC
         }
     }
 
@@ -113,14 +106,12 @@ impl IDataObject_Impl for DropSourceData_Impl {
         _pformatectin: *const FORMATETC,
         pformatetcout: *mut FORMATETC,
     ) -> windows_core::HRESULT {
-        unsafe {
-            if pformatetcout.is_null() {
-                windows::core::HRESULT(0x80004003u32 as i32) // E_POINTER
-            } else {
-                *pformatetcout = std::mem::zeroed();
-                windows::core::HRESULT(0x00040100) // DATA_S_SAMEFORMATETC
-            }
+        if pformatetcout.is_null() {
+            return E_POINTER;
         }
+        // SAFETY: 非空 COM 输出指针对齐且可写，不能读取原有未初始化内容。
+        unsafe { pformatetcout.write(FORMATETC::default()) };
+        windows::core::HRESULT(0x00040100) // DATA_S_SAMEFORMATETC
     }
 
     fn SetData(
@@ -201,8 +192,9 @@ pub fn do_drag_drop(paths: &[std::path::PathBuf]) -> windows::core::Result<bool>
     let mut effect = DROPEFFECT_NONE;
     // 拖拽需要 STA + OLE 已初始化。winit 事件循环所在线程(UI 线程)已初始化 COM，
     // 这里确保即使在工作线程上也能运行 DoDragDrop。
-    let hr = unsafe { OleInitialize(None) };
-    let owned_ole = hr.is_ok();
+    // SAFETY: 保留参数为 NULL，成功（含已初始化）后在同一线程配对反初始化。
+    unsafe { OleInitialize(None) }?;
+    // SAFETY: 两个 COM 对象和可写 effect 在同步拖放期间均存活。
     let result = unsafe {
         DoDragDrop(
             &data_obj,
@@ -211,9 +203,9 @@ pub fn do_drag_drop(paths: &[std::path::PathBuf]) -> windows::core::Result<bool>
             &mut effect,
         )
     };
-    if owned_ole {
-        unsafe { OleUninitialize() };
-    }
+    // SAFETY: 与上面的成功初始化恰好配对一次。
+    unsafe { OleUninitialize() };
+    result.ok()?;
     if result == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE {
         Ok(true)
     } else {
@@ -232,5 +224,16 @@ pub fn cleanup_temp_paths(paths: &[std::path::PathBuf]) {
 /// 查询左键当前是否仍处于按下状态
 pub fn left_button_down() -> bool {
     const VK_LBUTTON: i32 = 0x01;
+    // SAFETY: 输入为合法虚拟键值，不传入或保留指针。
     (unsafe { GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000u16 }) != 0
+}
+
+#[test]
+fn dropfiles_has_a_wide_header_and_exactly_one_list_terminator() {
+    let data = DropSourceData::build_dropfiles(&["甲".into(), "B".into()]);
+    assert_eq!(&data[..4], &20u32.to_le_bytes());
+    assert_eq!(&data[4..16], &[0u8; 12]);
+    assert_eq!(&data[16..20], &1u32.to_le_bytes());
+    let wide: Vec<_> = "甲\0B\0\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    assert_eq!(&data[20..], &wide);
 }
