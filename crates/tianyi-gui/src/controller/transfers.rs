@@ -258,8 +258,16 @@ impl Controller {
                 return;
             }
             let tasks = Arc::clone(&this.tasks);
-            let claim = tokio::task::spawn_blocking(move || tasks.try_start(task_id)).await;
-            let Ok(Ok(lease)) = claim else {
+            let store = this.store.clone();
+            let claim = tokio::task::spawn_blocking(move || {
+                let cfg = store.load_config().unwrap_or_else(|e| {
+                    log::warn!("读取传输设置失败，使用默认值：{e}");
+                    AppConfig::default_config()
+                });
+                tasks.try_start(task_id).map(|lease| (lease, cfg))
+            })
+            .await;
+            let Ok(Ok((lease, cfg))) = claim else {
                 if this.release_transfer(task_id, &control) {
                     this.dirty.store(true, Ordering::SeqCst);
                     if let Ok(Err(error)) = claim {
@@ -273,7 +281,7 @@ impl Controller {
                 return;
             };
             this.dirty.store(true, Ordering::SeqCst);
-            this.run_transfer(task, control, scope).await;
+            this.run_transfer(task, control, scope, cfg).await;
             drop(lease);
             // 传输结束（完成/暂停/取消/失败）后把名额让给排队中的任务
             drop(permit);
@@ -286,13 +294,10 @@ impl Controller {
         task: Task,
         control: TransferControl,
         scope: TransferSession,
+        cfg: AppConfig,
     ) {
         let task_id = task.id;
         let progress = self.progress_callback(task_id, task.file_size, control.clone());
-        let cfg = self
-            .store
-            .load_config()
-            .unwrap_or_else(|_| AppConfig::default_config());
 
         // 限速桶只在这里取一次，下载与上传两条分支共用同一个 `Arc`。
         //
