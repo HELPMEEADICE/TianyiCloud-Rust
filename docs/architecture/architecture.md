@@ -1,5 +1,7 @@
 # TianyiCloud-Rust 架构
 
+当前实现见[第二阶段架构](phase-2/architecture.md)、[依赖变化](phase-2/dependencies-after.md)与[托管验证](phase-2/testing.md)。下列审计与实施计划记录第一阶段。
+
 [审计基线](audit-before.md) · [实施计划](refactoring-plan.md) · [依赖图](dependencies-after.md) · [边界](module-boundaries.md) · [扩展](extension-guide.md) · [测试](testing.md) · [交付记录](refactoring-summary.md)
 
 应用对外仍是一个启动器和两个可选前端。五个 crate 已能隔离纯命令行构建和平台依赖。此次主要改变一次操作如何取得依赖、凭据和资源，以及异步结果由谁接收。
@@ -45,7 +47,7 @@ sequenceDiagram
 | 状态 | 所有者 | 写入与故障语义 |
 |---|---|---|
 | 配置和账号 | `ConfigStore` 的磁盘或内存后端 | 持锁重读，更新后在同目录独占创建临时文件、同步文件再替换。锁失败中止，解析异常先留档。内存后端只在克隆的存储句柄间共享。 |
-| 传输历史 | `TaskManager` 与 `task/persistence` | 按脏 ID 和删除集合合并，失败保留待刷数据。新任务登记出错向调用者报告。跨进程同一任务仍可能发生后写覆盖。 |
+| 传输历史 | `TaskManager` 与 `task/persistence` | 锁内校验各行修订，拒绝过期修改与删除。I/O 失败保留进度，显式命令失败向调用方报告。新执行持有 `TaskLease`，旧客户端不遵循租约。 |
 | 前台任务 | CLI `RunningJob`，GUI 当前任务的控制句柄 | CLI 超时析构时暂停，界面注销与关窗主动唤醒检查点。取消与暂停在下载断点上含义不同。 |
 | 挂载进程 | `RegisteredMount` 和 `MountHandle` | 停止、等待、按注册实例清理。超时返回错误，不能把尚未退出的驱动当作已卸载。 |
 | GUI 临时预览 | `PreviewFile` 与有界缓存 | 与挂载读路径隔离，修改过的本地文件留给用户。 |

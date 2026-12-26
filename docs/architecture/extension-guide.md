@@ -1,5 +1,7 @@
 # 扩展指南
 
+> 扩展时同时核对[第二阶段说明](phase-2/extension-guide.md)。
+
 ## 增加 CLI 命令或 GUI 操作
 
 1. 先区分输入是云端路径还是已经解析的对象。路径经 `Context` 和 `CloudPath` 处理，再进入 `CloudService`。GUI 可以直接使用列表返回的 `FileObject` 和当前视图。

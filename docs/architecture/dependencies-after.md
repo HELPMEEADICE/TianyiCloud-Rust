@@ -1,5 +1,7 @@
 # 依赖图与核对方法
 
+> 本文保留第一阶段记录。当前状态见[第二阶段说明](phase-2/dependencies-after.md)。
+
 和[基线图](dependencies-before.md)采用相同方向，箭头由调用方指向依赖。核对 `cargo metadata --locked --no-deps --format-version 1`、`cargo tree --locked`、目标 feature 与实际导入。下图只列关键第三方依赖，不展开全部传递依赖。
 
 ```mermaid

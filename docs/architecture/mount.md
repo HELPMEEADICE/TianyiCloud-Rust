@@ -53,6 +53,8 @@ flowchart TD
 
 `CloudFs::read` 统一处理目录拒绝、零长度和 EOF，负责直链与失效。`RangeReader` 限制并发、超时、重试和响应体大小，复用 core 的解析器。挂载要求唯一的 `Content-Range`、起止位置和总大小完全匹配、实际长度正确。拒绝 `200`，即使请求覆盖整个文件也要求 `206`。预读默认关闭，开启后完整校验再截断。成功统计包含实际收到的预读字节。地址调试输出和请求错误移除签名 URL。
 
+直链失效按被拒的地址实例处理，迟到的失败不会清掉后来刷新得到的结果。速率统计合并同一毫秒的读数，最多保留 3,001 个时间桶。Linux 的父关系使用 inode 引用，无引用候选单独索引。软上限不能强行回收内核仍在使用的节点。
+
 ## 平台、句柄与退出
 
 两个适配器都从驱动自己的同步线程进入挂载共用的 Tokio 运行时，云端回调超时 30 秒。业务代码不应在已有 Tokio 工作线程上嵌套调用 `runtime::block_on`。启动、停止和等待均为同步接口，GUI 需在界面线程之外执行。
@@ -75,4 +77,4 @@ flowchart TD
 
 * Windows 默认 `cargo test --locked -p tianyi-mount` 覆盖内存后端、本地 HTTP、目录和直链并发刷新、缓存失效、Range 异常响应、句柄快照、并发卸载及超时。`tests/scoped_session.rs` 使用隔离账号夹具。`tests/no_disk_cache_audit.rs` 扫描两个平台的生产源码，逐项核对允许的挂载目录和设备记录操作。
 * Windows 额外执行 `cargo test --locked -p tianyi-mount --lib isolated_winfsp_reads_and_cross_process_enumeration -- --ignored --nocapture`。真实驱动与本地模拟后端验证网络盘类型、重叠打开、独立进程枚举子目录、写入拒绝以及盘符释放。此用例跳过历史映射清理。未运行可能清理当前用户记录的另一项忽略测试和桌面恢复脚本，未使用真实账号或云端文件。
-* Windows 主机交叉检查 `x86_64-unknown-linux-gnu`。关闭默认 feature 时直接运行 `cargo check --locked -p tianyi-mount --no-default-features --all-targets --target x86_64-unknown-linux-gnu`。开启默认 FUSE 时，锁定的 `fuser 0.15.1` 构建脚本会检查宿主系统并在 Windows 上中止。仅在本地 `target` 下复制该版本并把构建脚本的系统检查改用 `CARGO_CFG_TARGET_OS`，通过 Cargo `paths` 覆盖执行 Clippy 和 `cargo test --no-run`。未变更库源码、仓库依赖或用户配置。交叉验证覆盖编译和链接，未运行 Linux 二进制或访问 `/dev/fuse`。在原生 Linux 上仍需使用仓库原始依赖运行测试并验证真实挂载。
+* 第二阶段在 GitHub 托管的 Ubuntu 上使用锁定的原始 fuser 和原生工具链。默认 FUSE 及无默认特性分开验证。可用时在隔离目录挂载模拟后端，成功标志和运行记录见[第二阶段验证](phase-2/testing.md)。第一阶段的交叉检查仅作历史记录。

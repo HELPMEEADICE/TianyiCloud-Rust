@@ -14,7 +14,7 @@
 | core / api | 登录 HTTP、密码和扫码流程、验证码、登录通知 | 不持有窗口，不把 Cookie、跳转 URL 或原始响应写到日志。 |
 | core / client、client/session | HTTP 连接池、登录凭据版本、刷新、派生视图 | 同一登录共享刷新结果。外部读取当前凭据用 `token()`，`account().token` 只是初始化快照。 |
 | core / client/requests、client/files | 请求签名、响应分类、端点和协议模型映射 | 只读和单次写入口分开。批量操作发起与查询完成状态是两个步骤。 |
-| core / service、service/files、cloudpath | 账号选择、恢复、切换、路径到对象 ID、目录遍历 | 服务状态短时加锁，网络请求前释放锁。`FileSession` 私有，避免将不同账号的源和目标混用。 |
+| core / service、service/files、cloudpath | 账号选择、恢复、切换、路径到对象 ID、目录遍历 | `FileSession::pinned` 为持有视图的前端提供 ID 操作。服务路径会话另带当前身份检查，网络请求前释放状态锁。 |
 | core / models、error | API 响应、展示无关的文件与账号数据、结构化错误 | 列表和搜索共用 `FileObject`，外部响应类型为兼容保留。应用自行决定可展示信息、翻译和退出码。 |
 | core / config、store、flock、fsutil | JSON 读写、坏文件留档、进程互斥、存储选择 | 优先使用事务式更新，整表保存只适合调用者确实拥有整份状态的情况。任务和挂载的业务合并策略由各自模块处理。 |
 | core / task、task/control、task/scope、task/persistence | 任务状态、执行实例控制、归属标记、脏记录合并 | `enqueue_batch` 成功后才调度。任务 ID 不能证明执行实例相同。 |
@@ -24,6 +24,8 @@
 | mount / mount、mount/worker、win、fuse_linux、inode | 平台选择、启动退出、回调、打开记录 | Windows 运行时加载，Linux 按目标编译。FFI 下的指针条件见源码和[挂载说明](mount.md)。 |
 
 ## 使用者需要知道的接口变化
+
+第二阶段新增 `FileChange`、`FileSession`、`TaskLease` 和需要确认落盘结果的命令入口。详见[接口与资源边界](phase-2/module-boundaries.md)。
 
 - `TianyiClient::with_store` 绑定凭据回写目标，`for_space` 派生视图，`read_with_refresh` 接受可安全再次调用的读闭包。`CloudService::open_scoped` 不改最近账号。`walk_files` 从已解析的目录 ID 开始，按广度优先顺序返回相对路径和元数据。
 - `transfer::UploadSource` 和 `MemoryUpload` 支持新来源，`upload_source` 接受泛型来源，旧的路径函数仍在。`parse_content_range` 提供共同解析，普通下载与挂载采用不同的兼容策略。

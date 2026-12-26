@@ -1,5 +1,7 @@
 # 重构交付记录
 
+> 本文保留第一阶段记录。当前状态见[第二阶段说明](phase-2/refactoring-summary.md)。
+
 独立分支 `refactor/architecture-decoupling`，起点为干净的 `main`，基准 `c7d5a4aea27a42bbe925c0484072694d0c096b15`。最后一笔代码变更为 `1a336be`。本文档随收尾提交归档。未合并主线。
 
 [审计](audit-before.md) · [计划](refactoring-plan.md) · [原依赖图](dependencies-before.md) · [当前依赖图](dependencies-after.md) · [架构与决策](architecture.md) · [公开接口](module-boundaries.md) · [扩展指南](extension-guide.md) · [验证与限制](testing.md)
