@@ -170,7 +170,18 @@ impl CloudService {
 
     /// 当前会话快照
     pub fn session(&self) -> SessionInfo {
-        let st = lock_or_recover(&self.state);
+        Self::snapshot(&lock_or_recover(&self.state))
+    }
+
+    fn snapshot_for(&self, client: &Arc<TianyiClient>) -> Result<SessionInfo> {
+        let state = lock_or_recover(&self.state);
+        if !Self::is_current(&state, client) {
+            return Err(Error::Session("当前账号或空间已经切换".into()));
+        }
+        Ok(Self::snapshot(&state))
+    }
+
+    fn snapshot(st: &State) -> SessionInfo {
         SessionInfo {
             authenticated: st.client.is_some() && !st.expired,
             expired: st.expired,
@@ -202,17 +213,18 @@ impl CloudService {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&cfg.last_account)
                     .to_owned();
-                *lock_or_recover(&self.state) = State {
+                let mut state = lock_or_recover(&self.state);
+                *state = State {
                     username,
                     ..Default::default()
                 };
-                return Ok(self.session());
+                return Ok(Self::snapshot(&state));
             }
             Err(e) => return Err(e),
         };
         let client = self.activate(cfg, acc);
         self.refresh_saved(&client).await;
-        Ok(self.session())
+        self.snapshot_for(&client)
     }
 
     /// 网络暂时不可达时保留已有签名凭据。明确失效时禁止记住该账号选择。
@@ -235,16 +247,16 @@ impl CloudService {
         let acc = self.saved_account(&cfg, Some(username), false)?;
         let client = self.activate(cfg, acc);
         self.refresh_saved(&client).await;
-        if self.session().expired {
+        if self.snapshot_for(&client)?.expired {
             return Err(Error::Session(format!("账号 {username} 的登录态已失效")));
         }
         self.store.update_config(|cfg| {
             let state = lock_or_recover(&self.state);
-            if Self::is_current(&state, &client) {
+            if Self::is_current(&state, &client) && !state.expired {
                 cfg.last_account.clone_from(&state.username);
             }
         })?;
-        Ok(self.session())
+        self.snapshot_for(&client)
     }
 
     /// 密码登录（成功后立即持久化）
@@ -289,8 +301,8 @@ impl CloudService {
         })?;
         self.store
             .update_config(|cfg| cfg.last_account = username.clone())?;
-        self.activate(cfg, acc);
-        Ok(self.session())
+        let client = self.activate(cfg, acc);
+        self.snapshot_for(&client)
     }
 
     /// 退出登录：只清「当前会话」与 last_account，不删已保存账号
@@ -486,6 +498,10 @@ mod tests {
         second.switch_space(Space::Personal).await.unwrap();
         assert!(previous.is_family());
         assert!(!second.require_client().unwrap().is_family());
+        assert!(matches!(
+            second.snapshot_for(&previous),
+            Err(Error::Session(_))
+        ));
         second.set_expired(&previous, true);
         assert!(!second.session().expired);
         let missing = second.restore(Some("absent")).await.unwrap();
