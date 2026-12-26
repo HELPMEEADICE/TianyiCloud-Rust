@@ -379,7 +379,10 @@ async fn failed_refresh_is_shared_without_replaying_reads_or_poisoning_the_next_
     let calls = AtomicUsize::new(0);
     let results = futures::future::join_all((0..8).map(|_| {
         client.read_with_refresh(|| async {
-            assert!(calls.fetch_add(1, Ordering::SeqCst) < 8, "unexpected replay");
+            assert!(
+                calls.fetch_add(1, Ordering::SeqCst) < 8,
+                "unexpected replay"
+            );
             ready.wait().await;
             Err::<(), _>(Error::Session("expired".into()))
         })
