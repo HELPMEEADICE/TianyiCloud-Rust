@@ -5,13 +5,13 @@
 //! 1. **真的挂载**：mount 走 tianyi_mount::mount::{prepare, mount}，然后前台阻塞；
 //! 2. **跨进程卸载**：挂载进程是前台阻塞的，别的进程只能通过配置文件与它通信——
 //!    注册表 <配置目录>/mounts.json 记录「谁挂在哪」，控制文件
-//!    <配置目录>/mounts/<key>.stop 表示「请卸载」，挂载进程有一个 300ms 轮询的监视线程；
-//! 3. **绝不留孤儿**：正常退出 / Ctrl+C / 父进程消失 / 甚至 --timeout 把 future 丢掉，
+//!    <配置目录>/mounts/<key>.stop 表示「请卸载」，挂载命令每 300ms 检查一次；
+//! 3. 正常退出、Ctrl+C、父进程消失或 --timeout 丢弃 future 时，
 //!    都会走到同一段收尾：卸载 + 删注册表项 + 删控制文件与状态快照。
 //!
 //! 关于「读写统计」的老实话：统计是**挂载进程内存里的**计数器，另一个进程读不到。
 //! 因此挂载进程每约 2 秒把一份 [MountStatus] 快照写到 mounts/<key>.status.json，
-//! mounts 子命令读这份快照——所以它显示的是「最多 2 秒前」的真实数字，而不是现编的 0。
+//! mounts 子命令读取最近一次成功保存的快照。
 //! 进程已经消失时快照会被标记为未挂载并在下一次 mounts 时清掉。
 //!
 //! 日志纪律：挂载层的错误消息可能带直链，进日志与进用户文案之前一律先过
@@ -20,24 +20,20 @@
 use crate::args::{MountArgs, UnmountArgs};
 use crate::cmd::Runner;
 use crate::error::{CliError, CliResult, ErrorCode};
-use crate::output::{Output, Printer};
+use crate::output::Output;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use tianyi_core::file::{format_size, format_speed};
 use tianyi_core::ConfigStore;
 use tianyi_mount::mount::{
-    self as mnt, backend_available, parse_mount_target, suggested_mount_point, MountHandle,
-    MountOptions, MountStatus, DRIVE_NO_ROOT_DIR, DRIVE_REMOTE,
+    self as mnt, backend_available, parse_mount_target, suggested_mount_point, MountOptions,
+    MountStatus, DRIVE_NO_ROOT_DIR, DRIVE_REMOTE,
 };
 use tianyi_mount::stats::scrub;
 
-/// 监视线程的轮询周期（控制文件 / 父进程号）
+/// 挂载命令检查控制文件与父进程号的周期
 const WATCH_TICK: Duration = Duration::from_millis(300);
-/// 一个检查周期切成几片：每片先看一眼停止标志，上层收尾时不必等满整周期
-const STOP_SLICES: u32 = 3;
 /// 每几个周期写一次状态快照（约 2 秒）
 const SNAPSHOT_EVERY: u32 = 7;
 mod registry;
@@ -90,84 +86,56 @@ fn yes_no(flag: bool) -> &'static str {
 // mount
 // ======================================================================
 
-/// future 被丢弃（例如 --timeout 触发取消）时也必须让挂载停下来
-///
-/// 只有监视线程会读这个标志，它每 100ms 看一眼，因此丢弃到卸载之间最多 100ms。
-struct StopOnDrop(Arc<AtomicBool>);
+/// 注册后、首次 await 前安装。超时会直接丢弃整个命令 future，不能把最后一个
+/// 句柄交给后台 wait 线程，也不能依赖正在关闭的 Tokio 运行时执行异步清理。
+struct RegisteredMount<'a, F: FnOnce() -> tianyi_mount::Result<()>> {
+    root: &'a Path,
+    record: &'a MountRecord,
+    unmount: Option<F>,
+}
 
-impl Drop for StopOnDrop {
+impl<'a, F: FnOnce() -> tianyi_mount::Result<()>> RegisteredMount<'a, F> {
+    fn register(root: &'a Path, record: &'a MountRecord, unmount: F) -> CliResult<Self> {
+        // 发布注册记录之前清理旧控制文件，避免误删刚到达的卸载请求。
+        with_registry(root, |list| {
+            let _ = std::fs::remove_file(control_path(root, &record.mount_point));
+            list.retain(|x| x.mount_point != record.mount_point);
+            list.push(record.clone());
+        })?;
+        Ok(Self {
+            root,
+            record,
+            unmount: Some(unmount),
+        })
+    }
+
+    fn finish(&mut self) -> tianyi_mount::Result<()> {
+        let Some(unmount) = self.unmount.take() else {
+            return Ok(());
+        };
+        let outcome = unmount();
+        cleanup_mounted(self.root, self.record);
+        outcome
+    }
+}
+
+impl<F: FnOnce() -> tianyi_mount::Result<()>> Drop for RegisteredMount<'_, F> {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-}
-
-struct Watcher {
-    root: PathBuf,
-    mount_point: String,
-    pid: u32,
-    handle: Arc<MountHandle>,
-    stop: Arc<AtomicBool>,
-    parent_pid: Option<u32>,
-    printer: Printer,
-}
-
-fn spawn_watcher(watcher: Watcher) -> std::io::Result<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name("tianyi-cli-mount-watch".to_string())
-        .spawn(move || watch(watcher))
-}
-
-/// 监视线程：控制文件 / 父进程 / 上层停止标志，任何一条命中就卸载
-fn watch(w: Watcher) {
-    let mut ticks: u32 = 0;
-    loop {
-        // 300ms 一个检查周期，但按 100ms 切片轮询停止标志：
-        // 上层收尾时不必等满一个周期才退出
-        let slice = WATCH_TICK / STOP_SLICES;
-        for _ in 0..STOP_SLICES {
-            if w.stop.load(Ordering::SeqCst) {
-                return;
-            }
-            std::thread::sleep(slice);
-        }
-        ticks = ticks.wrapping_add(1);
-        if ticks.is_multiple_of(SNAPSHOT_EVERY) {
-            write_snapshot(&snapshot_path(&w.root, &w.mount_point), &w.handle, w.pid).ok();
-        }
-        // 已经卸载（Ctrl+C 或上层收尾）：直接退出，收尾由上层负责
-        if !w.handle.status().mounted || w.stop.load(Ordering::SeqCst) {
-            return;
-        }
-        if control_path(&w.root, &w.mount_point).exists() {
-            w.printer
-                .diag(&format!("收到卸载请求（{}），正在卸载…", w.mount_point));
-            let _ = w.handle.unmount();
-            cleanup_mounted(&w.root, &w.mount_point, w.pid);
-            return;
-        }
-        if let Some(parent) = w.parent_pid {
-            if !pid_alive(parent) {
-                w.printer.diag(&format!(
-                    "父进程 {parent} 已退出：自动卸载 {}",
-                    w.mount_point
-                ));
-                let _ = w.handle.unmount();
-                cleanup_mounted(&w.root, &w.mount_point, w.pid);
-                return;
-            }
+        if let Err(error) = self.finish() {
+            log::warn!("取消挂载时卸载失败：{}", error.brief());
         }
     }
 }
 
-/// 清掉这一次挂载留下的所有痕迹（幂等，正常退出与监视线程都会调用）
-fn cleanup_mounted(root: &Path, mount_point: &str, pid: u32) {
-    let _ = std::fs::remove_file(control_path(root, mount_point));
-    let _ = std::fs::remove_file(snapshot_path(root, mount_point));
-    let wanted = mount_point.to_string();
+// 注册表与控制文件归同一次挂载所有。延迟清理的旧命令不能删除新挂载的文件。
+fn cleanup_mounted(root: &Path, record: &MountRecord) {
     if let Err(e) = with_registry(root, |list| {
-        list.retain(|x| !(x.pid == pid && x.mount_point == wanted));
+        if list.contains(record) {
+            list.retain(|x| x != record);
+            let _ = std::fs::remove_file(control_path(root, &record.mount_point));
+            let _ = std::fs::remove_file(snapshot_path(root, &record.mount_point));
+        }
     }) {
-        // 清不掉也不能崩：留在注册表里的条目下次 mounts / unmount 会按 PID 判死并回收
         log::warn!("清理挂载注册表失败（下次 mounts 会自动回收）：{e}");
     }
 }
@@ -299,11 +267,11 @@ pub async fn mount(r: &mut Runner, args: MountArgs) -> CliResult<Output> {
     // 不能和 CLI 的交互状态互相污染（见 tianyi_mount::session 的设计说明）
     let store = ConfigStore::open_at(root.clone())?;
     let (_cloud_session, fs) = mnt::prepare(store, &options).map_err(map_mount_error)?;
-    let handle = Arc::new(mnt::mount(fs, options.clone()).map_err(map_mount_error)?);
+    let handle = mnt::mount(fs, options).map_err(map_mount_error)?;
 
     let mount_point = handle.mount_point();
     let pid = std::process::id();
-    let printer = r.ctx.printer.clone();
+    let printer = &r.ctx.printer;
     let status = handle.status();
     let record = MountRecord {
         mount_point: mount_point.clone(),
@@ -313,19 +281,11 @@ pub async fn mount(r: &mut Runner, args: MountArgs) -> CliResult<Output> {
         pid,
         started_at_unix: status.started_at_unix,
     };
-    // 注册失败 = 别的进程卸载时找不到它 = 变成孤儿卷：立刻卸载，不留半吊子挂载
-    let registered = with_registry(&root, |list| {
-        list.retain(|x| x.mount_point != mount_point);
-        list.push(record.clone());
-    });
-    if let Err(e) = registered {
-        let _ = handle.unmount();
-        return Err(e);
-    }
-    // 上一次挂载（崩溃残留）留下的控制文件必须先删掉，否则刚挂上就被自己卸载
+    // 注册失败时局部 handle 直接析构，按 MountHandle 的默认策略卸载。
+    let mut guard = RegisteredMount::register(&root, &record, || handle.unmount())?;
     let control = control_path(&root, &mount_point);
-    let _ = std::fs::remove_file(&control);
-    write_snapshot(&snapshot_path(&root, &mount_point), &handle, pid).ok();
+    let snapshot = snapshot_path(&root, &mount_point);
+    write_snapshot(&snapshot, &handle, pid).ok();
 
     #[cfg(windows)]
     let drive_type = Some(probe_drive_type(&mount_point).await);
@@ -343,66 +303,37 @@ pub async fn mount(r: &mut Runner, args: MountArgs) -> CliResult<Output> {
         }
     }
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let guard = StopOnDrop(Arc::clone(&stop));
-    let watcher = match spawn_watcher(Watcher {
-        root: root.clone(),
-        mount_point: mount_point.clone(),
-        pid,
-        handle: Arc::clone(&handle),
-        stop: Arc::clone(&stop),
-        parent_pid: args.parent_pid,
-        printer: printer.clone(),
-    }) {
-        Ok(w) => w,
-        Err(e) => {
-            let _ = handle.unmount();
-            cleanup_mounted(&root, &mount_point, pid);
-            drop(guard);
-            return Err(CliError::new(
-                ErrorCode::MountFailed,
-                format!("启动挂载监视线程失败（已卸载）：{e}"),
-            ));
-        }
-    };
-
-    // 前台阻塞：Tokio 的 worker 不能被 wait() 占住，否则 Ctrl+C 处理也会跟着卡
-    let hub = Arc::clone(&r.hub);
-    let mut waiter = {
-        let handle = Arc::clone(&handle);
-        tokio::task::spawn_blocking(move || handle.wait())
-    };
-    let mut interrupted = false;
+    // 所有停止原因都在同一个 future 中汇合，不留后台轮询或额外句柄。
+    let mut ticks = 0u32;
+    let interrupt = r.hub.interrupted_signal();
+    tokio::pin!(interrupt);
     loop {
-        if interrupted {
-            if let Err(e) = (&mut waiter).await {
-                log::debug!("等待挂载线程退出失败：{e}");
-            }
-            break;
-        }
         tokio::select! {
-            res = &mut waiter => {
-                if let Err(e) = res {
-                    log::debug!("等待挂载线程退出失败：{e}");
-                }
+            _ = &mut interrupt => {
+                printer.diag("收到中断：正在卸载挂载…");
                 break;
             }
-            _ = hub.interrupted_signal() => {
-                interrupted = true;
-                printer.diag("收到中断：正在卸载挂载…");
-                if let Err(e) = handle.unmount() {
-                    printer.diag(&format!("卸载失败：{}", scrub(&e.to_string())));
-                }
+            _ = tokio::time::sleep(WATCH_TICK) => {}
+        }
+        if !handle.status().mounted {
+            break;
+        }
+        if control.exists() {
+            printer.diag(&format!("收到卸载请求（{mount_point}），正在卸载…"));
+            break;
+        }
+        if let Some(parent) = args.parent_pid {
+            if !pid_alive(parent) {
+                printer.diag(&format!("父进程 {parent} 已退出：自动卸载 {mount_point}"));
+                break;
             }
         }
+        ticks = ticks.wrapping_add(1);
+        if ticks.is_multiple_of(SNAPSHOT_EVERY) {
+            write_snapshot(&snapshot, &handle, pid).ok();
+        }
     }
-
-    // 收尾：卸载（幂等）+ 让监视线程退出 + 清注册表与控制文件
-    let unmount = handle.unmount().map_err(map_mount_error);
-    drop(guard);
-    let _ = watcher.join();
-    cleanup_mounted(&root, &mount_point, pid);
-    unmount?;
+    guard.finish().map_err(map_mount_error)?;
 
     let final_status = handle.status();
     let mut data = status_value(&final_status, pid, drive_type);
@@ -478,7 +409,7 @@ pub async fn unmount(r: &mut Runner, args: UnmountArgs) -> CliResult<Output> {
     };
     if !pid_alive(record.pid) {
         // 陈旧记录：清理掉，然后明确报告「本来就没在挂载」
-        cleanup_mounted(&root, &record.mount_point, record.pid);
+        cleanup_mounted(&root, &record);
         return Err(not_mounted(&requested, &root, Some(record.pid)));
     }
 
@@ -521,7 +452,7 @@ pub async fn unmount(r: &mut Runner, args: UnmountArgs) -> CliResult<Output> {
     }
 
     // 目标进程已经退出：把它没来得及清的那部分也补上（幂等）
-    cleanup_mounted(&root, &record.mount_point, record.pid);
+    cleanup_mounted(&root, &record);
     let waited_ms = began.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     r.ctx.printer.diag(&format!(
         "{} 已卸载（挂载进程 {} 退出，等待 {waited_ms} 毫秒）",
@@ -643,14 +574,7 @@ pub fn mounts(r: &Runner) -> CliResult<Output> {
         items.push(value);
         if !alive {
             stale.push(record.mount_point.clone());
-        }
-    }
-    if !stale.is_empty() {
-        for mount_point in &stale {
-            cleanup_mounted(&root, mount_point, 0);
-        }
-        if let Err(e) = with_registry(&root, |list| list.retain(|x| pid_alive(x.pid))) {
-            log::warn!("清理陈旧挂载记录失败：{e}");
+            cleanup_mounted(&root, record);
         }
     }
     let count = items.len();
@@ -689,6 +613,70 @@ mod tests {
             pid,
             started_at_unix: 1_700_000_000,
         }
+    }
+
+    #[tokio::test]
+    async fn timeout_unmounts_before_removing_registry_and_control_files() {
+        let r = runner();
+        let root = r.ctx.config_root();
+        let item = record("Z:", std::process::id());
+        let control = control_path(root, "Z:");
+        let snapshot = snapshot_path(root, "Z:");
+        std::fs::create_dir_all(mounts_dir(root)).unwrap();
+        std::fs::write(&control, b"old").unwrap();
+        let mut calls = 0;
+        let command = async {
+            let _guard = RegisteredMount::register(root, &item, || {
+                calls += 1;
+                assert!(control.exists() && snapshot.exists());
+                assert!(read_registry(root).unwrap().contains(&item));
+                Ok(())
+            })?;
+            assert!(!control.exists());
+            std::fs::write(&control, b"current")?;
+            std::fs::write(&snapshot, b"current")?;
+            std::future::pending::<CliResult<()>>().await
+        };
+        let err = crate::context::with_timeout(Some(Duration::ZERO), command)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert_eq!(calls, 1);
+        assert!(!control.exists() && !snapshot.exists());
+        assert!(read_registry(root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn explicit_unmount_reports_failure_once_and_preserves_new_registration() {
+        let r = runner();
+        let root = r.ctx.config_root();
+        let first = record("Z:", 111);
+        let second = record("Z:", 222);
+        let mut calls = 0;
+        {
+            let mut guard = RegisteredMount::register(root, &first, || {
+                calls += 1;
+                Err(tianyi_mount::Error::Timeout(Duration::ZERO))
+            })
+            .unwrap();
+            assert!(matches!(
+                guard.finish(),
+                Err(tianyi_mount::Error::Timeout(_))
+            ));
+            assert!(read_registry(root).unwrap().is_empty());
+        }
+        assert_eq!(calls, 1);
+
+        let _second = RegisteredMount::register(root, &second, || Ok(())).unwrap();
+        std::fs::create_dir_all(mounts_dir(root)).unwrap();
+        let control = control_path(root, "Z:");
+        let snapshot = snapshot_path(root, "Z:");
+        std::fs::write(&control, b"new").unwrap();
+        std::fs::write(&snapshot, b"new").unwrap();
+        cleanup_mounted(root, &first);
+        assert_eq!(read_registry(root).unwrap(), vec![second.clone()]);
+        assert_eq!(std::fs::read(control).unwrap(), b"new");
+        assert_eq!(std::fs::read(snapshot).unwrap(), b"new");
     }
 
     #[test]
