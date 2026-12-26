@@ -8,12 +8,18 @@ use serde::Deserialize;
 use std::future::Future;
 use std::sync::Mutex;
 
+#[derive(Clone, Copy)]
+enum RefreshFailure {
+    Expired,
+    Transient,
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
     token: TokenInfo,
     generation: u64,
     // 同一轮的等待者共享失败，之后的新请求可以再试。
-    failure: Option<bool>,
+    failure: Option<RefreshFailure>,
 }
 
 pub(super) struct Session {
@@ -55,15 +61,7 @@ impl Session {
         };
         // 只按创建客户端时绑定的账号写回。另一个进程重新登录或删除账号后，旧响应不得覆盖。
         let write = tokio::task::spawn_blocking(move || {
-            store.update_accounts(|accounts| {
-                if let Some(account) = accounts.find_mut(&username) {
-                    if account.token == previous {
-                        account.token = next;
-                        return true;
-                    }
-                }
-                false
-            })
+            store.replace_token(&username, Some(&previous), &next)
         })
         .await;
         match write {
@@ -115,8 +113,12 @@ impl TianyiClient {
             let cache = lock_or_recover(&self.session.cache);
             if cache.generation != generation {
                 return match cache.failure {
-                    Some(true) => Err(Error::Session("已保存的凭据已失效".into())),
-                    Some(false) => Err(Error::Api("本轮刷新失败，稍后重试".into())),
+                    Some(RefreshFailure::Expired) => {
+                        Err(Error::Session("已保存的凭据已失效".into()))
+                    }
+                    Some(RefreshFailure::Transient) => {
+                        Err(Error::Api("本轮刷新失败，稍后重试".into()))
+                    }
                     None => Ok(()),
                 };
             }
@@ -124,7 +126,13 @@ impl TianyiClient {
         let result = self.renew_session().await;
         let mut cache = lock_or_recover(&self.session.cache);
         cache.generation = cache.generation.wrapping_add(1);
-        cache.failure = result.as_ref().err().map(Error::is_session_invalid);
+        cache.failure = result.as_ref().err().map(|e| {
+            if e.is_session_invalid() {
+                RefreshFailure::Expired
+            } else {
+                RefreshFailure::Transient
+            }
+        });
         result
     }
 

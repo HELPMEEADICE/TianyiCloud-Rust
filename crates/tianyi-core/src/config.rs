@@ -222,6 +222,22 @@ pub struct Accounts {
 }
 
 impl Accounts {
+    pub(crate) fn replace_token(
+        &mut self,
+        username: &str,
+        previous: Option<&TokenInfo>,
+        token: &TokenInfo,
+    ) -> bool {
+        let Some(account) = self.find_mut(username) else {
+            return false;
+        };
+        if previous.is_some_and(|old| old != &account.token) {
+            return false;
+        }
+        account.token.clone_from(token);
+        true
+    }
+
     pub fn find(&self, username: &str) -> Option<&AccountConfig> {
         self.accounts.iter().find(|a| a.username == username)
     }
@@ -393,11 +409,22 @@ impl AppStore {
 
     /// 保存单个账号的 token 信息
     pub fn save_token(&self, username: &str, token: &TokenInfo) -> Result<()> {
-        self.update_accounts(|accounts| {
-            if let Some(acc) = accounts.find_mut(username) {
-                acc.token = token.clone();
-            }
-        })
+        self.replace_token(username, None, token).map(|_| ())
+    }
+
+    pub(crate) fn replace_token(
+        &self,
+        username: &str,
+        previous: Option<&TokenInfo>,
+        token: &TokenInfo,
+    ) -> Result<bool> {
+        let guard = Self::lock(&self.accounts_path)?;
+        let mut accounts = self.read_accounts(Some(&guard))?;
+        if !accounts.replace_token(username, previous, token) {
+            return Ok(false);
+        }
+        self.write_accounts(&accounts)?;
+        Ok(true)
     }
 }
 

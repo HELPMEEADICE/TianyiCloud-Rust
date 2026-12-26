@@ -241,11 +241,22 @@ impl ConfigStore {
 
     /// 写入单个账号的 token（会话刷新后的回写）
     pub fn save_token(&self, username: &str, token: &TokenInfo) -> Result<()> {
-        self.update_accounts(|accounts| {
-            if let Some(acc) = accounts.find_mut(username) {
-                acc.token = token.clone();
-            }
-        })
+        self.replace_token(username, None, token).map(|_| ())
+    }
+
+    /// 凭据仍等于发起请求时的值才写盘。账号已删除或重新登录时不创建或改写账号文件。
+    pub(crate) fn replace_token(
+        &self,
+        username: &str,
+        previous: Option<&TokenInfo>,
+        token: &TokenInfo,
+    ) -> Result<bool> {
+        match &self.backend {
+            Backend::Disk(store) => store.replace_token(username, previous, token),
+            Backend::Memory(mem) => Ok(lock_or_recover(mem)
+                .1
+                .replace_token(username, previous, token)),
+        }
     }
 }
 
@@ -407,5 +418,33 @@ mod tests {
         assert!(!dir.join("accounts.json").exists());
         assert!(store.load_config().unwrap().last_account.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_token_update_is_a_physical_noop() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = ConfigStore::open_at(root.clone()).unwrap();
+        let path = root.join("accounts.json");
+        let old = TokenInfo::default();
+        let new = TokenInfo {
+            session_key: "new-session".into(),
+            ..Default::default()
+        };
+        assert!(!store.replace_token("offline", Some(&old), &new).unwrap());
+        assert!(!path.exists());
+        store
+            .update_accounts(|table| {
+                table.upsert(crate::AccountConfig {
+                    username: "offline".into(),
+                    token: new.clone(),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        let original = format!("{}\n  ", std::fs::read_to_string(&path).unwrap());
+        std::fs::write(&path, &original).unwrap();
+        assert!(!store.replace_token("offline", Some(&old), &old).unwrap());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
