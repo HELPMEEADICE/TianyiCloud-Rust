@@ -24,7 +24,7 @@ flowchart TD
     Download --> Client["TianyiClient"]
     Protocol --> Client
     Folder --> Client
-    Download --> Control["task::TransferControl"]
+    Download --> Control["task/control · TransferControl 和 ProgressCallback"]
     Upload --> Control
     Reader["mount::reader"] --> Parser["transfer::parse_content_range"]
     Download --> Parser
@@ -47,6 +47,10 @@ flowchart TD
 | CLI `for_foreground` 调用 `pause` | 返回 `Error::Paused`，普通下载保留前缀 | 再次运行任务并创建控制器 |
 | 退出或登出调用 `suspend` | 唤醒已挂起检查点，结束本次实例，保留下载前缀 | 使用新实例 |
 | 用户调用 `cancel` | 返回 `Error::Canceled`，普通下载尝试删除本次临时文件 | 已取消实例不可恢复 |
+
+控制信号和进度回调在 [task/control](../../crates/tianyi-core/src/task/control.rs) 中定义。公开的 `task::TransferControl` 和 `transfer::ProgressCallback` 导入路径不变。CLI 第一次 Ctrl+C 请求暂停。如果在入口或首个检查点确认前收到第二次 Ctrl+C，则取消优先。确认后其他分片遵守同一结果，迟到的按键不能把已保留的断点改为取消。
+
+只有正在下载的实例接收到取消并执行清理时才会尝试删除当前前缀。`task cancel` 和 GUI 中没有活跃控制器的取消只修改任务记录，不能终止另一进程的传输或删除其断点。
 
 暂停与取消是协作式的。进入单文件传输前已暂停或取消会直接返回对应结果。进行中的网络请求、限速等待和文件操作可能延迟响应。暂停无法撤销已经提交的远端写入。活跃上传在同一 future 恢复时保留会话，进程退出后需重新计算摘要并初始化。未假设服务端允许跨会话复用分片。
 

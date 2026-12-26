@@ -17,7 +17,7 @@
 | core / service、service/files、cloudpath | 账号选择、恢复、切换、路径到对象 ID、目录遍历 | 服务状态短时加锁，网络请求前释放锁。`FileSession` 私有，避免将不同账号的源和目标混用。 |
 | core / models、error | API 响应、展示无关的文件与账号数据、结构化错误 | 列表和搜索共用 `FileObject`，外部响应类型为兼容保留。应用自行决定可展示信息、翻译和退出码。 |
 | core / config、store、flock、fsutil | JSON 读写、坏文件留档、进程互斥、存储选择 | 优先使用事务式更新，整表保存只适合调用者确实拥有整份状态的情况。任务和挂载的业务合并策略由各自模块处理。 |
-| core / task、task/scope、task/persistence | 任务状态、执行实例控制、归属标记、脏记录合并 | `enqueue_batch` 成功后才调度。任务 ID 不能证明执行实例相同。 |
+| core / task、task/control、task/scope、task/persistence | 任务状态、执行实例控制、归属标记、脏记录合并 | `enqueue_batch` 成功后才调度。任务 ID 不能证明执行实例相同。 |
 | core / job、transfer、ratelimit | 一次传输的参数、进度、结果、来源、分片、协议、速率和断点 | 作业使用已绑定的账号和空间，不负责窗口或命令输出。完整文件摘要和分片摘要不能省略。 |
 | core / crypto、torrent | 既有协议签名、摘要及 CAS 格式 | 保留算法和文件格式，合并重复的分片摘要汇总。 |
 | mount / session、fs、reader、meta、cache | 后端端口、文件语义、Range 读取、目录和直链快照 | 测试后端无需操作系统驱动。元数据有容量与有效期，内容不写盘。 |

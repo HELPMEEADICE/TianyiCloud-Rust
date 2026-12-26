@@ -43,6 +43,8 @@ flowchart LR
   CLI --> J
   J --> T[TaskManager]
   J --> X[transfer 调度]
+  X --> TC[task/control 检查点与进度回调]
+  X --> TS[task/scope 归属标记]
   X --> U[UploadSource]
   X --> P[传输协议]
   P --> C
@@ -66,6 +68,6 @@ flowchart LR
   M --> S
 ```
 
-这是职责图。为兼容现有 Rust 调用方，多个子模块仍以同一类型的不同 `impl` 暴露方法。`task` 和 `transfer` 在类型上仍互相引用控制器和进度回调，`job` 汇合作业状态与传输结果；上图省略了这些类型引用。`CloudService` 不持有 GUI、平台句柄或运行时。GUI 的保活任务通过弱引用取得控制器，运行时由外层拥有。没有使用进程级登录单例。
+这是职责图。为兼容现有 Rust 调用方，多个子模块仍以同一类型的不同 `impl` 暴露方法。`transfer` 使用 `task/control` 的控制器和进度回调，原路径 `transfer::ProgressCallback` 通过重导出兼容。任务模块不再引用传输实现。`job` 汇合作业状态与传输结果。`CloudService` 不持有 GUI、平台句柄或运行时。GUI 的保活任务通过弱引用取得控制器，运行时由外层拥有。没有使用进程级登录单例。
 
 当前 Windows 下默认应用的 `cargo tree` 仍含 Slint。使用 `cargo tree --locked -p tianyi-app --no-default-features --features cli` 检查时，`slint|winit|arboard|rfd` 均未命中。FUSE 依赖只出现在 Linux 的相应配置。跨平台编译限制见[测试记录](testing.md)。
