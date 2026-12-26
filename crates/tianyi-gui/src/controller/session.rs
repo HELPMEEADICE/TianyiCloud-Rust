@@ -637,7 +637,7 @@ impl Controller {
 
     pub(super) fn logout(self: &Arc<Self>) {
         // 终止进行中的登录与传输
-        self.login.invalidate();
+        let gen = self.login.invalidate();
         self.directory.invalidate();
         self.search.invalidate();
         self.space_gen.fetch_add(1, Ordering::SeqCst);
@@ -657,7 +657,7 @@ impl Controller {
             self.tasks.transition(id, TaskStatus::Paused);
         }
         lock_or_recover(&self.rate_samples).clear();
-        *lock_or_recover(&self.client) = None;
+        let previous = lock_or_recover(&self.client).take();
         *lock_or_recover(&self.folder_id) = ROOT_FOLDER_ID.to_string();
         lock_or_recover(&self.path_stack).clear();
         self.clear_entries();
@@ -665,8 +665,20 @@ impl Controller {
         *lock_or_recover(&self.pending_upload_refresh) = None;
         *lock_or_recover(&self.last_snapshot) = Vec::new();
         self.force_publish.store(true, Ordering::SeqCst);
-        let _ = self.store.update_config(|cfg| cfg.last_account.clear());
-        self.refresh_saved_accounts();
+        let this = Arc::clone(self);
+        self.backend.spawn_blocking(move || {
+            if let Some(client) = previous {
+                let username = client.account().username;
+                if let Err(e) = this.store.update_config(|cfg| {
+                    if this.login.current() == gen {
+                        cfg.clear_last_account_if(&username);
+                    }
+                }) {
+                    log::warn!("退出后保存最近账号失败：{e}");
+                }
+            }
+            this.refresh_saved_accounts();
+        });
         self.set_ui_state(|ui| {
             ui.set_logged_in(false);
             ui.set_links(slint::ModelRc::default());

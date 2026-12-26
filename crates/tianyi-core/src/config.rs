@@ -39,6 +39,13 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    /// 在 update_config 的写锁内调用，旧会话退出时保留另一实例刚选择的账号。
+    pub fn clear_last_account_if(&mut self, username: &str) {
+        if self.last_account.trim() == username {
+            self.last_account.clear();
+        }
+    }
+
     /// 当前配置结构版本（落盘时写入的版本号）
     ///
     /// 迁移链：

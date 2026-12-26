@@ -309,9 +309,13 @@ impl CloudService {
     ///
     /// 与 GUI 的行为保持一致：用户点退出后再进来，仍能在账号列表里一键切回。
     pub fn logout(&self) -> Result<SessionInfo> {
-        *lock_or_recover(&self.state) = State::default();
-        self.store.update_config(|cfg| cfg.last_account.clear())?;
-        Ok(self.session())
+        let previous = std::mem::take(&mut *lock_or_recover(&self.state));
+        self.store.update_config(|cfg| {
+            if lock_or_recover(&self.state).client.is_none() {
+                cfg.clear_last_account_if(&previous.username);
+            }
+        })?;
+        Ok(SessionInfo::default())
     }
 
     /// 切换到指定云空间（家庭云会先取到 familyId）
@@ -504,6 +508,11 @@ mod tests {
         ));
         second.set_expired(&previous, true);
         assert!(!second.session().expired);
+        assert!(!second.logout().unwrap().authenticated);
+        assert_eq!(
+            first.store().load_config().unwrap().last_account,
+            "offline-a"
+        );
         let missing = second.restore(Some("absent")).await.unwrap();
         assert_eq!(missing.username, "absent");
         assert!(!missing.authenticated);
@@ -520,6 +529,8 @@ mod tests {
             .find("offline-b")
             .unwrap()
             .is_family());
+        assert!(!first.logout().unwrap().authenticated);
+        assert!(first.store().load_config().unwrap().last_account.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
