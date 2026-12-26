@@ -1,5 +1,53 @@
 use super::*;
 
+#[tokio::test]
+async fn negative_cloud_size_never_creates_or_replaces_a_target() {
+    let mut client = test_client();
+    client.api_base = "http://127.0.0.1:1".into();
+    let dir = tmp_dir("negative-size");
+    let existing = dir.join("existing");
+    std::fs::write(&existing, b"keep").unwrap();
+    let absent = dir.join("absent").join("result");
+    for (size, dest) in [(-1, &existing), (i64::MIN, &absent)] {
+        let file = crate::FileObject {
+            id: "fixed".into(),
+            size,
+            ..Default::default()
+        };
+        let result = download(
+            &client,
+            &file,
+            dest,
+            &DownloadOptions::default(),
+            Arc::new(|_| panic!("unexpected progress")),
+            &TransferControl::new(),
+        )
+        .await;
+        assert!(matches!(result, Err(crate::Error::InvalidRequest(_))));
+    }
+    assert_eq!(std::fs::read(existing).unwrap(), b"keep");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+    let empty = crate::FileObject {
+        id: "empty".into(),
+        md5: crypto::md5_hex(b""),
+        ..Default::default()
+    };
+    let outcome = download(
+        &client,
+        &empty,
+        &absent,
+        &DownloadOptions::default(),
+        Arc::new(|n| assert_eq!(n, 0)),
+        &TransferControl::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, DownloadOutcome::Completed);
+    assert_eq!(std::fs::metadata(absent).unwrap().len(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 async fn denied_range(status: u16) -> (String, tokio::task::JoinHandle<Option<(u64, u64)>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

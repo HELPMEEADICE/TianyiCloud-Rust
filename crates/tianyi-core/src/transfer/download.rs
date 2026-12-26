@@ -155,10 +155,13 @@ pub async fn download(
     progress: ProgressCallback,
     control: &TransferControl,
 ) -> Result<DownloadOutcome> {
+    // 负值不能视作空文件，否则会直接走离线发布路径并覆盖已有目标。
+    let size = u64::try_from(file.size)
+        .map_err(|_| Error::InvalidRequest("下载文件大小不能为负数".into()))?;
     download_impl(
         client,
         DownloadSource::Cloud(file),
-        file.size.max(0) as u64,
+        size,
         dest_path,
         opts,
         progress,
