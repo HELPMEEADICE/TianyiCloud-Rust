@@ -42,6 +42,8 @@
 mod cache;
 pub mod error;
 pub mod fs;
+#[cfg(any(test, all(target_os = "linux", feature = "fuse")))]
+mod inode;
 pub mod meta;
 pub mod mount;
 pub mod paths;
