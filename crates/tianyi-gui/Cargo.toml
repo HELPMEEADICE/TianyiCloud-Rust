@@ -17,9 +17,7 @@ tianyi-mount = { path = "../tianyi-mount" }
 slint = { version = "1.17", features = ["unstable-winit-030", "accessibility"] }
 tokio.workspace = true
 reqwest.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true

@@ -23,11 +23,9 @@ tianyi-core = { path = "../tianyi-core" }
 tokio.workspace = true
 reqwest.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
 futures.workspace = true
-bytes.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 

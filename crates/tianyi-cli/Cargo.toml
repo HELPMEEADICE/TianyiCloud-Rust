@@ -17,14 +17,10 @@ tianyi-core = { path = "../tianyi-core" }
 # windows-sys / winreg（WinFsp 是运行时动态加载），不会把任何图形依赖带进 CLI。
 tianyi-mount = { path = "../tianyi-mount" }
 tokio.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
-anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true
-dirs.workspace = true
 chrono.workspace = true
 base64.workspace = true
 # 类型安全的参数解析：不知名参数、缺值、类型错误都由它统一报错并给帮助

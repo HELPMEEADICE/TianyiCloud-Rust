@@ -24,7 +24,6 @@ regex.workspace = true
 log.workspace = true
 dirs.workspace = true
 futures.workspace = true
-tokio-util.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 rand.workspace = true
