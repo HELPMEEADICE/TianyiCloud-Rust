@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 /// 速度统计的滑动窗口长度
 const SPEED_WINDOW: Duration = Duration::from_secs(3);
+/// 同一毫秒内完成的读取合并，窗口边界误差小于 1ms。
+const SAMPLE_SPAN: Duration = Duration::from_millis(1);
 
 #[derive(Debug, Default)]
 pub struct ReadStats {
@@ -21,10 +23,44 @@ struct Inner {
     bytes_total: u64,
     requests: u64,
     errors: u64,
-    /// (采样时刻, 该时刻读到的字节数)
-    window: VecDeque<(Instant, u64)>,
+    window: SpeedWindow,
     last_error: Option<String>,
-    last_error_at: Option<Instant>,
+}
+
+/// 相邻采样点至少间隔 1ms，三秒内最多保留 3001 个条目，与每秒读取次数无关。
+#[derive(Debug, Default)]
+struct SpeedWindow {
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl SpeedWindow {
+    fn record(&mut self, now: Instant, bytes: u64) {
+        self.prune(now);
+        if let Some((at, total)) = self.samples.back_mut() {
+            if now.duration_since(*at) < SAMPLE_SPAN {
+                *total = total.saturating_add(bytes);
+                return;
+            }
+        }
+        self.samples.push_back((now, bytes));
+    }
+
+    fn bytes_per_sec(&mut self, now: Instant) -> f64 {
+        self.prune(now);
+        let values = self.samples.iter().map(|(_, b)| *b);
+        let bytes = values.fold(0, u64::saturating_add);
+        bytes as f64 / SPEED_WINDOW.as_secs_f64()
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while self
+            .samples
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) > SPEED_WINDOW)
+        {
+            self.samples.pop_front();
+        }
+    }
 }
 
 /// 统计快照（可序列化：CLI 的 `--json` 与 GUI 都直接用它）
@@ -52,30 +88,24 @@ impl ReadStats {
         let mut g = self.lock();
         g.bytes_total = g.bytes_total.saturating_add(bytes);
         g.requests = g.requests.saturating_add(1);
-        let now = Instant::now();
-        g.window.push_back((now, bytes));
-        prune(&mut g.window, now);
+        g.window.record(Instant::now(), bytes);
     }
 
     /// 记一次失败（消息会先脱敏再保存）
     pub fn record_error(&self, message: impl Into<String>) {
+        let message = scrub(&message.into());
         let mut g = self.lock();
         g.errors = g.errors.saturating_add(1);
-        g.last_error = Some(scrub(&message.into()));
-        g.last_error_at = Some(Instant::now());
+        g.last_error = Some(message);
     }
 
     pub fn snapshot(&self) -> StatsSnapshot {
         let mut g = self.lock();
-        let now = Instant::now();
-        prune(&mut g.window, now);
-        let window_bytes: u64 = g.window.iter().map(|(_, b)| *b).sum();
-        let seconds = SPEED_WINDOW.as_secs_f64();
         StatsSnapshot {
             bytes_total: g.bytes_total,
             requests: g.requests,
             errors: g.errors,
-            bytes_per_sec: window_bytes as f64 / seconds,
+            bytes_per_sec: g.window.bytes_per_sec(Instant::now()),
             last_error: g.last_error.clone(),
         }
     }
@@ -84,21 +114,10 @@ impl ReadStats {
     pub fn clear_last_error(&self) {
         let mut g = self.lock();
         g.last_error = None;
-        g.last_error_at = None;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-fn prune(window: &mut VecDeque<(Instant, u64)>, now: Instant) {
-    while let Some((at, _)) = window.front() {
-        if now.duration_since(*at) > SPEED_WINDOW {
-            window.pop_front();
-        } else {
-            break;
-        }
     }
 }
 
@@ -115,6 +134,34 @@ pub fn scrub(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speed_window_bounds_bursts_and_expires_without_sleeping() {
+        let start = Instant::now();
+        let mut window = SpeedWindow::default();
+        for tick in 0..=3000 {
+            let at = start + SAMPLE_SPAN * tick;
+            window.record(at, 2);
+            window.record(at, 1);
+        }
+        let end = start + SPEED_WINDOW;
+        assert_eq!(window.samples.len(), 3001);
+        assert_eq!(window.bytes_per_sec(end), 3001.0);
+        assert_eq!(window.bytes_per_sec(end + SAMPLE_SPAN), 3000.0);
+        assert_eq!(window.bytes_per_sec(end + SPEED_WINDOW + SAMPLE_SPAN), 0.0);
+        assert!(window.samples.is_empty());
+    }
+
+    #[test]
+    fn speed_samples_saturate_without_wrapping() {
+        let mut window = SpeedWindow::default();
+        let start = Instant::now();
+        window.record(start, u64::MAX);
+        window.record(start, 1);
+        let end = start + SAMPLE_SPAN;
+        window.record(end, 1);
+        assert_eq!(window.bytes_per_sec(end), u64::MAX as f64 / 3.0);
+    }
 
     #[test]
     fn counts_and_speed_are_reported() {
