@@ -65,13 +65,10 @@ impl InterruptHub {
             (n, slot.clone())
         };
         match (n, control) {
-            (1, Some(ctl)) => {
-                // 第一次：请求暂停，保住断点（下载的 .part 仍是合法前缀）
-                ctl.pause();
+            (1, Some(ctl)) if ctl.pause() => {
                 eprintln!("已请求暂停，正在收尾…（再按一次 Ctrl+C 取消）");
             }
-            (2, Some(ctl)) => {
-                ctl.cancel();
+            (2, Some(ctl)) if ctl.cancel() => {
                 eprintln!("已请求取消…");
             }
             (_, Some(_)) => {}
@@ -137,6 +134,36 @@ mod tests {
         hub.on_interrupt();
         assert_eq!(ctl.state(), tianyi_core::task::ControlState::Canceled);
         assert_eq!(hub.hits(), 2);
+    }
+
+    #[tokio::test]
+    async fn foreground_second_hit_before_checkpoint_cancels() {
+        let hub = InterruptHub::new();
+        let control = TransferControl::for_foreground();
+        hub.attach(&control);
+        hub.on_interrupt();
+        assert_eq!(control.state(), tianyi_core::task::ControlState::Paused);
+        assert!(!control.resume());
+        hub.on_interrupt();
+        assert_eq!(hub.hits(), 2);
+        assert!(matches!(
+            control.checkpoint().await,
+            Err(tianyi_core::Error::Canceled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn foreground_late_interrupt_cannot_change_acknowledged_pause() {
+        let hub = InterruptHub::new();
+        let control = TransferControl::for_foreground();
+        hub.on_interrupt();
+        hub.attach(&control);
+        assert!(matches!(
+            control.checkpoint().await,
+            Err(tianyi_core::Error::Paused)
+        ));
+        hub.on_interrupt();
+        assert!(!control.is_canceled());
     }
 
     #[tokio::test]

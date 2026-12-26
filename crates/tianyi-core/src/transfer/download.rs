@@ -199,7 +199,7 @@ pub(super) async fn download_impl(
     control: &TransferControl,
 ) -> Result<DownloadOutcome> {
     // 入口非阻塞观察：暂停态直接让出，不产生任何副作用
-    match control.state() {
+    match control.entry_state() {
         ControlState::Canceled => return Ok(DownloadOutcome::Canceled),
         ControlState::Paused => return Ok(DownloadOutcome::Paused),
         ControlState::Running => {}

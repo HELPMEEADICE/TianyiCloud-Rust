@@ -25,6 +25,8 @@ pub enum ControlState {
 enum Signal {
     Running,
     Parked,
+    // 前台第一次中断，检查点确认之前允许第二次中断升级为取消。
+    PauseRequested,
     Suspended,
     Canceled,
 }
@@ -66,7 +68,7 @@ impl TransferControl {
     /// 由下次启动的任务创建新控制器继续传输。
     pub fn for_foreground() -> Self {
         Self {
-            on_pause: Signal::Suspended,
+            on_pause: Signal::PauseRequested,
             ..Self::new()
         }
     }
@@ -79,9 +81,21 @@ impl TransferControl {
     pub fn state(&self) -> ControlState {
         match *self.rx.borrow() {
             Signal::Running => ControlState::Running,
-            Signal::Parked | Signal::Suspended => ControlState::Paused,
+            Signal::Parked | Signal::PauseRequested | Signal::Suspended => ControlState::Paused,
             Signal::Canceled => ControlState::Canceled,
         }
+    }
+
+    /// 任务和单文件入口不能等待 GUI 恢复。前台暂停一旦在此返回，
+    /// 就和在异步检查点退出一样，迟到的取消不能改变收尾语义。
+    pub(crate) fn entry_state(&self) -> ControlState {
+        let state = self.state();
+        if state == ControlState::Paused && self.on_pause == Signal::PauseRequested {
+            self.transition(Signal::PauseRequested, Signal::Suspended);
+            // 若另一个检查点或取消抢先，使用已经确定的终态。
+            return self.state();
+        }
+        state
     }
 
     /// 只有运行中可以暂停。
@@ -134,7 +148,13 @@ impl TransferControl {
         // 每个检查点独立等待，不消费其他检查点的唤醒。
         let mut rx = self.rx.clone();
         loop {
-            match *rx.borrow_and_update() {
+            // 先释放 watch 读锁，再尝试确认暂停。多个并发分片只接受同一个终态。
+            let signal = *rx.borrow_and_update();
+            match signal {
+                Signal::PauseRequested => {
+                    self.transition(Signal::PauseRequested, Signal::Suspended);
+                    continue;
+                }
                 Signal::Running => return Ok(()),
                 Signal::Canceled => return Err(Error::Canceled),
                 Signal::Suspended => return Err(Error::Paused),

@@ -169,7 +169,7 @@ pub async fn run(
     progress: ProgressCallback,
     control: &TransferControl,
 ) -> JobOutcome {
-    match control.state() {
+    match control.entry_state() {
         ControlState::Paused => return JobOutcome::Paused,
         ControlState::Canceled => return JobOutcome::Canceled,
         ControlState::Running => {}

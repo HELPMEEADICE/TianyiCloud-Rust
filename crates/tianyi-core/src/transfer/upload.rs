@@ -122,7 +122,7 @@ pub(super) async fn upload_in_session<S: UploadSource + ?Sized>(
     progress: ProgressCallback,
     control: &TransferControl,
 ) -> Result<UploadOutcome> {
-    match control.state() {
+    match control.entry_state() {
         ControlState::Canceled => return Ok(UploadOutcome::Canceled),
         ControlState::Paused => return Ok(UploadOutcome::Paused),
         ControlState::Running => {}

@@ -945,6 +945,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn foreground_entry_and_concurrent_checkpoints_agree_on_the_outcome() {
+        for cancel in [false, true] {
+            let control = TransferControl::for_foreground();
+            assert!(control.pause());
+            if cancel {
+                assert!(control.cancel());
+            }
+            let expected = if cancel {
+                ControlState::Canceled
+            } else {
+                ControlState::Paused
+            };
+            assert_eq!(control.entry_state(), expected);
+            assert!(!control.cancel());
+            assert!(!control.resume());
+            let other = control.clone();
+            let (first, second) = tokio::join!(control.checkpoint(), other.checkpoint());
+            for result in [first, second] {
+                if cancel {
+                    assert!(matches!(result, Err(Error::Canceled)));
+                } else {
+                    assert!(matches!(result, Err(Error::Paused)));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn shutdown_releases_parked_checkpoints_and_respects_prior_cancellation() {
         let control = TransferControl::new();
         assert!(control.pause());
