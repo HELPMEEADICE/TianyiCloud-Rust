@@ -13,7 +13,7 @@ const MAX_INODES: usize = 65_536;
 pub(crate) struct InodeRecord {
     /// 云端条目快照（大小/时间用于属性与读取边界）
     pub(crate) entry: Entry,
-    /// 到该对象的路径段（readdir / list_dir / resolve 都按 `&[String]` 工作）
+    /// 最近解析到该对象的路径段。已打开的对象按 id 访问。
     pub(crate) segments: Vec<String>,
     /// 父目录的 ino（`..` 用）
     pub(crate) parent: u64,
@@ -143,6 +143,41 @@ impl InodeTable {
     }
 }
 
+/// 内核对 inode 的查找引用和每次 open 的释放时机不同。句柄持有打开时的
+/// 元数据，后续 lookup 修改大小或 forget 移除 inode 都不会改变读边界。
+#[derive(Default)]
+pub(crate) struct FileHandles {
+    next: u64,
+    by_handle: HashMap<u64, (u64, Entry)>,
+}
+
+impl FileHandles {
+    pub(crate) fn open(&mut self, ino: u64, entry: &Entry) -> u64 {
+        loop {
+            // 0 留给无状态的目录，回绕时跳过仍在使用的句柄。
+            self.next = self.next.wrapping_add(1).max(1);
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.by_handle.entry(self.next)
+            {
+                slot.insert((ino, entry.clone()));
+                return self.next;
+            }
+        }
+    }
+
+    pub(crate) fn get(&self, fh: u64, ino: u64) -> Option<&Entry> {
+        let (owner, entry) = self.by_handle.get(&fh)?;
+        (*owner == ino).then_some(entry)
+    }
+
+    pub(crate) fn close(&mut self, fh: u64, ino: u64) -> bool {
+        if self.get(fh, ino).is_none() {
+            return false;
+        }
+        self.by_handle.remove(&fh);
+        true
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_entry(id: &str, name: &str, is_dir: bool, size: u64) -> Entry {
     Entry {
@@ -163,6 +198,53 @@ mod tests {
 
     fn table() -> InodeTable {
         InodeTable::with_root(entry("-11", "", true, 0))
+    }
+
+    #[test]
+    fn handles_keep_the_opened_size_until_release_even_after_forget() {
+        let mut t = table();
+        let mut files = FileHandles::default();
+        let ino = t.ensure(
+            entry("a", "old", false, 8),
+            vec!["old".into()],
+            ROOT_INO,
+            true,
+        );
+        let first = files.open(ino, &t.record(ino).unwrap().entry);
+        assert_eq!(
+            t.ensure(
+                entry("a", "new", false, 12),
+                vec!["new".into()],
+                ROOT_INO,
+                true
+            ),
+            ino
+        );
+        let second = files.open(ino, &t.record(ino).unwrap().entry);
+        assert_ne!(first, second);
+        t.forget(ino, 2);
+        assert!(t.record(ino).is_none());
+        assert_eq!(files.get(first, ino).unwrap().size, 8);
+        assert!(files.close(first, ino));
+        assert!(files.get(first, ino).is_none());
+        assert!(!files.close(first, ino));
+        assert_eq!(files.get(second, ino).unwrap().size, 12);
+        assert!(files.close(second, ino));
+        assert!(files.by_handle.is_empty());
+    }
+
+    #[test]
+    fn foreign_inode_cannot_read_or_release_a_live_handle() {
+        let mut files = FileHandles::default();
+        let a = files.open(2, &entry("a", "a", false, 5));
+        files.next = u64::MAX;
+        let b = files.open(3, &entry("b", "b", false, 9));
+        assert_ne!(b, 0);
+        assert_ne!(b, a);
+        assert!(files.get(a, 3).is_none());
+        assert!(!files.close(a, 3));
+        assert_eq!(files.get(a, 2).unwrap().id, "a");
+        assert_eq!(files.get(b, 3).unwrap().id, "b");
     }
 
     #[test]

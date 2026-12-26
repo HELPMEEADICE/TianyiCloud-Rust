@@ -46,9 +46,10 @@
 //! 一条，几十字节）。
 //!
 //! 生命周期按 FUSE 协议走：`lookup` 加一次引用，`forget(n)` 减 n 次，引用归零才允许
-//! 淘汰。同时给表加硬上限 `MAX_INODES`，超了就淘汰「引用为 0」的条目——它们是内核
+//! 淘汰。同时给表加软上限 `MAX_INODES`，超了就淘汰「引用为 0」的条目——它们是内核
 //! 已经不再引用的，丢掉不会产生悬空句柄。引用数大于 0 的条目一概不动（所以上限是
-//! 「被内核持有的对象数 + MAX_INODES」，不是绝对值）。
+//! 「被内核持有的对象数 + MAX_INODES」，不是绝对值）。每次 open 另存一份只读元数据，
+//! 持续到 release。目录操作使用已知的云端 id，不沿旧路径从根重新查找。
 //!
 //! # 内核缓存与 direct_io 的取舍
 //!
@@ -80,7 +81,7 @@
 
 use crate::error::Error;
 use crate::fs::CloudFs;
-use crate::inode::InodeTable;
+use crate::inode::{FileHandles, InodeTable};
 use crate::meta::Entry;
 use crate::mount::{MountOptions, MountTarget, PlatformMount};
 use crate::paths;
@@ -90,11 +91,9 @@ use fuser::{
     ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
     ReplyWrite, Request, Session, SessionUnmounter,
 };
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -419,9 +418,7 @@ struct CloudFuse {
     cloud: Arc<CloudFs>,
     // fuser 的回调持有 &mut self，表归会话线程独占。
     inodes: InodeTable,
-    /// 打开的句柄：fh → ino（只读，所以句柄里不需要偏移量）
-    handles: Mutex<HashMap<u64, u64>>,
-    next_fh: AtomicU64,
+    handles: FileHandles,
     /// 内核 INIT 完成时发 ready（只发一次）
     ready: ReadySlot,
 }
@@ -432,30 +429,9 @@ impl CloudFuse {
         Self {
             cloud,
             inodes: InodeTable::with_root(root),
-            handles: Mutex::new(HashMap::new()),
-            // 句柄号从 1 开始：0 留给「不是文件句柄」的场合（readdir 的 fh 就是 0）
-            next_fh: AtomicU64::new(1),
+            handles: FileHandles::default(),
             ready,
         }
-    }
-
-    fn lock_handles(&self) -> MutexGuard<'_, HashMap<u64, u64>> {
-        self.handles.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn new_handle(&self, ino: u64) -> u64 {
-        let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        self.lock_handles().insert(fh, ino);
-        fh
-    }
-
-    fn close_handle(&self, fh: u64) {
-        self.lock_handles().remove(&fh);
-    }
-
-    /// 句柄是否属于这个 ino（防止程序拿错 fh 读到别人的内容）
-    fn handle_matches(&self, fh: u64, ino: u64) -> bool {
-        self.lock_handles().get(&fh) == Some(&ino)
     }
 
     /// 把内核给的名字变成一段合法的云端路径段
@@ -530,10 +506,14 @@ impl Filesystem for CloudFuse {
             reply.error(posix::ENOENT);
             return;
         };
-        match cloud_op(self.cloud.resolve(&segments)) {
-            Ok(entry) => {
+        match cloud_op(self.cloud.listing(&parent_rec.entry.id)) {
+            Ok(listing) => {
+                let Some(entry) = listing.lookup(name) else {
+                    reply.error(posix::ENOENT);
+                    return;
+                };
                 let ino = self.inodes.ensure(entry.clone(), segments, parent, true);
-                reply.entry(&ENTRY_TTL, &attr_of(ino, &entry, req.uid(), req.gid()), 0);
+                reply.entry(&ENTRY_TTL, &attr_of(ino, entry, req.uid(), req.gid()), 0);
             }
             Err(code) => reply.error(code),
         }
@@ -547,10 +527,18 @@ impl Filesystem for CloudFuse {
     ///
     /// 内核会非常频繁地 `getattr`（`ls -l`、复制进度、`stat` 循环），在这里做网络请求
     /// 会把整条串行队列拖死。快照的新鲜度由 TTL + `lookup` 保证。
-    fn getattr(&mut self, req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
-        match self.inodes.record(ino) {
-            Some(rec) => reply.attr(&ENTRY_TTL, &attr_of(ino, &rec.entry, req.uid(), req.gid())),
-            None => reply.error(posix::ENOENT),
+    fn getattr(&mut self, req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
+        let snapshot = match fh {
+            None | Some(0) => self
+                .inodes
+                .record(ino)
+                .map(|rec| &rec.entry)
+                .ok_or(posix::ENOENT),
+            Some(fh) => self.handles.get(fh, ino).ok_or(posix::EBADF),
+        };
+        match snapshot {
+            Ok(entry) => reply.attr(&ENTRY_TTL, &attr_of(ino, entry, req.uid(), req.gid())),
+            Err(code) => reply.error(code),
         }
     }
 
@@ -658,7 +646,7 @@ impl Filesystem for CloudFuse {
             reply.error(posix::EISDIR);
             return;
         }
-        let fh = self.new_handle(ino);
+        let fh = self.handles.open(ino, &rec.entry);
         reply.opened(fh, OPEN_FLAGS);
     }
 
@@ -677,24 +665,11 @@ impl Filesystem for CloudFuse {
             reply.error(posix::EINVAL);
             return;
         }
-        let Some(rec) = self.inodes.record(ino) else {
-            reply.error(posix::ENOENT);
-            return;
-        };
-        if rec.entry.is_dir {
-            reply.error(posix::EISDIR);
-            return;
-        }
-        if !self.handle_matches(fh, ino) {
+        let Some(entry) = self.handles.get(fh, ino) else {
             reply.error(posix::EBADF);
             return;
-        }
-        // 越界与零长度读取直接回空：省一次网络，也天然满足 FUSE 的 EOF 语义
-        if size == 0 || offset as u64 >= rec.entry.size {
-            reply.data(&[]);
-            return;
-        }
-        match cloud_op(self.cloud.read(&rec.entry, offset as u64, size)) {
+        };
+        match cloud_op(self.cloud.read(entry, offset as u64, size)) {
             Ok(data) => reply.data(&data),
             Err(code) => reply.error(code),
         }
@@ -703,15 +678,18 @@ impl Filesystem for CloudFuse {
     fn release(
         &mut self,
         _req: &Request<'_>,
-        _ino: u64,
+        ino: u64,
         fh: u64,
         _flags: i32,
         _lock_owner: Option<u64>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.close_handle(fh);
-        reply.ok();
+        if self.handles.close(fh, ino) {
+            reply.ok();
+        } else {
+            reply.error(posix::EBADF);
+        }
     }
 
     fn releasedir(
@@ -747,7 +725,7 @@ impl Filesystem for CloudFuse {
             reply.error(posix::ENOTDIR);
             return;
         }
-        let listing = match cloud_op(self.cloud.list_dir(&rec.segments)) {
+        let listing = match cloud_op(self.cloud.listing(&rec.entry.id)) {
             Ok(listing) => listing,
             Err(code) => {
                 reply.error(code);
