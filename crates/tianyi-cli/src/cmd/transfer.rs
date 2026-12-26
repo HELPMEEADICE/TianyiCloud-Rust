@@ -72,12 +72,18 @@ impl Submission {
     /// 单文件下载使用扁平信封，失败也只报告任务号与目标路径。
     fn single_download(self, remote: &str, local: &Path) -> CliResult<Output> {
         let local = local.display().to_string();
-        if let Some(JobOutcome::Failed(msg)) = self.outcome {
-            let details = json!({ "task_id": self.task_id, "local_path": local });
-            return Err(CliError::new(ErrorCode::RemoteApi, msg).with_details(details));
-        }
+        let label = match self.outcome {
+            None => "下载已排队",
+            Some(JobOutcome::Completed) => "下载完成",
+            Some(JobOutcome::Paused) => "下载已暂停",
+            Some(JobOutcome::Canceled) => "下载已取消",
+            Some(JobOutcome::Failed(msg)) => {
+                let details = json!({ "task_id": self.task_id, "local_path": local });
+                return Err(CliError::new(ErrorCode::RemoteApi, msg).with_details(details));
+            }
+        };
         let size = file::format_size(self.size);
-        let human = format!("下载完成：{remote} → {local}（{size}）\n");
+        let human = format!("{label}：{remote} → {local}（{size}）\n");
         let mut data = self.fields();
         data["direction"] = json!("download");
         data["remote"] = json!(remote);
@@ -293,6 +299,13 @@ fn single_download_keeps_its_flat_success_and_error_fields() {
     let queued = render(None).unwrap();
     assert_eq!(queued.data["status"], "pending");
     assert_eq!(queued.data["queued_only"], true);
+    assert!(queued.human.starts_with("下载已排队"));
+    for (outcome, label) in [
+        (JobOutcome::Paused, "下载已暂停"),
+        (JobOutcome::Canceled, "下载已取消"),
+    ] {
+        assert!(render(Some(outcome)).unwrap().human.starts_with(label));
+    }
     let err = render(Some(JobOutcome::Failed("failed".into()))).unwrap_err();
     assert_eq!(err.code, ErrorCode::RemoteApi);
     let details = json!({ "task_id": 4, "local_path": "out" });
