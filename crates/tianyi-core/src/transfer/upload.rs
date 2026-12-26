@@ -102,6 +102,26 @@ pub async fn upload_source<S: UploadSource + ?Sized>(
     progress: ProgressCallback,
     control: &TransferControl,
 ) -> Result<UploadOutcome> {
+    upload_in_session(
+        &client.clone_for_transfer(),
+        parent_folder_id,
+        source,
+        opts,
+        progress,
+        control,
+    )
+    .await
+}
+
+/// 目录上传共用调用方在遍历开始前冻结的空间，逐个文件复用该视图。
+pub(super) async fn upload_in_session<S: UploadSource + ?Sized>(
+    client: &TianyiClient,
+    parent_folder_id: &str,
+    source: &S,
+    opts: &UploadOptions,
+    progress: ProgressCallback,
+    control: &TransferControl,
+) -> Result<UploadOutcome> {
     match control.state() {
         ControlState::Canceled => return Ok(UploadOutcome::Canceled),
         ControlState::Paused => return Ok(UploadOutcome::Paused),

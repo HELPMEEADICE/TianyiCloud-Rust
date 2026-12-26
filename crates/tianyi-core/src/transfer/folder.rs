@@ -1,6 +1,7 @@
 //! 本地目录遍历、云端目录创建和整批进度。
 
-use super::{upload, ProgressCallback, UploadOptions, UploadOutcome};
+use super::upload::upload_in_session;
+use super::{ProgressCallback, UploadOptions, UploadOutcome};
 use crate::client::TianyiClient;
 use crate::error::{Error, Result};
 use crate::task::TransferControl;
@@ -25,6 +26,7 @@ pub async fn upload_folder_recursive(
     progress: ProgressCallback,
     control: &TransferControl,
 ) -> Result<usize> {
+    let client = &client.clone_for_transfer();
     control.checkpoint().await?;
     let dir_name = local_dir
         .file_name()
@@ -32,7 +34,7 @@ pub async fn upload_folder_recursive(
         .unwrap_or("folder")
         .to_string();
     let folder = client.create_folder(parent_folder_id, &dir_name).await?;
-    upload_folder_contents_recursive(client, &folder.id, local_dir, opts, progress, control).await
+    upload_tree(client, &folder.id, local_dir, opts, progress, control).await
 }
 
 /// 上传文件夹下的全部内容（不新建顶层文件夹），返回文件总数。
@@ -46,6 +48,26 @@ pub async fn upload_folder_contents_recursive(
     progress: ProgressCallback,
     control: &TransferControl,
 ) -> Result<usize> {
+    upload_tree(
+        &client.clone_for_transfer(),
+        folder_id,
+        local_dir,
+        opts,
+        progress,
+        control,
+    )
+    .await
+}
+
+async fn upload_tree(
+    client: &TianyiClient,
+    folder_id: &str,
+    local_dir: &Path,
+    opts: &UploadOptions,
+    progress: ProgressCallback,
+    control: &TransferControl,
+) -> Result<usize> {
+    control.checkpoint().await?;
     let mut count = 0usize;
     // 显式保存每层的父目录和迭代位置，深层目录无需递归轮询 future。
     let mut stack = vec![(folder_id.to_owned(), tokio::fs::read_dir(local_dir).await?)];
@@ -72,7 +94,9 @@ pub async fn upload_folder_contents_recursive(
                 total.store(done, Ordering::Relaxed);
                 progress(done);
             });
-            match upload(client, folder_id, &path, opts, report, control).await? {
+            match upload_in_session(client, folder_id, path.as_path(), opts, report, control)
+                .await?
+            {
                 UploadOutcome::Completed(_) => count += 1,
                 UploadOutcome::Paused => return Err(Error::Paused),
                 UploadOutcome::Canceled => return Err(Error::Canceled),

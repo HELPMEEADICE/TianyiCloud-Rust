@@ -153,6 +153,30 @@ async fn rapid_upload_uses_existing_data_without_put() {
     assert_eq!(&*seen.lock().unwrap(), &[5]);
 }
 
+#[tokio::test]
+async fn changing_space_during_progress_cannot_redirect_upload_commit() {
+    let (client, calls, server) = mock_upload_client(false).await;
+    let client = Arc::new(client);
+    let ui = client.clone();
+    let result = upload_source(
+        &client,
+        "0",
+        &MemoryUpload {
+            name: "sample",
+            data: b"12345",
+        },
+        &UploadOptions::default(),
+        Arc::new(move |_| ui.set_account(|a| a.space_type = "family".into())),
+        &TransferControl::new(),
+    )
+    .await;
+    server.abort();
+    assert!(client.is_family());
+    assert_eq!(calls.inits.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.commits.load(Ordering::SeqCst), 1);
+    assert!(matches!(result, Ok(UploadOutcome::Completed(_))));
+}
+
 #[derive(Default)]
 struct UploadCalls {
     fail_commit: std::sync::atomic::AtomicBool,
@@ -317,7 +341,13 @@ async fn nested_upload_preserves_parent_ids_and_total_progress() {
     std::fs::create_dir(root.join("同级")).unwrap();
     std::fs::write(root.join("A + B/a.txt"), b"abc").unwrap();
     std::fs::write(root.join("同级/b.txt"), b"12345").unwrap();
-    let (progress, seen) = collect_progress();
+    let client = Arc::new(client);
+    let ui = client.clone();
+    let (report, seen) = collect_progress();
+    let progress: ProgressCallback = Arc::new(move |bytes| {
+        ui.set_account(|a| a.space_type = "family".into());
+        report(bytes);
+    });
     let result = upload_folder_recursive(
         &client,
         "ROOT",
@@ -332,6 +362,7 @@ async fn nested_upload_preserves_parent_ids_and_total_progress() {
     .await;
     server.abort();
     std::fs::remove_dir_all(temp).unwrap();
+    assert!(client.is_family());
     assert_eq!(result.unwrap(), 2);
     let seen = seen.lock().unwrap();
     assert_eq!(seen.last(), Some(&8));
