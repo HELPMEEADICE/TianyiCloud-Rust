@@ -84,6 +84,18 @@ fn login_validation_does_not_start_a_request_or_discard_saved_settings() {
 #[test]
 fn keepalive_does_not_retain_the_controller_and_close_is_idempotent() {
     with_window(|_, c| {
+        use tianyi_core::task::{Task, TaskDirection, TaskStatus};
+
+        let outside = c
+            .tasks
+            .enqueue(Task::pending(
+                TaskDirection::Upload,
+                "external".into(),
+                42,
+                "external".into(),
+                "root".into(),
+            ))
+            .unwrap();
         let before = Arc::strong_count(c);
         c.spawn_background();
         assert_eq!(Arc::strong_count(c), before);
@@ -91,6 +103,7 @@ fn keepalive_does_not_retain_the_controller_and_close_is_idempotent() {
         let writes = c.tasks.persist_writes();
         c.begin_close();
         assert!(c.transfer_permits.is_closed());
+        assert_eq!(c.tasks.get(outside).unwrap().status, TaskStatus::Pending);
         assert_eq!(c.tasks.persist_writes(), writes);
     });
 }
