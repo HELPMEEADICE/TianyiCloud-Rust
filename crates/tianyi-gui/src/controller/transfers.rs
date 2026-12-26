@@ -674,20 +674,22 @@ impl Controller {
     pub(crate) fn begin_close(self: &Arc<Self>) {
         // 必须先置位再做归一化：此后任何后台传输的收尾写回都只能留在「已暂停」，
         // 否则最后几毫秒走到 Canceled 分支的任务会把归一化结果覆盖掉。
-        if self.shutting_down.swap(true, Ordering::SeqCst) {
-            return;
-        }
+        let owned = {
+            let controls = lock_or_recover(&self.controls);
+            if self.shutting_down.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            // 在关闭调度器之前固定集合，否则排队任务可能先退出并移除控制句柄。
+            for ctl in controls.values() {
+                ctl.suspend();
+            }
+            controls.keys().copied().collect::<HashSet<_>>()
+        };
         self.login.abort();
         self.directory.invalidate();
         self.search.invalidate();
         self.transfer_permits.close();
-        {
-            let controls = lock_or_recover(&self.controls);
-            for ctl in controls.values() {
-                ctl.suspend();
-            }
-        }
-        let transitions = close_transitions(&self.tasks.list());
+        let transitions = self.tasks.inspect(|tasks| close_transitions(tasks, &owned));
         for (id, status) in &transitions {
             // 快照之后已完成的任务不得再被强制覆盖为暂停。
             self.tasks.transition(*id, *status);
@@ -717,10 +719,11 @@ pub(super) fn close_status_for(status: TaskStatus) -> Option<TaskStatus> {
     }
 }
 
-/// 关窗归一化计划：(任务 id, 目标状态)
-pub(super) fn close_transitions(tasks: &[Task]) -> Vec<(u64, TaskStatus)> {
+/// 只处理本窗口调度的任务。CLI 用 --no-wait 登记的等待任务保留原状态。
+pub(super) fn close_transitions(tasks: &[Task], owned: &HashSet<u64>) -> Vec<(u64, TaskStatus)> {
     tasks
         .iter()
+        .filter(|t| owned.contains(&t.id))
         .filter_map(|t| close_status_for(t.status).map(|s| (t.id, s)))
         .collect()
 }

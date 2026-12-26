@@ -1298,7 +1298,14 @@ mod tests {
             task(4, TaskDirection::Upload, TaskStatus::Completed),
             task(5, TaskDirection::Download, TaskStatus::Failed),
         ];
-        let plan = close_transitions(&tasks);
+        // 外部新登记的等待任务和外部执行中的任务都不属于关窗计划。
+        assert!(close_transitions(&tasks, &HashSet::new()).is_empty());
+        assert_eq!(
+            close_transitions(&tasks, &HashSet::from([1])),
+            vec![(1, TaskStatus::Paused)]
+        );
+        let owned = tasks.iter().map(|t| t.id).collect();
+        let plan = close_transitions(&tasks, &owned);
         assert_eq!(
             plan,
             vec![(1, TaskStatus::Paused), (2, TaskStatus::Paused)],
