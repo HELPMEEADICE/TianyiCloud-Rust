@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: refactor-ci-${{ github.ref }}
+  group: refactor-ci-${{ github.ref }}${{ contains(github.event.head_commit.message, '[focused]') && '-focused' || '' }}
   cancel-in-progress: true
 
 env:
@@ -36,7 +36,33 @@ jobs:
         shell: pwsh
         run: ./tools/check-versions.ps1
 
+  # Only use this lane for intermediate pushes. Manual and unmarked runs use the full matrix.
+  focused:
+    if: contains(github.event.head_commit.message, '[focused]')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: refactor-focused
+      - name: Core, native mount and headless CLI
+        run: cargo test --workspace --exclude tianyi-gui --no-default-features --features tianyi-app/cli,tianyi-mount/fuse --locked
+      - name: Headless Clippy
+        if: "!cancelled()"
+        run: cargo clippy --workspace --exclude tianyi-gui --no-default-features --features tianyi-app/cli,tianyi-mount/fuse --all-targets --locked -- -D warnings
+
   native:
+    if: "!contains(github.event.head_commit.message, '[focused]')"
     name: ${{ matrix.os }} / ${{ matrix.suite }}
     strategy:
       fail-fast: false
@@ -78,6 +104,18 @@ jobs:
       - name: Native tests including mock backends and zero-cache audit
         if: matrix.suite == 'workspace'
         run: cargo test --workspace --locked
+      - name: Isolated mock volume on Linux hosts with FUSE
+        if: matrix.suite == 'workspace' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if test -c /dev/fuse && test -r /dev/fuse && test -w /dev/fuse && command -v fusermount3; then
+            TIANYI_FUSE_KERNEL_TEST=1 timeout 120s cargo test --locked -p tianyi-mount --lib \
+              fs::tests::read_only_touches_the_requested_slice -- --exact --nocapture | tee "$RUNNER_TEMP/kernel-test.txt"
+            grep -Fx TIANYI_FUSE_KERNEL_OK "$RUNNER_TEMP/kernel-test.txt"
+          else
+            echo "::notice::Kernel mount unverified (no usable /dev/fuse or fusermount3)"
+          fi
       - name: Strict Clippy
         if: matrix.suite == 'workspace' && !cancelled()
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
