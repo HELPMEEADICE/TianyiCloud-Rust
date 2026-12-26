@@ -232,6 +232,18 @@ fn clap_error(e: clap::Error) -> CliError {
     }
 }
 
+/// 兼顾全局参数前置、引号和 --option=value 的写法，旧历史也走同一过滤。
+fn can_remember(tokens: &[String]) -> bool {
+    !tokens.is_empty()
+        && !tokens.iter().any(|word| {
+            let key = word.split('=').next().unwrap_or_default();
+            matches!(
+                key.to_ascii_lowercase().as_str(),
+                "login" | "--captcha" | "--password" | "--password-stdin" | "--token" | "--cookie"
+            )
+        })
+}
+
 /// 读取历史文件
 fn load_history(path: Option<&std::path::PathBuf>) -> Vec<String> {
     let Some(path) = path else {
@@ -240,7 +252,7 @@ fn load_history(path: Option<&std::path::PathBuf>) -> Vec<String> {
     match std::fs::read_to_string(path) {
         Ok(text) => text
             .lines()
-            .filter(|l| !l.trim().is_empty())
+            .filter(|l| can_remember(&shell_split(l)))
             .map(|l| l.to_string())
             .collect(),
         Err(_) => Vec::new(),
@@ -255,7 +267,9 @@ fn save_history(path: Option<&std::path::PathBuf>, history: &[String]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(path, body + "\n");
+    if tianyi_core::store::write_atomic(path, (body + "\n").as_bytes()).is_err() {
+        log::warn!("无法保存命令历史");
+    }
 }
 
 /// 进交互式 Shell
@@ -324,11 +338,13 @@ pub async fn run_repl(runner: &mut Runner) -> CliResult<()> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(ed) = editor.as_mut() {
-            let _ = ed.add_history_entry(trimmed.to_string());
-        }
-        history.push(trimmed.to_string());
         let tokens = shell_split(trimmed);
+        if can_remember(&tokens) {
+            if let Some(ed) = editor.as_mut() {
+                let _ = ed.add_history_entry(trimmed);
+            }
+            history.push(trimmed.to_owned());
+        }
         if is_exit(&tokens) {
             break;
         }
@@ -509,5 +525,20 @@ mod tests {
         // 只验证候选集里包含已知命令（运行时不依赖具体顺序）
         assert!(h.words.iter().any(|w| w == "upload"));
         assert!(h.words.iter().any(|w| w == "cd"));
+    }
+
+    #[test]
+    fn previous_history_does_not_reveal_credentials() {
+        let path = std::env::temp_dir().join(format!("tianyi-history-{}.txt", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        std::io::Write::write_all(
+            &mut file,
+            b"pwd\nlogin --captcha sample\n--json 'login' --password=fixture\nls '/login'\n",
+        )
+        .unwrap();
+        drop(file);
+        let lines = load_history(Some(&path));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(lines, ["pwd", "ls '/login'"]);
     }
 }
