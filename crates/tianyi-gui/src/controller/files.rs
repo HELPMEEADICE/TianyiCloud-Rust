@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tianyi_core::file::{self, FileKind};
 use tianyi_core::models::FileObject;
-use tianyi_core::task::{Task, TaskDirection};
+use tianyi_core::task::Task;
 use tianyi_core::Space;
 
 /// 目录、控制器与 ListView 共享同一个快照。只为视口真正请求的行构造带格式的
@@ -779,7 +779,7 @@ impl Controller {
             else {
                 return;
             };
-            self.enqueue_tasks(vec![download_task(f.clone(), dest)]);
+            self.enqueue_tasks(vec![Task::pending_download(f, dest)]);
             return;
         }
         // 多选：选一个目录，按文件名保存
@@ -1284,22 +1284,12 @@ impl Controller {
     }
 }
 
-fn download_task(file: FileObject, dest: PathBuf) -> Task {
-    Task::pending(
-        TaskDirection::Download,
-        file.name,
-        file.size.max(0) as u64,
-        dest,
-        file.id,
-    )
-}
-
 fn download_tasks(files: Vec<FileObject>, dir: &Path) -> Vec<Task> {
     files
         .into_iter()
         .map(|file| {
             let dest = dir.join(sanitize_file_name(&file.name));
-            download_task(file, dest)
+            Task::pending_download(&file, dest)
         })
         .collect()
 }
@@ -1810,7 +1800,13 @@ mod space_tests {
             runtime.handle().clone(),
             ConfigStore::open_at(root.clone()).unwrap(),
         );
-        let client = TianyiClient::new(AppConfig::default_config(), Default::default());
+        let client = TianyiClient::new(
+            AppConfig::default_config(),
+            tianyi_core::AccountConfig {
+                username: "offline".into(),
+                ..Default::default()
+            },
+        );
         c.install_space(&client, Space::Personal);
         // 占住许可，仅验证选择位置之后的真实入队和视图更新，无网络、无系统对话框。
         let permits = c
@@ -1857,6 +1853,11 @@ mod space_tests {
             assert_eq!(ui.get_active_transfer_list().row_count(), 0);
         }
         assert_eq!(ui.get_active_transfers(), 6);
+        let family = client.for_space(Space::Family);
+        for task in c.tasks.list() {
+            assert!(task.check_scope(&client).is_ok());
+            assert!(task.check_scope(&family).is_err());
+        }
         ui.set_transfer_panel_open(true);
         settle();
         assert_eq!(ui.get_active_transfer_list().row_count(), 6);

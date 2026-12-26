@@ -129,6 +129,10 @@ impl Controller {
             };
             let mut folders = Vec::new();
             for (index, task) in tasks.iter_mut().enumerate() {
+                if let Err(e) = task.bind(&scope.client) {
+                    this.notice("error", e.to_string());
+                    return;
+                }
                 if task.direction == TaskDirection::Upload {
                     if let Ok(meta) = std::fs::metadata(&task.local_path) {
                         if meta.is_dir() {
@@ -437,6 +441,17 @@ impl Controller {
         self.refresh_transfers();
     }
 
+    /// 没有存活的控制句柄时将重新发起云请求，先验证持久化的账号和空间。
+    /// 旧版本未绑定的任务仍可由用户手动恢复。
+    fn restart_session(&self, task: &Task) -> Option<TransferSession> {
+        let scope = self.transfer_session()?;
+        if let Err(e) = task.check_scope(&scope.client) {
+            self.notice("error", e.to_string());
+            return None;
+        }
+        Some(scope)
+    }
+
     pub(super) fn resume_task(self: &Arc<Self>, id: u64) {
         let Some(task) = self.tasks.get(id) else {
             return;
@@ -455,7 +470,7 @@ impl Controller {
             }
             None => {
                 // 会话已丢失（重启/失败后）：从断点重新开始
-                let Some(scope) = self.transfer_session() else {
+                let Some(scope) = self.restart_session(&task) else {
                     return;
                 };
                 self.tasks.update(id, |t| {
@@ -503,10 +518,13 @@ impl Controller {
     }
 
     pub(super) fn retry_task(self: &Arc<Self>, id: u64) {
-        let Some(scope) = self.transfer_session() else {
+        let Some(task) = self.tasks.get(id) else {
             return;
         };
-        let Some(task) = self.tasks.get(id) else {
+        if !task.status.is_terminal() {
+            return;
+        }
+        let Some(scope) = self.restart_session(&task) else {
             return;
         };
         self.tasks.update(id, |t| {

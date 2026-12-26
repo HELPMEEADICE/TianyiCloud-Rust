@@ -110,3 +110,60 @@ fn captured_views_survive_space_changes_and_reject_late_callbacks_after_logout()
         assert!(!c.current_client(&next));
     });
 }
+
+#[test]
+fn restart_rejects_other_accounts_and_spaces_before_changing_the_queue() {
+    use tianyi_core::task::{Task, TaskDirection, TaskStatus};
+    use tianyi_core::{AccountConfig, Space};
+
+    with_window(|_, c| {
+        let account = |name: &str| {
+            TianyiClient::new(
+                AppConfig::default_config(),
+                AccountConfig {
+                    username: name.into(),
+                    ..Default::default()
+                },
+            )
+        };
+        let original = account("offline");
+        let mut task = Task::pending(
+            TaskDirection::Upload,
+            "sample.txt".into(),
+            100,
+            PathBuf::from("sample.txt"),
+            "remote".into(),
+        );
+        task.bind(&original).unwrap();
+        let paused = c.tasks.enqueue(task.clone()).unwrap();
+        let failed = c.tasks.enqueue(task).unwrap();
+        assert!(c.tasks.transition(paused, TaskStatus::Paused));
+        assert!(c.tasks.transition(failed, TaskStatus::Running));
+        assert!(c.tasks.transition(failed, TaskStatus::Failed));
+        let writes = c.tasks.persist_writes();
+        for (client, space) in [
+            (&account("other"), Space::Personal),
+            (&original, Space::Family),
+        ] {
+            c.install_space(client, space);
+            c.resume_task(paused);
+            c.retry_task(failed);
+            assert_eq!(c.tasks.get(paused).unwrap().status, TaskStatus::Paused);
+            assert_eq!(c.tasks.get(failed).unwrap().status, TaskStatus::Failed);
+            assert_eq!(c.tasks.persist_writes(), writes);
+            assert!(lock_or_recover(&c.controls).is_empty());
+        }
+        let permits = c
+            .transfer_permits
+            .try_acquire_many(MAX_CONCURRENT_TRANSFERS as u32)
+            .unwrap();
+        c.install_space(&original, Space::Personal);
+        c.resume_task(paused);
+        c.retry_task(failed);
+        assert_eq!(c.tasks.get(paused).unwrap().status, TaskStatus::Pending);
+        assert_eq!(c.tasks.get(failed).unwrap().status, TaskStatus::Pending);
+        assert_eq!(lock_or_recover(&c.controls).len(), 2);
+        c.begin_close();
+        drop(permits);
+    });
+}
