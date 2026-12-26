@@ -8,6 +8,7 @@ use md5::Md5;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// 验证分片 MD5 计算与 Go 端 FastUpload 一致：

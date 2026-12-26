@@ -13,6 +13,7 @@ mod protocol;
 mod source;
 mod upload;
 
+pub use crate::task::control::ProgressCallback;
 pub use download::{
     download, parse_content_range, plan_chunks, DownloadOptions, DownloadOutcome,
     DEFAULT_CHUNK_SIZE,
@@ -24,11 +25,6 @@ pub use protocol::{
 };
 pub use source::{MemoryUpload, UploadSource};
 pub use upload::{upload, upload_source, UploadOptions, UploadOutcome};
-
-use std::sync::Arc;
-
-/// 进度回调类型：接收已传输字节数
-pub type ProgressCallback = Arc<dyn Fn(u64) + Send + Sync>;
 
 fn chunk_ranges(
     file_size: u64,
