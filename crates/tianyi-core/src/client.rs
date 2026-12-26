@@ -215,3 +215,5 @@ impl TianyiClient {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::scripted_server;

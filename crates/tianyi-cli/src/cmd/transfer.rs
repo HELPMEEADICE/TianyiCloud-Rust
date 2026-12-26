@@ -16,15 +16,13 @@ use crate::error::{CliError, CliResult, ErrorCode};
 use crate::output::Output;
 use crate::table;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tianyi_core::cloudpath::{local_child, CloudPath};
+use tianyi_core::cloudpath::local_child;
 use tianyi_core::file;
 use tianyi_core::job::{self, JobOutcome, JobRequest};
-use tianyi_core::models::FileObject;
 use tianyi_core::task::{Task, TaskDirection, TaskStatus, TransferControl};
 use tianyi_core::transfer::ProgressCallback;
 
@@ -143,7 +141,7 @@ pub async fn download(r: &mut Runner, args: DownloadArgs) -> CliResult<Output> {
             Some(p) => p.clone(),
             None => default_dir.join(tianyi_core::cloudpath::sanitize_file_name(&obj.name)),
         };
-        let files = walk_remote(r, &remote).await?;
+        let files = r.ctx.service.walk_files(&obj.id).await?;
         if files.is_empty() {
             return Ok(Output::new(
                 json!({
@@ -295,29 +293,6 @@ fn join_rel(root: &Path, rel: &str) -> PathBuf {
         out = local_child(&out, seg);
     }
     out
-}
-
-/// 递归列出一个云端目录下的全部文件（广度优先，避免 async 递归）
-async fn walk_remote(r: &mut Runner, root: &CloudPath) -> CliResult<Vec<(String, FileObject)>> {
-    let mut files = Vec::new();
-    let mut queue: VecDeque<(CloudPath, String)> = VecDeque::new();
-    queue.push_back((root.clone(), String::new()));
-    while let Some((dir, rel)) = queue.pop_front() {
-        let list = r.ctx.service.list(&dir).await?;
-        for item in list.items {
-            let child_rel = if rel.is_empty() {
-                item.name.clone()
-            } else {
-                format!("{rel}/{}", item.name)
-            };
-            if item.is_dir {
-                queue.push_back((dir.child(&item.name), child_rel));
-            } else {
-                files.push((child_rel, item));
-            }
-        }
-    }
-    Ok(files)
 }
 
 /// 登记一条任务

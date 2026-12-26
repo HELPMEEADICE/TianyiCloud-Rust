@@ -302,7 +302,7 @@ async fn stale_refresh_cannot_overwrite_new_login_or_another_account() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-async fn scripted_server(
+pub(crate) async fn scripted_server(
     bodies: Vec<&'static str>,
 ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

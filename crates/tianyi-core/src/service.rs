@@ -3,11 +3,11 @@
 
 use crate::api::{self, LoginNotifier};
 use crate::client::TianyiClient;
-use crate::cloudpath::{CloudPath, ROOT_FOLDER_ID};
+use crate::cloudpath::CloudPath;
 use crate::config::AppConfig;
 use crate::error::{Error, Result};
 use crate::lock_or_recover;
-use crate::models::{AccountConfig, FileObject, FolderObject, TokenInfo};
+use crate::models::{AccountConfig, FileObject, TokenInfo};
 use crate::store::ConfigStore;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -348,210 +348,29 @@ impl CloudService {
         Fut: Future<Output = Result<T>>,
     {
         let client = self.require_client()?;
-        let result = client.read_with_refresh(|| f(client.clone())).await;
+        self.read_on(&client, || f(client.clone())).await
+    }
+
+    async fn read_on<T, F, Fut>(&self, client: &Arc<TianyiClient>, read: F) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let result = client.read_with_refresh(read).await;
         match &result {
-            Err(e) if e.is_session_invalid() => self.set_expired(&client, true),
-            Ok(_) => self.set_expired(&client, false),
+            Err(e) if e.is_session_invalid() => self.set_expired(client, true),
+            Ok(_) => self.set_expired(client, false),
             _ => {}
+        }
+        if result.is_ok() && !Self::is_current(&lock_or_recover(&self.state), client) {
+            return Err(Error::Session("当前账号或空间已经切换".into()));
         }
         result
     }
-
-    // ==================================================================
-    // 文件操作
-    // ==================================================================
-    /// 列出目录（原始 id 版本）
-    pub async fn list_raw(&self, folder_id: &str) -> Result<Vec<FileObject>> {
-        let id = folder_id.to_string();
-        let mut items = self
-            .call(move |client| {
-                let id = id.clone();
-                async move { client.list_files(&id).await }
-            })
-            .await?;
-        sort_items(&mut items);
-        Ok(items)
-    }
-
-    /// 列出目录（路径版本）
-    pub async fn list(&self, path: &CloudPath) -> Result<ListResult> {
-        let folder_id = self.resolve_dir(path).await?;
-        let items = self.list_raw(&folder_id).await?;
-        Ok(ListResult {
-            path: path.clone(),
-            folder_id,
-            items,
-        })
-    }
-
-    /// 把路径解析成目录 id（逐段列目录比对名称）
-    pub async fn resolve_dir(&self, path: &CloudPath) -> Result<String> {
-        let mut folder_id = ROOT_FOLDER_ID.to_string();
-        let mut walked = CloudPath::root();
-        for seg in path.segments() {
-            let listing = self.list_raw(&folder_id).await?;
-            walked = walked.child(seg);
-            match listing.into_iter().find(|f| f.is_dir && f.name == *seg) {
-                Some(dir) => folder_id = dir.id,
-                None => return Err(Error::NotFound(format!("目录不存在：{}", walked.display()))),
-            }
-        }
-        Ok(folder_id)
-    }
-
-    /// 把路径解析成对象（文件或目录）
-    pub async fn resolve_object(&self, path: &CloudPath) -> Result<FileObject> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| Error::InvalidRequest("根目录不是文件".to_string()))?;
-        let name = path.name().unwrap_or_default().to_string();
-        let parent_id = self.resolve_dir(&parent).await?;
-        let listing = self.list_raw(&parent_id).await?;
-        listing
-            .into_iter()
-            .find(|f| f.name == name)
-            .ok_or_else(|| Error::NotFound(format!("文件或目录不存在：{}", path.display())))
-    }
-
-    /// 新建文件夹（父目录必须已存在）
-    pub async fn mkdir(&self, path: &CloudPath) -> Result<FolderObject> {
-        self.ensure_personal("新建文件夹")?;
-        let name = path
-            .name()
-            .ok_or_else(|| Error::InvalidRequest("缺少文件夹名".to_string()))?
-            .to_string();
-        let parent = path
-            .parent()
-            .ok_or_else(|| Error::InvalidRequest("不能在根目录上新建目录".to_string()))?;
-        let parent_id = self.resolve_dir(&parent).await?;
-        let client = self.require_client()?;
-        client.create_folder(&parent_id, &name).await
-    }
-
-    /// 重命名（只改名字，不移动）
-    pub async fn rename(&self, path: &CloudPath, new_name: &str) -> Result<()> {
-        let new_name = new_name.trim();
-        if new_name.is_empty() || new_name.contains('/') {
-            return Err(Error::InvalidRequest(format!("非法的目标名：{new_name}")));
-        }
-        let obj = self.resolve_object(path).await?;
-        let client = self.require_client()?;
-        client.rename(&obj, new_name).await
-    }
-
-    /// 删除（目录会在服务端递归删除，因此必须显式确认递归）
-    pub async fn remove(&self, path: &CloudPath, recursive: bool) -> Result<FileObject> {
-        let obj = self.resolve_object(path).await?;
-        if obj.is_dir && !recursive {
-            return Err(Error::InvalidRequest(format!(
-                "{} 是目录，删除目录需要 --recursive",
-                path.display()
-            )));
-        }
-        let client = self.require_client()?;
-        client.delete(&obj).await?;
-        Ok(obj)
-    }
-
-    /// 移动到目标目录
-    pub async fn move_to(&self, src: &CloudPath, dst_dir: &CloudPath) -> Result<FileObject> {
-        let obj = self.resolve_object(src).await?;
-        let dst_id = self.resolve_dir(dst_dir).await?;
-        let client = self.require_client()?;
-        client.move_to(&obj, &dst_id).await?;
-        Ok(obj)
-    }
-
-    /// 复制到目标目录
-    pub async fn copy_to(&self, src: &CloudPath, dst_dir: &CloudPath) -> Result<FileObject> {
-        let obj = self.resolve_object(src).await?;
-        let dst_id = self.resolve_dir(dst_dir).await?;
-        let client = self.require_client()?;
-        client.copy_to(&obj, &dst_id).await?;
-        Ok(obj)
-    }
-
-    /// 取下载直链（要求是文件）
-    pub async fn download_url(&self, path: &CloudPath) -> Result<String> {
-        let obj = self.resolve_object(path).await?;
-        if obj.is_dir {
-            return Err(Error::InvalidRequest(format!(
-                "{} 是目录，直链只对文件有效",
-                path.display()
-            )));
-        }
-        let id = obj.id.clone();
-        self.call(move |client| {
-            let id = id.clone();
-            async move { client.get_download_url(&id).await }
-        })
-        .await
-    }
-
-    /// 容量（按当前空间取值）
-    pub async fn capacity(&self) -> Result<CapacityView> {
-        let cap = self
-            .call(|client| async move { client.get_capacity().await })
-            .await?;
-        let space = self.space();
-        let info = if space == Space::Family {
-            cap.family_capacity_info
-        } else {
-            cap.cloud_capacity_info
-        };
-        Ok(CapacityView {
-            total: info.total_size,
-            used: info.used_size,
-            free: info.free_size,
-            space,
-        })
-    }
-
-    /// 搜索（服务端搜索，返回文件名匹配项）
-    pub async fn search(&self, keyword: &str) -> Result<Vec<FileObject>> {
-        let kw = keyword.to_string();
-        let mut items = self
-            .call(move |client| {
-                let kw = kw.clone();
-                async move { client.search_files(&kw).await }
-            })
-            .await?;
-        sort_items(&mut items);
-        Ok(items)
-    }
-
-    /// 对象详情（路径解析 + 带上父目录 id）
-    pub async fn info(&self, path: &CloudPath) -> Result<FileObject> {
-        let mut obj = self.resolve_object(path).await?;
-        if obj.parent_id.is_empty() {
-            if let Some(parent) = path.parent() {
-                if let Ok(id) = self.resolve_dir(&parent).await {
-                    obj.parent_id = id;
-                }
-            }
-        }
-        Ok(obj)
-    }
-
-    /// 账号可用空间是否还够（上传前预检，只做提示不做拦截）
-    pub async fn has_free_space(&self, need: u64) -> bool {
-        match self.capacity().await {
-            Ok(cap) => cap.free <= 0 || need <= cap.free as u64,
-            Err(_) => true,
-        }
-    }
 }
 
-/// 目录优先，同类按名称忽略大小写排序。
-pub fn sort_items(items: &mut [FileObject]) {
-    items.sort_by(|a, b| {
-        b.is_dir.cmp(&a.is_dir).then_with(|| {
-            let an = a.name.to_lowercase();
-            let bn = b.name.to_lowercase();
-            an.cmp(&bn).then_with(|| a.name.cmp(&b.name))
-        })
-    });
-}
+mod files;
+pub use files::sort_items;
 
 #[cfg(test)]
 mod tests {
@@ -685,6 +504,85 @@ mod tests {
             .find("offline-b")
             .unwrap()
             .is_family());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn switching_account_during_resolution_cannot_rename_with_the_new_login() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let svc = CloudService::new(ConfigStore::open_at(dir.clone()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let activate = |name: &str| {
+            let mut client = TianyiClient::new(
+                AppConfig::default(),
+                AccountConfig {
+                    username: name.into(),
+                    ..Default::default()
+                },
+            );
+            client.api_base = base.clone();
+            lock_or_recover(&svc.state).client = Some(Arc::new(client));
+        };
+        activate("first");
+        let handle = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 4096];
+            let n = socket.read(&mut header).await.unwrap();
+            assert!(header[..n].starts_with(b"GET /listFiles.action"));
+            activate("second");
+            let page = r#"{"fileListAO":{"count":1,"fileList":[{"id":"5","name":"before","size":42,"md5":"","lastOpTime":"","createDate":""}],"folderList":[]}}"#;
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                        page.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            drop(socket);
+            // 若第二个账号收到改名请求，立即答复，让回归能确定性地失败。
+            let (mut second, _) = listener.accept().await.unwrap();
+            let _ = second.read(&mut header).await.unwrap();
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+        };
+        let path = CloudPath::parse("/before").unwrap();
+        let result = tokio::select! {
+            value=svc.rename(&path,"after")=>value,
+            _=handle=>panic!("不应向另一个账号发送改名请求"),
+            _=tokio::time::sleep(Duration::from_secs(3))=>panic!("本地请求超时")
+        };
+        assert!(matches!(result, Err(Error::Session(_))));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn traversal_reuses_directory_ids_and_detects_cycles() {
+        const DIR: &str = r#"{"fileListAO":{"count":1,"fileList":[],"folderList":[{"id":3,"parentId":9,"name":"a","lastOpTime":"","createDate":""}]}}"#;
+        const FILE: &str = r#"{"fileListAO":{"count":1,"fileList":[{"id":"5","name":"b","size":1,"md5":"","lastOpTime":"","createDate":""}],"folderList":[]}}"#;
+        let (base, server) = crate::client::scripted_server(vec![DIR, FILE, DIR, DIR]).await;
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let svc = CloudService::new(ConfigStore::open_at(dir.clone()).unwrap());
+        let mut client = TianyiClient::new(AppConfig::default(), AccountConfig::default());
+        client.api_base = base;
+        lock_or_recover(&svc.state).client = Some(Arc::new(client));
+        let files = svc.walk_files("9").await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "a/b");
+        assert_eq!(files[0].1.id, "5");
+        assert!(matches!(svc.walk_files("9").await, Err(Error::Api(_))));
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 4);
+        for pair in requests.as_chunks::<2>().0 {
+            assert!(pair[0].contains("folderId=9"));
+            assert!(pair[1].contains("folderId=3"));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
