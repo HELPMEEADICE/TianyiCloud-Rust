@@ -53,30 +53,21 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// 损坏文件的留档名：`config.json` + `corrupt-1` → `config.json.corrupt-1`
 ///
-/// 保证返回的路径**当前不存在**：带 unix 秒的原始名撞上时（同一秒内第二次损坏，或
-/// 上一轮的留档还躺在目录里），依次让到 `-1` … `-9`。这一条不是洁癖——Windows 上
-/// `rename` 到已存在的目标会直接失败，而调用点是 `let _ = rename(..)`：一旦重名，
-/// 坏文件就留在原位，紧接着写默认值把它覆盖掉，留档等于没做。
-///
-/// 9 个后缀全撞上时复用 `-9`（覆盖那份旧留档）：这是刻意的不无限循环——留档是为了
-/// "还能把内容捞回来"，不是为了把磁盘写满；同一目录堆到 10 份同前缀留档本身说明有人
-/// 在反复触发故障，此时保住最新的一份比继续加后缀更有价值。
+/// 调用方持有文档写锁。同秒重复损坏时使用独立后缀，绝不复用最后一份旧留档。
 pub(crate) fn corrupt_path(path: &Path) -> PathBuf {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    archive_name(path, secs)
+}
+
+fn archive_name(path: &Path, secs: u64) -> PathBuf {
     let base = sibling_path(path, &format!("corrupt-{secs}"));
-    if !base.exists() {
-        return base;
+    match base.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => base,
+        _ => sibling_path(path, &format!("corrupt-{secs}-{}", uuid::Uuid::new_v4())),
     }
-    for n in 1..=9 {
-        let candidate = sibling_path(path, &format!("corrupt-{secs}-{n}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    sibling_path(path, &format!("corrupt-{secs}-9"))
 }
 
 /// 与目标同目录、同名前缀的兄弟路径：`config.json` + `corrupt-1` → `config.json.corrupt-1`
@@ -112,6 +103,19 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.contains(".tmp-"))
             .collect()
+    }
+
+    #[test]
+    fn archive_never_reuses_the_last_numbered_backup() {
+        let dir = tmp_dir("archives");
+        let path = dir.join("config.json");
+        for n in 0..12 {
+            let name = archive_name(&path, 123);
+            assert!(!name.exists());
+            std::fs::write(name, n.to_string()).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 12);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 两个线程同时写同一路径：临时名唯一，谁都不覆盖谁；结束后目标里必须是
