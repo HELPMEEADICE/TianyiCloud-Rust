@@ -433,6 +433,12 @@ fn offline_task_lifecycle_survives_a_fresh_process_for_each_command() {
     let item = &json_of(&upload)["data"]["items"][0];
     assert_eq!(item["queued_only"], true);
     let id = item["task_id"].as_u64().unwrap().to_string();
+    let resume = sb.run(&["-c", "--json", "task", "resume", &id]);
+    assert_eq!(code(&resume), 3);
+    assert_eq!(json_of(&resume)["error"]["code"], "AUTH_REQUIRED");
+    let queued = sb.run(&["-c", "--json", "task", "resume", &id, "--no-wait"]);
+    assert_eq!(code(&queued), 0);
+    assert_eq!(json_of(&queued)["data"]["status"], "pending");
     for (action, status) in [
         ("info", "pending"),
         ("pause", "paused"),

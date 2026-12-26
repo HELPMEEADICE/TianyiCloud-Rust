@@ -23,7 +23,7 @@ use std::time::Duration;
 use tianyi_core::cloudpath::local_child;
 use tianyi_core::file;
 use tianyi_core::job::{self, JobOutcome, JobRequest};
-use tianyi_core::task::{Task, TaskDirection, TaskStatus, TransferControl};
+use tianyi_core::task::{Task, TaskDirection, TaskLease, TaskStatus, TransferControl};
 use tianyi_core::transfer::ProgressCallback;
 
 /// 进度刷新间隔
@@ -95,11 +95,11 @@ async fn submit(r: &mut Runner, task: Task, no_wait: bool) -> CliResult<Submissi
         }
     }
     let size = task.file_size;
-    let (task_id, request) = add_task(r, task).await?;
+    let task_id = add_task(r, task).await?;
     let outcome = if no_wait {
         None
     } else {
-        Some(run_job(r, request, task_id, size).await?)
+        Some(run_job(r, task_id).await?)
     };
     Ok(Submission {
         task_id,
@@ -331,16 +331,15 @@ fn join_rel(root: &Path, rel: &str) -> PathBuf {
 }
 
 /// 登记一条任务
-async fn add_task(r: &Runner, mut task: Task) -> CliResult<(u64, JobRequest)> {
+async fn add_task(r: &Runner, mut task: Task) -> CliResult<u64> {
     if let Some(client) = r.ctx.service.client() {
         task.bind(&client)?;
     }
-    let request = JobRequest::from(&task);
     let tasks = Arc::clone(&r.tasks);
     let id = tokio::task::spawn_blocking(move || tasks.enqueue(task))
         .await
         .map_err(|_| CliError::new(ErrorCode::Internal, "登记任务的工作线程异常退出"))??;
-    Ok((id, request))
+    Ok(id)
 }
 
 fn outcome_status(outcome: &JobOutcome) -> &'static str {
@@ -351,23 +350,20 @@ fn outcome_status(outcome: &JobOutcome) -> &'static str {
 struct RunningJob<'a> {
     runner: &'a Runner,
     id: u64,
+    _lease: TaskLease,
     control: TransferControl,
     finished: bool,
 }
 
 impl<'a> RunningJob<'a> {
     fn start(runner: &'a Runner, id: u64) -> CliResult<Self> {
-        if !runner.tasks.transition(id, TaskStatus::Running) {
-            return Err(CliError::new(
-                ErrorCode::Conflict,
-                format!("任务 {id} 无法开始，状态已改变"),
-            ));
-        }
+        let lease = runner.tasks.try_start(id).map_err(task_change_error)?;
         let control = TransferControl::for_foreground();
         runner.hub.attach(&control);
         Ok(Self {
             runner,
             id,
+            _lease: lease,
             control,
             finished: false,
         })
@@ -391,18 +387,16 @@ impl Drop for RunningJob<'_> {
 }
 
 /// 真正跑一次传输，并把结果写回任务表
-pub async fn run_job(
-    r: &mut Runner,
-    req: JobRequest,
-    task_id: u64,
-    total: u64,
-) -> CliResult<JobOutcome> {
+async fn run_job(r: &mut Runner, task_id: u64) -> CliResult<JobOutcome> {
     let client = r.ctx.service.require_client()?;
-    let cfg = r.ctx.service.store().load_config()?;
+    let cfg = transfer_config(r).await?;
     let rate = tianyi_core::ratelimit::bucket_for(cfg.speed_limit);
     let opts = job::options_for(&cfg, rate);
 
     let mut active = RunningJob::start(r, task_id)?;
+    let task = get_task(r, task_id)?;
+    let total = task.file_size;
+    let req = JobRequest::from(&task);
     let done = Arc::new(AtomicU64::new(0));
     let progress: ProgressCallback = {
         let tasks = Arc::clone(&r.tasks);
@@ -513,6 +507,13 @@ fn get_task(r: &Runner, id: u64) -> CliResult<tianyi_core::task::Task> {
         .ok_or_else(|| CliError::new(ErrorCode::NotFound, format!("任务 {id} 不存在")))
 }
 
+fn task_change_error(error: tianyi_core::Error) -> CliError {
+    match error {
+        tianyi_core::Error::InvalidRequest(message) => CliError::new(ErrorCode::Conflict, message),
+        other => other.into(),
+    }
+}
+
 fn task_info(r: &mut Runner, id: u64) -> CliResult<Output> {
     let t = get_task(r, id)?;
     let data = table::task_value(&t);
@@ -544,7 +545,8 @@ async fn task_resume(r: &mut Runner, id: u64, no_wait: bool) -> CliResult<Output
             format!("任务 {id} 正在另一个进程里传输，请先在那里暂停"),
         ));
     }
-    if !t.status.can_resume() {
+    // --no-wait 登记的 Pending 尚未运行，不需要先人为暂停。
+    if t.status != TaskStatus::Pending && !t.status.can_resume() {
         return Err(CliError::new(
             ErrorCode::Conflict,
             format!("任务 {} 当前状态是 {}，无法继续", id, t.status.as_key()),
@@ -559,13 +561,9 @@ async fn task_resume(r: &mut Runner, id: u64, no_wait: bool) -> CliResult<Output
             "尚未登录，请先执行 login",
         ));
     }
-    // Paused → Pending 不在状态机合法边里（它是「重新排队」而不是状态推进），
-    // 与 GUI 的 resume_task 走同一条路径：直接改状态再重新入队
-    r.tasks.update(id, |t| {
-        t.status = TaskStatus::Pending;
-        t.error = None;
-        t.speed = 0;
-    });
+    if t.status == TaskStatus::Paused && !r.tasks.requeue(id) {
+        return Err(CliError::new(ErrorCode::Conflict, "任务无法重新排队"));
+    }
     if no_wait {
         let after = get_task(r, id)?;
         return Ok(Output::new(
@@ -573,9 +571,7 @@ async fn task_resume(r: &mut Runner, id: u64, no_wait: bool) -> CliResult<Output
             format!("任务 {id} 已重新排队（Pending）；不带 --no-wait 的 task resume {id} 才会真的传输\n"),
         ));
     }
-    let req = JobRequest::from(&t);
-    let total = t.file_size;
-    let outcome = run_job(r, req, id, total).await?;
+    let outcome = run_job(r, id).await?;
     let after = get_task(r, id)?;
     if let JobOutcome::Failed(msg) = outcome {
         return Err(CliError::new(ErrorCode::RemoteApi, msg).with_details(json!({ "task_id": id })));
@@ -662,13 +658,15 @@ mod tests {
             "test".into(),
             "root".into(),
         );
-        let (id, _) = add_task(&r, task).await.unwrap();
+        let id = add_task(&r, task).await.unwrap();
         let control = {
             let active = RunningJob::start(&r, id).unwrap();
+            assert!(r.tasks.is_running_here(id));
             r.tasks.set_progress(id, 23, 100, 1000);
             active.control.clone()
         };
         let row = r.tasks.get(id).unwrap();
+        assert!(!r.tasks.is_running_here(id));
         assert_eq!(row.status, TaskStatus::Paused);
         assert_eq!(row.bytes_done, 23);
         assert_eq!(row.speed, 0);
