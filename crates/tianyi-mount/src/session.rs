@@ -1,22 +1,15 @@
-//! 独立的云盘会话：挂载自己的一份客户端，互不干扰
-//!
-//! 为什么不直接共用 GUI/CLI 的 [tianyi_core::CloudService]：
-//!
-//! * GUI 里切换「个人云 / 家庭云」会改同一个 service 的空间状态，挂载中的盘会被
-//!   "就地换掉内容"，而资源管理器还缓存着旧目录——这是数据错乱级的 bug；
-//! * 挂载是长生命周期的东西，需要一个稳定的账号与空间，直到用户显式卸载。
-//!
-//! 因此这里用 [tianyi_core::ConfigStore] 里的账号直接构造一个 [TianyiClient]，
-//! 把空间写进**内存里**的 AccountConfig（不写回 accounts.json，不动用户保存的偏好），
-//! 同时保留 [tianyi_core::CloudService] 的关键语义：会话失效时刷新 token 并回写。
+//! 每次挂载单独打开一份 CloudService，只向文件系统暴露只读能力。
+//! 账号选择、失效刷新和条件回写均由 core 实现。挂载期间的账号和空间固定，
+//! GUI 登录或切换云空间不会改变此实例，也不写回用户的空间偏好。
 
+use crate::error::{Error as MountError, Result as MountResult};
+use crate::fs::{BoxFut, CloudBackend};
 use std::future::Future;
 use std::sync::Arc;
-use tianyi_core::{AccountConfig, ConfigStore, Error, FileObject, Space, TianyiClient};
+use tianyi_core::{CloudService, ConfigStore, Error, FileObject, Space, TianyiClient};
 
 pub struct CloudSession {
-    client: Arc<TianyiClient>,
-    store: ConfigStore,
+    service: CloudService,
     username: String,
     space: Space,
     family_id: String,
@@ -25,7 +18,6 @@ pub struct CloudSession {
 impl std::fmt::Debug for CloudSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CloudSession")
-            .field("username", &self.username)
             .field("space", &self.space)
             .finish()
     }
@@ -37,42 +29,13 @@ impl CloudSession {
     /// `account` 为空时用配置里的 last_account（与 CLI/GUI 的选择保持一致）。
     /// `space` 只影响本次会话，不写回账号文件。
     pub fn open(store: ConfigStore, account: Option<&str>, space: Space) -> Result<Self, Error> {
-        let cfg = store.load_config()?;
-        let accounts = store.load_accounts()?;
-        let wanted = account
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| Some(cfg.last_account.trim().to_string()).filter(|s| !s.is_empty()))
-            // 只有一个账号时不必强求用户指定：CLI 的「tianyi-app -c mount X:」应当是开箱能用的
-            .or_else(|| match accounts.accounts.len() {
-                1 => accounts.accounts.first().map(|a| a.username.clone()),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                Error::NotAuthenticated(
-                    "还没有登录过任何账号，请先在图形界面或 CLI 登录（多账号时用 --account 指定）"
-                        .into(),
-                )
-            })?;
-        let mut acc: AccountConfig = accounts
-            .find(&wanted)
-            .cloned()
-            .ok_or_else(|| Error::NotFound(format!("账号不存在：{wanted}")))?;
-        if acc.token.access_token.is_empty() && acc.token.session_key.is_empty() {
-            return Err(Error::NotAuthenticated(format!(
-                "账号 {wanted} 没有可用的登录态，请重新登录"
-            )));
-        }
-        acc.space_type = space.as_str().to_string();
-        let family_id = acc.family_id.clone();
-        let client = Arc::new(TianyiClient::new(cfg, acc));
+        let service = CloudService::open_scoped(store, account, space)?;
+        let identity = service.session();
         Ok(Self {
-            client,
-            store,
-            username: wanted,
-            space,
-            family_id,
+            service,
+            username: identity.username,
+            space: identity.space,
+            family_id: identity.family_id,
         })
     }
 
@@ -96,62 +59,46 @@ impl CloudSession {
         F: Fn(Arc<TianyiClient>) -> Fut,
         Fut: Future<Output = Result<T, Error>>,
     {
-        match f(self.client.clone()).await {
-            Err(e) if e.is_session_invalid() => {
-                log::info!("挂载会话失效，刷新后重试");
-                self.client
-                    .refresh_session()
-                    .await
-                    .map_err(|e| Error::Session(format!("会话已失效，请重新登录：{e}")))?;
-                // 回写：CLI 的挂载是一个独立进程，刷新后的 token 必须落盘给下一次用
-                let token = self.client.token();
-                if let Err(e) = self.store.save_token(&self.username, &token) {
-                    log::warn!("回写刷新后的 token 失败（不影响本次挂载）：{e}");
-                }
-                f(self.client.clone()).await
-            }
-            other => other,
-        }
+        self.service.call(f).await
     }
 
-    /// 列目录（单层，不递归）
+    /// 文件系统会在构建大小写索引时统一排序，这里保留云端顺序。
     pub async fn list_raw(&self, folder_id: &str) -> Result<Vec<FileObject>, Error> {
-        let id = folder_id.to_string();
-        self.call(move |client| {
-            let id = id.clone();
-            async move { client.list_files(&id).await }
-        })
-        .await
-    }
-
-    /// 取文件下载直链
-    pub async fn download_url(&self, file_id: &str) -> Result<String, Error> {
-        let id = file_id.to_string();
-        self.call(move |client| {
-            let id = id.clone();
-            async move { client.get_download_url(&id).await }
-        })
-        .await
-    }
-
-    /// 容量（失败返回 None：容量显示不出来不该让挂载失败）
-    pub async fn capacity(&self) -> Option<(u64, u64)> {
-        match self
-            .call(|client| async move { client.get_capacity().await })
+        self.call(|client| async move { client.list_files(folder_id).await })
             .await
-        {
-            Ok(cap) => {
-                let info = if self.space == Space::Family {
-                    cap.family_capacity_info
-                } else {
-                    cap.cloud_capacity_info
-                };
-                Some((info.total_size.max(0) as u64, info.free_size.max(0) as u64))
-            }
+    }
+
+    pub async fn download_url(&self, file_id: &str) -> Result<String, Error> {
+        self.call(|client| async move { client.get_download_url(file_id).await })
+            .await
+    }
+
+    /// 容量不可用时仍允许挂载与文件读取。
+    pub async fn capacity(&self) -> Option<(u64, u64)> {
+        match self.service.capacity().await {
+            Ok(cap) => Some((cap.total.max(0) as u64, cap.free.max(0) as u64)),
             Err(e) => {
                 log::debug!("取容量失败（不影响挂载）：{e}");
                 None
             }
         }
+    }
+}
+
+impl CloudBackend for CloudSession {
+    fn list<'a>(&'a self, folder_id: &'a str) -> BoxFut<'a, MountResult<Vec<FileObject>>> {
+        Box::pin(async move { self.list_raw(folder_id).await.map_err(MountError::from) })
+    }
+
+    fn download_url<'a>(&'a self, file_id: &'a str) -> BoxFut<'a, MountResult<String>> {
+        Box::pin(async move { self.download_url(file_id).await.map_err(MountError::from) })
+    }
+
+    fn capacity<'a>(&'a self) -> BoxFut<'a, MountResult<(u64, u64)>> {
+        Box::pin(async move {
+            self.capacity()
+                .await
+                .ok_or_else(|| MountError::Other("容量不可用".into()))
+        })
     }
 }

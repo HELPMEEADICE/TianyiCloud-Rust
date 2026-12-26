@@ -15,7 +15,6 @@ use crate::cache::Snapshots;
 use crate::error::{Error, Result};
 use crate::meta::{build_listing, DirCache, DirListing, Entry};
 use crate::reader::{DirectLink, RangeReader, ReadLimits};
-use crate::session::CloudSession;
 use crate::stats::{ReadStats, StatsSnapshot};
 use std::future::Future;
 use std::pin::Pin;
@@ -33,24 +32,6 @@ pub trait CloudBackend: Send + Sync {
     fn list<'a>(&'a self, folder_id: &'a str) -> BoxFut<'a, Result<Vec<FileObject>>>;
     fn download_url<'a>(&'a self, file_id: &'a str) -> BoxFut<'a, Result<String>>;
     fn capacity<'a>(&'a self) -> BoxFut<'a, Result<(u64, u64)>>;
-}
-
-impl CloudBackend for CloudSession {
-    fn list<'a>(&'a self, folder_id: &'a str) -> BoxFut<'a, Result<Vec<FileObject>>> {
-        Box::pin(async move { self.list_raw(folder_id).await.map_err(Error::from) })
-    }
-
-    fn download_url<'a>(&'a self, file_id: &'a str) -> BoxFut<'a, Result<String>> {
-        Box::pin(async move { self.download_url(file_id).await.map_err(Error::from) })
-    }
-
-    fn capacity<'a>(&'a self) -> BoxFut<'a, Result<(u64, u64)>> {
-        Box::pin(async move {
-            self.capacity()
-                .await
-                .ok_or_else(|| Error::Other("容量不可用".into()))
-        })
-    }
 }
 
 /// 挂载参数（平台无关部分）
