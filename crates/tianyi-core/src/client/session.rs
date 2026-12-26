@@ -6,7 +6,7 @@ use crate::{
 };
 use serde::Deserialize;
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy)]
 enum RefreshFailure {
@@ -25,7 +25,39 @@ pub(super) struct Cache {
 pub(super) struct Session {
     pub(super) cache: Mutex<Cache>,
     refresh: tokio::sync::Mutex<()>,
-    owner: Option<(ConfigStore, String)>,
+    owner: Option<CredentialWriter>,
+}
+
+/// 仅阻塞池中的任务持有此锁。内存令牌可先于磁盘推进，失败时保留上次确认的比较值。
+struct CredentialWriter {
+    store: ConfigStore,
+    username: String,
+    expected: Mutex<Option<TokenInfo>>,
+}
+
+impl CredentialWriter {
+    fn save_latest(&self, session: &Session) -> Result<()> {
+        let mut expected = lock_or_recover(&self.expected);
+        let Some(previous) = expected.as_ref() else {
+            return Ok(());
+        };
+        // 取消等待不会取消 spawn_blocking。串行后再取最新值，迟到的线程不能写回旧轮次。
+        let next = session.token();
+        if previous == &next {
+            return Ok(());
+        }
+        if self
+            .store
+            .replace_token(&self.username, Some(previous), &next)?
+        {
+            *expected = Some(next);
+        } else {
+            // 账号已删除或由另一次登录接管。本实例不能再向该账号回写。
+            *expected = None;
+            log::debug!("已保存的凭据已经变更，停止旧会话回写");
+        }
+        Ok(())
+    }
 }
 
 impl Session {
@@ -36,7 +68,11 @@ impl Session {
                 ..Cache::default()
             }),
             refresh: tokio::sync::Mutex::new(()),
-            owner: store.map(|store| (store, account.username.clone())),
+            owner: store.map(|store| CredentialWriter {
+                store,
+                username: account.username.clone(),
+                expected: Mutex::new(Some(account.token.clone())),
+            }),
         }
     }
 
@@ -48,26 +84,18 @@ impl Session {
         lock_or_recover(&self.cache).generation
     }
 
-    async fn publish(&self, next: TokenInfo) {
-        let previous = {
-            let mut cache = lock_or_recover(&self.cache);
-            if cache.token == next {
-                return;
-            }
-            std::mem::replace(&mut cache.token, next.clone())
-        };
-        let Some((store, username)) = self.owner.clone() else {
+    async fn publish(self: &Arc<Self>, next: TokenInfo) {
+        lock_or_recover(&self.cache).token = next;
+        if self.owner.is_none() {
             return;
-        };
-        // 只按创建客户端时绑定的账号写回。另一个进程重新登录或删除账号后，旧响应不得覆盖。
-        let write = tokio::task::spawn_blocking(move || {
-            store.replace_token(&username, Some(&previous), &next)
-        })
-        .await;
-        match write {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => log::debug!("已保存的凭据已经变更，跳过旧会话回写"),
-            _ => log::warn!("会话凭据回写失败，本次登录仍可使用"),
+        }
+        let session = Arc::clone(self);
+        let write = tokio::task::spawn_blocking(move || match &session.owner {
+            Some(owner) => owner.save_latest(&session),
+            None => Ok(()),
+        });
+        if !matches!(write.await, Ok(Ok(()))) {
+            log::warn!("会话凭据回写失败，本次登录仍可使用");
         }
     }
 }

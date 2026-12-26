@@ -270,6 +270,36 @@ async fn twenty_concurrent_expirations_share_one_exchange_across_spaces() {
 }
 
 #[tokio::test]
+async fn failed_credential_write_is_retried_against_the_last_persisted_token() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let store = ConfigStore::open_at(dir.clone()).unwrap();
+    let account = AccountConfig {
+        username: "offline".into(),
+        ..Default::default()
+    };
+    store
+        .update_accounts(|accounts| accounts.upsert(account.clone()))
+        .unwrap();
+    let mut client = TianyiClient::with_store(AppConfig::default(), account, store.clone());
+    let (base, server) = scripted_server(vec![RENEWED, RENEWED]).await;
+    client.api_base = base;
+    let path = dir.join("accounts.json");
+    let backup = dir.join("original");
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    client.refresh_session().await.unwrap();
+    assert_eq!(client.token().session_key, "renewed");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&backup, &path).unwrap();
+    let saved = || store.load_accounts().unwrap().accounts.remove(0).token;
+    assert!(saved().session_key.is_empty());
+    client.refresh_session().await.unwrap();
+    assert_eq!(saved(), client.token());
+    assert_eq!(server.await.unwrap().len(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn stale_refresh_cannot_overwrite_new_login_or_another_account() {
     let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
     let store = ConfigStore::open_at(dir.clone()).unwrap();
