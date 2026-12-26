@@ -58,8 +58,9 @@ winreg = "0.52"
 fuser = { version = "0.15", optional = true, default-features = false }
 
 [features]
-default = []
-# 显式开启 Linux FUSE 后端（交叉检查用；正常由 cfg(target_os = "linux") 决定）
+# GUI 与 CLI 默认具备 Linux 挂载能力。fuser 依赖仅在 Linux 目标解析。
+default = ["fuse"]
+# 仅使用平台无关的读取层时可用 --no-default-features 关闭。
 fuse = ["dep:fuser"]
 
 [dev-dependencies]

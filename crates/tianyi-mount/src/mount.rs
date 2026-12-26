@@ -118,7 +118,7 @@ pub fn backend_available() -> std::result::Result<(), String> {
             Err(e) => Err(Error::WinFspMissing(e).to_string()),
         }
     }
-    #[cfg(unix)]
+    #[cfg(all(target_os = "linux", feature = "fuse"))]
     {
         if std::path::Path::new("/dev/fuse").exists() {
             Ok(())
@@ -126,11 +126,18 @@ pub fn backend_available() -> std::result::Result<(), String> {
             Err("没有找到 /dev/fuse：请确认已安装 fuse3 并且当前用户在 fuse 组里".into())
         }
     }
-    #[cfg(not(any(windows, unix)))]
+    #[cfg(all(target_os = "linux", not(feature = "fuse")))]
+    {
+        Err(FUSE_DISABLED.into())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Err("本平台没有实现文件系统挂载".to_string())
     }
 }
+
+#[cfg(all(target_os = "linux", not(feature = "fuse")))]
+const FUSE_DISABLED: &str = "本构建没有编译 Linux FUSE 后端（缺少 fuse feature）";
 
 /// 由配置存储 + 挂载选项准备好会话与文件系统
 ///
@@ -530,9 +537,7 @@ fn start_backend(
         #[cfg(not(feature = "fuse"))]
         {
             let _ = (fs, options, target);
-            Err(Error::Other(
-                "本构建没有编译 Linux FUSE 后端（缺少 fuse feature）".into(),
-            ))
+            Err(Error::Other(FUSE_DISABLED.into()))
         }
     }
 
@@ -566,6 +571,12 @@ pub fn describe(segments: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", not(feature = "fuse")))]
+    #[test]
+    fn disabled_backend_is_reported_even_when_fuse_device_exists() {
+        assert_eq!(backend_available().unwrap_err(), FUSE_DISABLED);
+    }
 
     #[test]
     fn windows_targets_must_be_drive_letters() {
