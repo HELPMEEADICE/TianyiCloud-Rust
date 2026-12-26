@@ -353,7 +353,6 @@ impl Controller {
         let silent = keep_selection && had_rows;
         let folder_id = lock_or_recover(&self.folder_id).clone();
         let this = Arc::clone(self);
-        let backend = self.backend.clone();
 
         self.push_crumbs();
         self.push_sort_state();
@@ -374,7 +373,7 @@ impl Controller {
             },
         );
 
-        backend.spawn(move || async move {
+        self.backend.spawn(async move {
             match client.list_files(&folder_id).await {
                 Ok(mut files) => {
                     if this.dir_gen.load(Ordering::SeqCst) != gen {
@@ -458,7 +457,7 @@ impl Controller {
         let gen = self.space_gen.load(Ordering::SeqCst);
         let Some(client) = self.client() else { return };
         let this = Arc::clone(self);
-        self.backend.spawn(move || async move {
+        self.backend.spawn(async move {
             let Ok(cap) = client.get_capacity().await else {
                 return;
             };
@@ -587,7 +586,7 @@ impl Controller {
 
         // 家庭云需要先拿到 familyId
         let this = Arc::clone(self);
-        self.backend.spawn(move || async move {
+        self.backend.spawn(async move {
             match client.ensure_family_id().await {
                 Ok(_) => {
                     if this.space_gen.load(Ordering::SeqCst) != gen {
@@ -871,7 +870,7 @@ impl Controller {
         }
         let Some(client) = self.client() else { return };
         let this = Arc::clone(self);
-        self.backend.spawn(move || async move {
+        self.backend.spawn(async move {
             match client.rename(&file, &new_name).await {
                 Ok(_) => {
                     this.set_ui_state(|ui| ui.set_renaming_id(SharedString::default()));
@@ -908,7 +907,7 @@ impl Controller {
         let Some(client) = self.client() else { return };
         let count = targets.len();
         let this = Arc::clone(self);
-        self.backend.spawn(move || async move {
+        self.backend.spawn(async move {
             let mut failed = Vec::new();
             for f in targets {
                 if let Err(e) = client.copy_to(&f, &dst).await {
@@ -943,7 +942,7 @@ impl Controller {
         let Some(client) = self.client() else { return };
         let count = targets.len();
         let this = Arc::clone(self);
-        self.backend.spawn(move || async move {
+        self.backend.spawn(async move {
             let mut failed = Vec::new();
             for f in targets {
                 if let Err(e) = client.move_to(&f, &parent_id).await {
@@ -1017,7 +1016,7 @@ impl Controller {
         let count = targets.len();
         let this = Arc::clone(self);
         self.set_status(tf("status.deleting", &[("count", &count)]));
-        self.backend.spawn(move || async move {
+        self.backend.spawn(async move {
             let mut failed = Vec::new();
             for f in targets {
                 if let Err(e) = client.delete(&f).await {
@@ -1055,7 +1054,7 @@ impl Controller {
         let Some(client) = self.client() else { return };
         let this = Arc::clone(self);
         let generation = self.space_gen.load(Ordering::SeqCst);
-        self.backend.spawn(move || async move {
+        self.backend.spawn(async move {
             let mut links = Vec::new();
             let mut failure = None;
             for f in targets {
@@ -1184,7 +1183,7 @@ impl Controller {
         });
         self.set_list_state("loading", t("status.searching"));
         // 去抖已在 UI 侧完成；这里只做乱序丢弃
-        self.backend.spawn(move || async move {
+        self.backend.spawn(async move {
             if this.search_gen.load(Ordering::SeqCst) != gen {
                 return;
             }
@@ -1260,7 +1259,7 @@ impl Controller {
         let name = name.to_string();
         let this = Arc::clone(self);
         self.set_status(tf("status.opening", &[("name", &name)]));
-        self.backend.spawn(move || async move {
+        self.backend.spawn(async move {
             if !media {
                 let cached = lock_or_recover(&this.previews).find(key.as_ref());
                 if let Some(file) = cached {
@@ -2151,9 +2150,10 @@ mod space_tests {
     fn two_download_batches_preserve_search_cursor_and_release_hidden_details() {
         let root = std::env::temp_dir().join(format!("tianyi-ui-test-{}", uuid::Uuid::new_v4()));
         let ui = boot((1180., 760.));
+        let runtime = crate::backend::runtime().unwrap();
         let c = Controller::with_store(
             ui.as_weak(),
-            Arc::new(Backend::new(ui.as_weak())),
+            runtime.handle().clone(),
             ConfigStore::open_at(root.clone()).unwrap(),
         );
         // 占住许可，仅验证选择位置之后的真实入队和视图更新，无网络、无系统对话框。

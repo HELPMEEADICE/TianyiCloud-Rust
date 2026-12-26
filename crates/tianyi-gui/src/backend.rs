@@ -2,33 +2,15 @@
 
 use crate::app::MainWindow;
 use slint::Weak;
-use std::sync::Arc;
+use tokio::runtime::{Builder, Runtime};
 
-/// 后端调度器
-pub struct Backend {
-    runtime: Arc<tokio::runtime::Runtime>,
-}
-
-impl Backend {
-    pub fn new(_ui: Weak<MainWindow>) -> Self {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .expect("build tokio runtime");
-        Backend {
-            runtime: Arc::new(runtime),
-        }
-    }
-
-    /// 在 tokio runtime 中执行异步任务，并回到 UI 线程更新
-    pub fn spawn<F, Fut>(&self, f: F)
-    where
-        F: FnOnce() -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = ()> + Send + 'static,
-    {
-        self.runtime.spawn(f());
-    }
+/// 由 UI 入口独占运行时，控制器只持有可克隆的调度句柄。
+/// 即使最后一个控制器引用被后台任务释放，也不会在异步上下文析构 Runtime。
+pub fn runtime() -> std::io::Result<Runtime> {
+    Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
 }
 
 /// 封装跨线程调用 UI 的辅助函数

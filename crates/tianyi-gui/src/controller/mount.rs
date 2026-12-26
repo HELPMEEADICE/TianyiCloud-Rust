@@ -5,7 +5,7 @@
 //! * 挂载与卸载**绝不在 UI 线程上做**：mount::prepare 要建会话（会发网络请求），
 //!   MountHandle::unmount 要等后台线程退出（上限 10 秒）。两者都放在独立的
 //!   std::thread 里，结果经 set_ui_state（跨线程投递到事件循环）回到 UI。
-//! * 也**不能**放进 Backend::spawn：那是 tokio 运行时线程，而 prepare/mount 内部用的
+//! * 也**不能**放进 Handle::spawn：那是 tokio 运行时线程，而 prepare/mount 内部用的
 //!   tianyi_mount::runtime::block_on 会断言"不在运行时线程内"并 panic。
 //! * 状态采样（MountHandle::status）只读原子计数与一把短锁，直接在 1 秒定时器里做。
 //! * 按钮的 busy 态有超时兜底：busy_since 超过 busy_limit(phase) 就解 busy 并报错。

@@ -18,13 +18,10 @@ mod logging;
 mod ui_tests;
 
 use app::MainWindow;
-use backend::Backend;
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
-use tianyi_core::lock_or_recover;
 
 /// 传输面板刷新间隔（毫秒）
 const TICK_MS: u64 = 200;
@@ -39,29 +36,6 @@ const TICK_MS: u64 = 200;
 const THEME_POLL_SECS: u64 = 30;
 #[cfg(not(target_os = "macos"))]
 const THEME_POLL_SECS: u64 = 3;
-
-/// 拖拽进入状态（跨线程由 winit 事件回调与控制器共享）
-struct DragDropState {
-    /// 是否正在拖拽（HoveredFile 已进入，尚未 Dropped/Cancelled）
-    hovering: AtomicBool,
-    /// 已累积的待上传路径（DroppedFile 逐个追加，落盘后清空）
-    pending: Mutex<Vec<PathBuf>>,
-    /// 当前悬停目标文件夹名（用于遮罩显示）
-    hover_target: Mutex<String>,
-    /// 批次序号：只有最后一次调度的定时器负责消费本批路径，避免重复入队
-    batch: Mutex<u64>,
-}
-
-impl DragDropState {
-    fn new() -> Self {
-        DragDropState {
-            hovering: AtomicBool::new(false),
-            pending: Mutex::new(Vec::new()),
-            hover_target: Mutex::new(String::new()),
-            batch: Mutex::new(0),
-        }
-    }
-}
 
 /// 将主窗口在屏幕上居中显示（窗口创建后由事件循环单次触发执行）
 fn center_window(ui: &slint::Weak<MainWindow>) {
@@ -106,7 +80,10 @@ fn close_overlays_on_focus_loss(ui: &MainWindow) {
 }
 
 /// 注册 winit 窗口事件钩子：系统拖拽文件进入（上传）、键盘/鼠标模式、失焦收浮层
-fn install_window_events(ui: &slint::Weak<MainWindow>, state: &'static DragDropState) {
+fn install_window_events(ui: &slint::Weak<MainWindow>) {
+    // Winit 和 Slint 定时器同属 UI 线程。回调释放时批次和定时器一起回收。
+    let pending = std::rc::Rc::new(std::cell::RefCell::new(Vec::<PathBuf>::new()));
+    let drop_timer = Timer::default();
     use slint::winit_030::{winit, EventResult, WinitWindowAccessor};
 
     let Some(app) = ui.upgrade() else { return };
@@ -154,18 +131,15 @@ fn install_window_events(ui: &slint::Weak<MainWindow>, state: &'static DragDropS
                 }
             }
             winit::event::WindowEvent::HoveredFile(_) => {
-                state.hovering.store(true, Ordering::SeqCst);
                 let ui = ui.clone();
-                let target = lock_or_recover(&state.hover_target).clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = ui.upgrade() {
                         app.set_drop_active(true);
-                        app.set_drop_target_name(slint::SharedString::from(target));
+                        app.set_drop_target_name(slint::SharedString::default());
                     }
                 });
             }
             winit::event::WindowEvent::HoveredFileCancelled => {
-                state.hovering.store(false, Ordering::SeqCst);
                 let ui = ui.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = ui.upgrade() {
@@ -174,35 +148,29 @@ fn install_window_events(ui: &slint::Weak<MainWindow>, state: &'static DragDropS
                 });
             }
             winit::event::WindowEvent::DroppedFile(path) => {
-                state.hovering.store(false, Ordering::SeqCst);
-                lock_or_recover(&state.pending).push(path.clone());
-                // 同一批文件会在几十毫秒内陆续到达：每次调度都带批次号，
-                // 只有批次号仍然匹配的定时器才消费路径，避免重复上传。
-                let batch_id = {
-                    let mut b = lock_or_recover(&state.batch);
-                    *b += 1;
-                    *b
-                };
+                pending.borrow_mut().push(path.clone());
+                // 同批文件逐个到达。复用一个定时器，最后一次事件后再取走全部路径。
+                let pending = pending.clone();
                 let ui = ui.clone();
-                slint::Timer::single_shot(Duration::from_millis(80), move || {
-                    let current = *lock_or_recover(&state.batch);
-                    if current != batch_id {
-                        return; // 已有更新的批次，交给它统一处理
-                    }
-                    let paths: Vec<PathBuf> = lock_or_recover(&state.pending).drain(..).collect();
-                    if paths.is_empty() {
-                        return;
-                    }
-                    if let Some(app) = ui.upgrade() {
-                        app.set_drop_active(false);
-                        let joined = paths
-                            .iter()
-                            .map(|p| p.to_string_lossy().to_string())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        app.invoke_files_dropped(slint::SharedString::from(joined));
-                    }
-                });
+                drop_timer.start(
+                    TimerMode::SingleShot,
+                    Duration::from_millis(80),
+                    move || {
+                        let paths = pending.take();
+                        if paths.is_empty() {
+                            return;
+                        }
+                        if let Some(app) = ui.upgrade() {
+                            app.set_drop_active(false);
+                            let joined = paths
+                                .iter()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            app.invoke_files_dropped(slint::SharedString::from(joined));
+                        }
+                    },
+                );
             }
             _ => {}
         }
@@ -245,13 +213,9 @@ pub fn run() -> anyhow::Result<()> {
     i18n::apply(i18n::resolve(language));
     let ui_handle = ui.as_weak();
 
-    let backend = Arc::new(Backend::new(ui_handle.clone()));
-    let controller = controller::Controller::new(ui_handle.clone(), backend);
-
-    // 注册窗口事件钩子：系统拖拽文件进入（上传）、键盘/鼠标模式、失焦收浮层
-    let drag_state: &'static DragDropState = Box::leak(Box::new(DragDropState::new()));
-    install_window_events(&ui_handle, drag_state);
-    controller.set_drag_state(drag_state);
+    let runtime = backend::runtime()?;
+    let controller = controller::Controller::new(ui_handle.clone(), runtime.handle().clone());
+    install_window_events(&ui_handle);
 
     // 后台任务（会话保活）
     controller.spawn_background();
@@ -287,10 +251,13 @@ pub fn run() -> anyhow::Result<()> {
     center_window(&ui_handle);
 
     let result = ui.run();
-    controller.shutdown_mount();
-    result?;
-    // 定时器需要在 UI 事件循环存活期间保持存在
     drop(ticker);
     drop(theme_timer);
+    // 窗口关闭、显式退出事件循环、平台错误都走同一条幂等收尾路径。
+    controller.begin_close();
+    controller.shutdown_mount();
+    // 不无限等待正在统计目录大小等不可抢占的阻塞任务。
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    result?;
     Ok(())
 }

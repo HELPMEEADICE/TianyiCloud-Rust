@@ -6,9 +6,10 @@ use slint::Model;
 fn with_window(test: impl FnOnce(&MainWindow, &Arc<Controller>)) {
     let root = std::env::temp_dir().join(format!("tianyi-gui-events-{}", uuid::Uuid::new_v4()));
     let ui = boot((1180., 760.));
+    let runtime = crate::backend::runtime().unwrap();
     let c = Controller::with_store(
         ui.as_weak(),
-        Arc::new(Backend::new(ui.as_weak())),
+        runtime.handle().clone(),
         ConfigStore::open_at(root.clone()).unwrap(),
     );
     test(&ui, &c);
@@ -73,5 +74,19 @@ fn login_validation_does_not_start_a_request_or_discard_saved_settings() {
         assert_eq!(ui.get_download_thread_count(), 1);
         assert_eq!(ui.get_upload_thread_count(), 8);
         assert_eq!(ui.get_speed_limit_index(), 1);
+    });
+}
+
+#[test]
+fn keepalive_does_not_retain_the_controller_and_close_is_idempotent() {
+    with_window(|_, c| {
+        let before = Arc::strong_count(c);
+        c.spawn_background();
+        assert_eq!(Arc::strong_count(c), before);
+        c.begin_close();
+        let writes = c.tasks.persist_writes();
+        c.begin_close();
+        assert!(c.transfer_permits.is_closed());
+        assert_eq!(c.tasks.persist_writes(), writes);
     });
 }

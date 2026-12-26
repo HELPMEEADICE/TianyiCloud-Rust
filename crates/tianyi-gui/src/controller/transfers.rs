@@ -45,7 +45,7 @@ impl Controller {
         let folder_id = lock_or_recover(&self.folder_id).clone();
         let name = t("state.default_folder_name");
         let this = Arc::clone(self);
-        self.backend.spawn(move || async move {
+        self.backend.spawn(async move {
             match client.create_folder(&folder_id, name).await {
                 Ok(_) => {
                     this.notice("success", t("toast.folder_created"));
@@ -128,7 +128,7 @@ impl Controller {
     /// 进程退出时能被统一回收，也不会因为连续拖入几十个目录就炸出几十个线程。
     fn spawn_dir_size(self: &Arc<Self>, task_id: u64, path: PathBuf) {
         let this = Arc::clone(self);
-        self.backend.spawn(move || async move {
+        self.backend.spawn(async move {
             match tokio::task::spawn_blocking(move || dir_size(&path)).await {
                 Ok(size) => this.set_task_size(task_id, size),
                 Err(e) => log::warn!("目录大小统计失败（任务 {task_id}）：{e}"),
@@ -179,7 +179,7 @@ impl Controller {
         lock_or_recover(&self.controls).insert(task_id, control.clone());
         let permits = Arc::clone(&self.transfer_permits);
         let this = Arc::clone(self);
-        self.backend.spawn(move || async move {
+        self.backend.spawn(async move {
             // acquire_owned：许可的生命周期与这个任务绑定，任务结束（future 被 drop）
             // 时自动归还，不需要手工计数
             let permit = match Arc::clone(&permits).acquire_owned().await {
@@ -627,10 +627,13 @@ impl Controller {
     ///
     /// 控制句柄仍然调 `cancel()`：`pause()` 只是把会话挂起，进程退出前它还会占着连接与
     /// socket；关窗要的是"立刻停手"，状态由下面的归一化统一负责。
-    pub(super) fn begin_close(self: &Arc<Self>) {
+    pub(crate) fn begin_close(self: &Arc<Self>) {
         // 必须先置位再做归一化：此后任何后台传输的收尾写回都只能留在「已暂停」，
         // 否则最后几毫秒走到 Canceled 分支的任务会把归一化结果覆盖掉。
-        self.shutting_down.store(true, Ordering::SeqCst);
+        if self.shutting_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.transfer_permits.close();
         {
             let controls = lock_or_recover(&self.controls);
             for ctl in controls.values() {

@@ -404,10 +404,9 @@ impl Controller {
 
     fn spawn_qr_login(self: &Arc<Self>, gen: u64) {
         let this = Arc::clone(self);
-        let backend = self.backend.clone();
         let live = Arc::clone(&self.login_gen);
         let ui = self.ui.clone();
-        backend.spawn(move || async move {
+        self.backend.spawn(async move {
             let notifier = AppNotifier { ui, gen, live };
             let http = match reqwest::Client::builder().cookie_store(true).build() {
                 Ok(c) => c,
@@ -459,8 +458,7 @@ impl Controller {
             ui.set_login_error(SharedString::default());
         });
         let this = Arc::clone(self);
-        let backend = self.backend.clone();
-        backend.spawn(move || async move {
+        self.backend.spawn(async move {
             let client = Arc::new(TianyiClient::new(
                 this.store.load_config().unwrap_or_default(),
                 acc,
@@ -554,7 +552,6 @@ impl Controller {
         });
 
         let this = Arc::clone(self);
-        let backend = self.backend.clone();
         let ui = self.ui.clone();
         let notifier = AppNotifier {
             ui,
@@ -565,7 +562,7 @@ impl Controller {
         let password = password.to_string();
         let captcha = captcha.to_string();
 
-        backend.spawn(move || async move {
+        self.backend.spawn(async move {
             let http = match reqwest::Client::builder().cookie_store(true).build() {
                 Ok(c) => c,
                 Err(e) => {
@@ -661,7 +658,7 @@ impl Controller {
     /// 跨进程文件锁可能阻塞，写入留在后台。持锁再核代际，避免退出后恢复 last_account。
     fn save_login(self: &Arc<Self>, gen: u64, account: AccountConfig) {
         let this = Arc::clone(self);
-        self.backend.spawn(move || async move {
+        self.backend.spawn(async move {
             let username = account.username.clone();
             if let Err(e) = this.store.update_accounts(|accounts| {
                 if this.login_gen.load(Ordering::SeqCst) == gen {
@@ -753,12 +750,17 @@ impl Controller {
     // 后台任务
     // ==================================================================
     pub fn spawn_background(self: &Arc<Self>) {
-        let this = Arc::clone(self);
-        let backend = self.backend.clone();
-        backend.spawn(move || async move {
+        let owner = Arc::downgrade(self);
+        self.backend.spawn(async move {
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-                if let Some(client) = this.client() {
+                tokio::time::sleep(Duration::from_secs(300)).await;
+                let Some(this) = owner.upgrade() else { break };
+                if this.shutting_down.load(Ordering::SeqCst) {
+                    break;
+                }
+                let client = this.client();
+                drop(this);
+                if let Some(client) = client {
                     if let Err(e) = client.keep_alive().await {
                         log::debug!("keepalive: {e}");
                     }

@@ -26,7 +26,6 @@ use self::mount::MountState;
 use self::session::{degrade_message, ConfigStore};
 use self::transfers::TransferSnapshot;
 use crate::app::{DirectLink, MainWindow, Theme};
-use crate::backend::Backend;
 use crate::i18n::{t, tf};
 use slint::{ComponentHandle, SharedString, Weak};
 use std::collections::HashMap;
@@ -36,9 +35,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tianyi_core::client::TianyiClient;
 use tianyi_core::config::{AppConfig, LanguageMode, ThemeMode};
+use tianyi_core::lock_or_recover;
 use tianyi_core::models::FileObject;
 use tianyi_core::ratelimit::RateLimiter;
 use tianyi_core::task::{TaskManager, TransferControl};
+use tokio::runtime::Handle;
 
 /// 根目录 id：与 CLI 共用同一份定义（tianyi_core::cloudpath）
 use tianyi_core::cloudpath::ROOT_FOLDER_ID;
@@ -139,7 +140,7 @@ pub struct Controller {
     ///
     /// 用来判断"已经在 UI 线程上"的调用可以同步执行闭包，不必再排一次事件循环。
     ui_thread: std::thread::ThreadId,
-    backend: Arc<Backend>,
+    backend: Handle,
     store: ConfigStore,
     client: Mutex<Option<Arc<TianyiClient>>>,
     current_user: Mutex<String>,
@@ -223,12 +224,11 @@ pub struct Controller {
     mount: Mutex<MountState>,
 
     // ---------------- 拖拽 ----------------
-    drag_state: Mutex<Option<&'static crate::DragDropState>>,
     #[cfg(windows)]
     drag_out_busy: AtomicBool,
 }
 impl Controller {
-    pub fn new(ui: Weak<MainWindow>, backend: Arc<Backend>) -> Arc<Self> {
+    pub fn new(ui: Weak<MainWindow>, backend: Handle) -> Arc<Self> {
         // 配置目录不可写时降级启动（主目录 → 临时目录 → 内存态），绝不 panic：
         // 一个只读的 AppData 不应该让整个客户端起不来。
         let (store, degraded) = ConfigStore::open();
@@ -242,7 +242,7 @@ impl Controller {
         c
     }
 
-    fn with_store(ui: Weak<MainWindow>, backend: Arc<Backend>, store: ConfigStore) -> Arc<Self> {
+    fn with_store(ui: Weak<MainWindow>, backend: Handle, store: ConfigStore) -> Arc<Self> {
         // 内存态下不配持久化路径：既写不进去，也没必要留下半个任务文件
         let persist_path = if store.is_persistent() {
             Some(store.root().join("tasks.json"))
@@ -293,7 +293,6 @@ impl Controller {
             theme_mode: Mutex::new(theme_mode),
             notice_slot: Arc::new(Mutex::new(NoticeSlot::default())),
             mount: Mutex::new(MountState::default()),
-            drag_state: Mutex::new(None),
             #[cfg(windows)]
             drag_out_busy: AtomicBool::new(false),
         });
@@ -510,22 +509,6 @@ impl Controller {
     }
 }
 
-// ==================================================================
-// 基础设施：锁恢复 + 配置目录降级
-// ==================================================================
-
-/// 取锁；若锁已被 panic 毒化，记录 warn 并继续用内部数据（不连锁 panic）
-///
-/// 控制器里每个 `Mutex` 装的都是"可重建的 UI 状态"（当前目录、选择集、提示条……），
-/// 中毒只说明之前某次持锁期间 panic 过一次，数据本身仍然可用。`unwrap()` 会让之后
-/// 每一次取锁都 panic，把一次局部故障放大成整个进程不可用，所以统一改成继续用。
-fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| {
-        log::warn!("互斥锁已中毒，继续使用其中的数据（避免连锁 panic）");
-        e.into_inner()
-    })
-}
-
 /// 是否可以在当前线程上同步执行 UI 闭包
 ///
 /// 只做一件事：比较线程 id。抽成纯函数是为了能单测——真正的线程分支没法在单测里
@@ -665,6 +648,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::time::Duration;
+    use tianyi_core::lock_or_recover;
     use tianyi_core::models::FileObject;
     use tianyi_core::task::{Task, TaskDirection, TaskStatus};
 

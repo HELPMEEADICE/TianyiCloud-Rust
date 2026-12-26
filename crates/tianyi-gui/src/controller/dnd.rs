@@ -1,4 +1,4 @@
-//! 拖拽：DragDropState 对接、网盘内移动、拖出下载与清理。
+//! 拖拽：网盘内移动、拖出下载与清理。
 use super::*;
 use std::sync::Arc;
 // 拖出下载只在 Windows 上有实现，下面这些符号全部只在 `cfg(windows)` 的
@@ -18,10 +18,6 @@ impl Controller {
     // ==================================================================
     // 拖拽
     // ==================================================================
-    pub fn set_drag_state(&self, state: &'static crate::DragDropState) {
-        *lock_or_recover(&self.drag_state) = Some(state);
-    }
-
     /// 判断拖放目标是否可接收
     pub(super) fn check_drop_target(
         &self,
@@ -62,7 +58,7 @@ impl Controller {
         let folder_id = folder_id.to_string();
         let name = src.name.clone();
         let this = Arc::clone(self);
-        self.backend.spawn(move || async move {
+        self.backend.spawn(async move {
             match client.move_to(&file, &folder_id).await {
                 Ok(_) => {
                     this.notice("success", tf("toast.moved", &[("name", &name)]));
@@ -95,7 +91,7 @@ impl Controller {
             api.set_active(true);
             api.set_active_id(SharedString::from(id.as_str()));
         });
-        self.backend.spawn(move || async move {
+        self.backend.spawn(async move {
             let temp_dir = std::env::temp_dir().join("tianyi-dragout");
             let _ = std::fs::create_dir_all(&temp_dir);
             let temp_path = temp_dir.join(sanitize_file_name(&name));
