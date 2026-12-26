@@ -1,0 +1,79 @@
+use super::*;
+
+/// 单路上传的进度回调位于两个分片之间，确定性地改变第二片的来源。
+async fn assert_rewritten_tail_is_rejected(replacement: &'static [u8]) {
+    let (client, calls, server) = mock_upload_client(false).await;
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("source");
+    std::fs::write(&path, b"abcdef").unwrap();
+    let edit = path.clone();
+    let options = UploadOptions {
+        part_size: 3,
+        thread_count: 1,
+        ..Default::default()
+    };
+    let result = upload(
+        &client,
+        "0",
+        &path,
+        &options,
+        Arc::new(move |n| {
+            assert_eq!(n, 3);
+            std::fs::write(&edit, replacement).unwrap();
+        }),
+        &TransferControl::new(),
+    )
+    .await;
+    server.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(result.is_err());
+    assert_eq!(calls.inits.load(Ordering::SeqCst), 1);
+    assert_eq!(&*calls.puts.lock().unwrap(), &[("/part1".into(), 3)]);
+    assert_eq!(calls.commits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn truncated_source_cannot_reach_commit() {
+    assert_rewritten_tail_is_rejected(b"abcde").await;
+}
+
+#[tokio::test]
+async fn complete_prefix_is_published_offline_with_or_without_a_digest() {
+    let mut client = test_client();
+    client.api_base = "http://127.0.0.1:1".into();
+    let dir = tmp_dir("offline-publish");
+    let dest = dir.join("result");
+    let data = b"ready";
+    for md5 in [
+        String::new(),
+        "opaque-version".to_owned(),
+        crypto::md5_hex(data).to_ascii_lowercase(),
+    ] {
+        let file = crate::FileObject {
+            id: "fixed".into(),
+            size: data.len() as i64,
+            md5,
+            ..Default::default()
+        };
+        let size = data.len() as u64;
+        let part = part_path_of(&dest, &client, &DownloadSource::Cloud(&file), size);
+        std::fs::write(&part, data).unwrap();
+        let (progress, seen) = collect_progress();
+        let outcome = download(
+            &client,
+            &file,
+            &dest,
+            &DownloadOptions::default(),
+            progress,
+            &TransferControl::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        assert_eq!(&*seen.lock().unwrap(), &[size]);
+        assert!(!part.exists());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod integrity;
+
 /// 验证分片 MD5 计算与 Go 端 FastUpload 一致：
 /// 分片 MD5 = MD5(分片内容) 的大写 hex，而非分片原始字节 hex
 #[tokio::test]
