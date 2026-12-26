@@ -71,10 +71,10 @@ impl Controller {
 
     #[cfg(windows)]
     pub(super) fn handle_drag_out(self: &Arc<Self>, id: &str, name: &str) {
-        if self.client().is_none() {
+        let Some(client) = self.client() else {
             self.notice("error", t("toast.login_required"));
             return;
-        }
+        };
         let Some(file) = self.find_visible(id) else {
             return;
         };
@@ -92,32 +92,40 @@ impl Controller {
             api.set_active_id(SharedString::from(id.as_str()));
         });
         self.backend.spawn(async move {
-            let temp_dir = std::env::temp_dir().join("tianyi-dragout");
-            let _ = std::fs::create_dir_all(&temp_dir);
-            let temp_path = temp_dir.join(sanitize_file_name(&name));
-            let ok = if let Some(client) = this.client() {
+            // 每次拖出独占目录，避免同名文件或其它账号复用遗留的 .part。
+            let temp = DragTemp::create();
+            let mut dropped = None;
+            if let Ok(dir) = temp {
+                let path = dir.0.join(sanitize_file_name(&name));
                 let opts = DownloadOptions::default();
                 let ctl = TransferControl::new();
                 let prog: transfer::ProgressCallback = Arc::new(|_| {});
-                matches!(
-                    transfer::download(&client, &file, &temp_path, &opts, prog, &ctl).await,
+                let ok = matches!(
+                    transfer::download(&client, &file, &path, &opts, prog, &ctl).await,
                     Ok(DownloadOutcome::Completed)
-                )
-            } else {
-                false
-            };
-            if !ok {
-                this.clear_drag_out_active();
-                this.drag_out_busy.store(false, Ordering::SeqCst);
-                this.notice("error", t("error.drag_out_failed"));
-                return;
+                );
+                if ok && this.current_client(&client) {
+                    dropped = tokio::task::spawn_blocking(move || {
+                        let paths = [path];
+                        let result = crate::dragout::do_drag_drop(&paths).unwrap_or(false);
+                        crate::dragout::cleanup_temp_paths(&paths);
+                        drop(dir);
+                        result
+                    })
+                    .await
+                    .ok();
+                }
             }
-            let temp_refs = [temp_path.clone()];
-            let dropped = crate::dragout::do_drag_drop(&temp_refs).unwrap_or(false);
-            crate::dragout::cleanup_temp_paths(&temp_refs);
             this.drag_out_busy.store(false, Ordering::SeqCst);
             this.clear_drag_out_active();
             invoke_ui(&ui, move |win| {
+                if !this.current_client(&client) {
+                    return;
+                }
+                let Some(dropped) = dropped else {
+                    this.notice("error", t("error.drag_out_failed"));
+                    return;
+                };
                 // 系统拖拽结束后松开左键的消息可能被 OLE 消费，主动派发一次 PointerReleased
                 use slint::platform::{PointerEventButton, WindowEvent};
                 use slint::LogicalPosition;
@@ -156,4 +164,37 @@ impl Controller {
 pub(super) struct MovedFile {
     pub(super) id: String,
     pub(super) name: String,
+}
+
+#[cfg(windows)]
+struct DragTemp(PathBuf);
+
+#[cfg(windows)]
+impl DragTemp {
+    fn create() -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("tianyi-dragout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DragTemp {
+    fn drop(&mut self) {
+        // 仅清理本次独占创建的目录，包括中断时残留的分片。
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn drag_out_temp_files_are_private_to_one_operation() {
+    let first = DragTemp::create().unwrap();
+    let second = DragTemp::create().unwrap();
+    assert_ne!(first.0, second.0);
+    let partial = first.0.join("example.part");
+    std::fs::write(&partial, []).unwrap();
+    drop(first);
+    assert!(!partial.exists());
+    assert!(second.0.exists());
 }

@@ -90,3 +90,23 @@ fn keepalive_does_not_retain_the_controller_and_close_is_idempotent() {
         assert_eq!(c.tasks.persist_writes(), writes);
     });
 }
+
+#[test]
+fn captured_views_survive_space_changes_and_reject_late_callbacks_after_logout() {
+    use tianyi_core::{AccountConfig, Space};
+    with_window(|ui, c| {
+        let client = TianyiClient::new(AppConfig::default_config(), AccountConfig::default());
+        let personal = c.install_space(&client, Space::Personal);
+        let family = c.install_space(&personal, Space::Family);
+        assert!(!personal.is_family());
+        assert!(family.is_family());
+        assert!(!c.current_client(&personal));
+        assert!(c.current_client(&family));
+        let next = c.install_space(&family, Space::Personal);
+        assert!(!c.current_client(&personal));
+        assert!(!c.current_client(&family));
+        assert!(c.current_client(&next));
+        ui.invoke_logout();
+        assert!(!c.current_client(&next));
+    });
+}

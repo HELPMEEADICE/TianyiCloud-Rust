@@ -5,11 +5,11 @@ use slint::{Model, ModelNotify, ModelTracker, SharedString};
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tianyi_core::file::{self, FileKind};
 use tianyi_core::models::FileObject;
 use tianyi_core::task::{Task, TaskDirection, TaskStatus};
+use tianyi_core::Space;
 use tokio::io::{AsyncWriteExt, BufWriter};
 
 /// 目录、控制器与 ListView 共享同一个快照。只为视口真正请求的行构造带格式的
@@ -110,7 +110,7 @@ impl Controller {
     // 目录浏览
     // ==================================================================
     fn space_label(&self) -> &'static str {
-        if lock_or_recover(&self.space).as_str() == "family" {
+        if self.client().is_some_and(|client| client.is_family()) {
             t("space.family")
         } else {
             t("space.personal")
@@ -374,7 +374,10 @@ impl Controller {
         );
 
         self.directory.spawn(gen, &self.backend, async move {
-            match client.list_files(&folder_id).await {
+            match client
+                .read_with_refresh(|| client.list_files(&folder_id))
+                .await
+            {
                 Ok(mut files) => {
                     if this.directory.current() != gen {
                         return; // 已被更新的请求取代
@@ -452,14 +455,13 @@ impl Controller {
     }
 
     pub(super) fn load_capacity(self: &Arc<Self>) {
-        let gen = self.space_gen.load(Ordering::SeqCst);
         let Some(client) = self.client() else { return };
         let this = Arc::clone(self);
         self.backend.spawn(async move {
-            let Ok(cap) = client.get_capacity().await else {
+            let Ok(cap) = client.read_with_refresh(|| client.get_capacity()).await else {
                 return;
             };
-            if this.space_gen.load(Ordering::SeqCst) != gen {
+            if !this.current_client(&client) {
                 return;
             }
             let (total, used) = if client.is_family() {
@@ -480,7 +482,11 @@ impl Controller {
             } else {
                 0.0
             };
+            let c = Arc::clone(&this);
             this.set_ui_state(move |ui| {
+                if !c.current_client(&client) {
+                    return;
+                }
                 ui.set_total_space(SharedString::from(total_s));
                 ui.set_used_space(SharedString::from(used_s));
                 ui.set_capacity_ratio(ratio);
@@ -527,12 +533,8 @@ impl Controller {
     }
 
     pub(super) fn switch_space(self: &Arc<Self>, space: &str) {
-        let space = if space == "family" {
-            "family"
-        } else {
-            "personal"
-        }
-        .to_string();
+        let Some(active) = self.client() else { return };
+        let space = Space::parse(space).unwrap_or_default();
 
         // —— 空操作早退 ——
         // 导航栏的「个人云 / 家庭云」每点一次都走这里。原实现无条件清空
@@ -542,7 +544,11 @@ impl Controller {
         //
         // 只挡「同一空间 + 已在根目录 + 非搜索态」这一种：子目录里点回根目录
         // 仍然要切换（那是真实的目录变更），必须保留。
-        let current_space = lock_or_recover(&self.space).clone();
+        let current_space = if active.is_family() {
+            Space::Family
+        } else {
+            Space::Personal
+        };
         let at_root = lock_or_recover(&self.folder_id).as_str() == ROOT_FOLDER_ID
             && lock_or_recover(&self.path_stack).is_empty();
         // 搜索态是 UI 侧属性：只有站在 UI 线程上才读得到。读不到（跨线程调用这条
@@ -552,20 +558,16 @@ impl Controller {
             Some(ui) => ui.get_searching(),
             None => true,
         };
-        if !Self::should_switch_space(&current_space, at_root, searching, &space) {
+        if !Self::should_switch_space(current_space.as_str(), at_root, searching, space.as_str()) {
             return;
         }
 
-        *lock_or_recover(&self.space) = space.clone();
-        let gen = self.space_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let client = self.install_space(&active, space);
         self.directory.invalidate();
         self.search.invalidate();
         *lock_or_recover(&self.folder_id) = ROOT_FOLDER_ID.to_string();
         lock_or_recover(&self.path_stack).clear();
         self.clear_entries();
-
-        let Some(client) = self.client() else { return };
-        client.set_account(|acc| acc.space_type = space.clone());
 
         self.set_ui_state(|ui| {
             ui.set_searching(false);
@@ -576,7 +578,7 @@ impl Controller {
         self.set_list_state("loading", t("status.switching_space"));
         self.push_crumbs();
 
-        if space == "personal" {
+        if space == Space::Personal {
             self.load_dir(false);
             self.load_capacity();
             return;
@@ -585,31 +587,20 @@ impl Controller {
         // 家庭云需要先拿到 familyId
         let this = Arc::clone(self);
         self.backend.spawn(async move {
-            match client.ensure_family_id().await {
-                Ok(_) => {
-                    if this.space_gen.load(Ordering::SeqCst) != gen {
-                        return;
-                    }
-                    this.load_dir(false);
-                    this.load_capacity();
+            let result = client.read_with_refresh(|| client.ensure_family_id()).await;
+            let c = Arc::clone(&this);
+            this.set_ui_state(move |ui| {
+                if !c.current_client(&client) {
+                    return;
                 }
-                Err(e) => {
-                    if this.space_gen.load(Ordering::SeqCst) != gen {
-                        return;
-                    }
-                    // 回退个人云，并如实告知失败原因
-                    if let Some(c) = this.client() {
-                        c.set_account(|acc| acc.space_type = "personal".to_string());
-                    }
-                    *lock_or_recover(&this.space) = "personal".to_string();
-                    this.set_ui_state(|ui| {
-                        ui.set_current_page(0);
-                    });
-                    this.notice("error", tf("error.family_unavailable", &[("e", &e)]));
-                    this.load_dir(false);
-                    this.load_capacity();
+                if let Err(e) = result {
+                    c.install_space(&client, Space::Personal);
+                    ui.set_current_page(0);
+                    c.notice("error", tf("error.family_unavailable", &[("e", &e)]));
                 }
-            }
+                c.load_dir(false);
+                c.load_capacity();
+            });
         });
     }
 
@@ -1036,13 +1027,6 @@ impl Controller {
         });
     }
 
-    fn current_file_session(&self, generation: u64, client: &Arc<TianyiClient>) -> bool {
-        self.space_gen.load(Ordering::SeqCst) == generation
-            && self
-                .client()
-                .is_some_and(|active| Arc::ptr_eq(&active, client))
-    }
-
     pub(super) fn link_selected(self: &Arc<Self>) {
         let targets: Vec<FileObject> = self.targets().into_iter().filter(|f| !f.is_dir).collect();
         if targets.is_empty() {
@@ -1051,13 +1035,14 @@ impl Controller {
         }
         let Some(client) = self.client() else { return };
         let this = Arc::clone(self);
-        let generation = self.space_gen.load(Ordering::SeqCst);
         self.backend.spawn(async move {
             let mut links = Vec::new();
             let mut failure = None;
             for f in targets {
-                let result = client.get_download_url(&f.id).await;
-                if !this.current_file_session(generation, &client) {
+                let result = client
+                    .read_with_refresh(|| client.get_download_url(&f.id))
+                    .await;
+                if !this.current_client(&client) {
                     return;
                 }
                 match result {
@@ -1079,7 +1064,7 @@ impl Controller {
             let c = Arc::clone(&this);
             this.set_ui_state(move |_| {
                 // 等待事件循环时可能已登出。剪贴板、历史和通知都必须在检查之后提交。
-                if !c.current_file_session(generation, &client) {
+                if !c.current_client(&client) {
                     return;
                 }
                 if count == 0 {
@@ -1185,7 +1170,10 @@ impl Controller {
             if this.search.current() != gen {
                 return;
             }
-            match client.search_files(&keyword).await {
+            match client
+                .read_with_refresh(|| client.search_files(&keyword))
+                .await
+            {
                 Ok(mut files) => {
                     if this.search.current() != gen {
                         return;
@@ -1250,7 +1238,6 @@ impl Controller {
     fn preview_file(self: &Arc<Self>, id: &str, name: &str) {
         let kind = file::classify(name);
         let Some(client) = self.client() else { return };
-        let generation = self.space_gen.load(Ordering::SeqCst);
         let media = matches!(kind, FileKind::Video | FileKind::Audio);
         let key = self.find_visible(id).and_then(PreviewKey::from_file);
         let id = id.to_string();
@@ -1261,14 +1248,16 @@ impl Controller {
             if !media {
                 let cached = lock_or_recover(&this.previews).find(key.as_ref());
                 if let Some(file) = cached {
-                    if this.current_file_session(generation, &client) {
+                    if this.current_client(&client) {
                         this.open_preview(&file.path, &name);
                     }
                     return;
                 }
             }
-            let result = client.get_download_url(&id).await;
-            if !this.current_file_session(generation, &client) {
+            let result = client
+                .read_with_refresh(|| client.get_download_url(&id))
+                .await;
+            if !this.current_client(&client) {
                 return;
             }
             let url = match result {
@@ -1293,7 +1282,7 @@ impl Controller {
             match download_preview(client.http_client(), &url, &name, &std::env::temp_dir()).await {
                 Ok(path) => {
                     let preview = Arc::new(PreviewFile::new(key, path));
-                    if !this.current_file_session(generation, &client) {
+                    if !this.current_client(&client) {
                         return;
                     }
                     if let Err(e) = preview.verify_size() {
@@ -1304,11 +1293,11 @@ impl Controller {
                         return;
                     }
                     let mut cache = lock_or_recover(&this.previews);
-                    if this.current_file_session(generation, &client) {
+                    if this.current_client(&client) {
                         cache.remember(preview);
                     }
                 }
-                Err(e) if this.current_file_session(generation, &client) => {
+                Err(e) if this.current_client(&client) => {
                     this.notice("error", tf("error.preview_failed", &[("e", &e)]));
                 }
                 Err(_) => {}

@@ -177,6 +177,9 @@ impl Controller {
         }
         let control = TransferControl::new();
         lock_or_recover(&self.controls).insert(task_id, control.clone());
+        // 在排队前捕获确定的账号和空间，不能在拿到许可后重新读取窗口的选择。
+        let client = self.client();
+        let space = self.space_gen.load(Ordering::SeqCst);
         let permits = Arc::clone(&self.transfer_permits);
         let this = Arc::clone(self);
         self.backend.spawn(async move {
@@ -212,25 +215,30 @@ impl Controller {
             }
             let _ = this.tasks.transition(task_id, TaskStatus::Running);
             this.dirty.store(true, Ordering::SeqCst);
-            this.run_transfer(task, control).await;
+            if let Some(client) = client {
+                this.run_transfer(task, control, client, space).await;
+            } else {
+                this.finish_task(
+                    task_id,
+                    TaskStatus::Failed,
+                    Some(t("state.not_logged_in").to_string()),
+                );
+                lock_or_recover(&this.controls).remove(&task_id);
+            }
             // 传输结束（完成/暂停/取消/失败）后把名额让给排队中的任务
             drop(permit);
             this.dirty.store(true, Ordering::SeqCst);
         });
     }
 
-    pub(super) async fn run_transfer(self: &Arc<Self>, task: Task, control: TransferControl) {
+    async fn run_transfer(
+        self: &Arc<Self>,
+        task: Task,
+        control: TransferControl,
+        client: Arc<TianyiClient>,
+        space: u64,
+    ) {
         let task_id = task.id;
-        let space = self.space_gen.load(Ordering::SeqCst);
-        let Some(client) = self.client() else {
-            self.finish_task(
-                task_id,
-                TaskStatus::Failed,
-                Some(t("state.not_logged_in").to_string()),
-            );
-            lock_or_recover(&self.controls).remove(&task_id);
-            return;
-        };
         let progress = self.progress_callback(task_id, task.file_size);
         let cfg = self
             .store

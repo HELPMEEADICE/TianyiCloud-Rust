@@ -586,14 +586,10 @@ impl Controller {
                 this.save_login(gen + 1, account);
             }
 
-            this.space_gen.fetch_add(1, Ordering::SeqCst);
-            *lock_or_recover(&this.current_user) = username.clone();
-            *lock_or_recover(&this.space) = "personal".to_string();
+            this.install_space(&client, tianyi_core::Space::Personal);
             *lock_or_recover(&this.folder_id) = ROOT_FOLDER_ID.to_string();
             lock_or_recover(&this.path_stack).clear();
             this.clear_entries();
-            client.set_account(|a| a.space_type = "personal".into());
-            *lock_or_recover(&this.client) = Some(client);
 
             let initial = account_initial(&username);
             ui.set_login_loading(false);
@@ -663,8 +659,6 @@ impl Controller {
         }
         lock_or_recover(&self.rate_samples).clear();
         *lock_or_recover(&self.client) = None;
-        *lock_or_recover(&self.current_user) = String::new();
-        *lock_or_recover(&self.space) = "personal".to_string();
         *lock_or_recover(&self.folder_id) = ROOT_FOLDER_ID.to_string();
         lock_or_recover(&self.path_stack).clear();
         self.clear_entries();

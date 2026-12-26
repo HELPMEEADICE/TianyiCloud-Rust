@@ -144,11 +144,8 @@ pub struct Controller {
     backend: Handle,
     store: ConfigStore,
     client: Mutex<Option<Arc<TianyiClient>>>,
-    current_user: Mutex<String>,
 
     // ---------------- 目录状态 ----------------
-    /// "personal" | "family"
-    space: Mutex<String>,
     folder_id: Mutex<String>,
     /// 已进入的目录栈：(目录 id, 目录名)
     path_stack: Mutex<Vec<(String, String)>>,
@@ -263,8 +260,6 @@ impl Controller {
             backend,
             store,
             client: Mutex::new(None),
-            current_user: Mutex::new(String::new()),
-            space: Mutex::new("personal".to_string()),
             folder_id: Mutex::new(ROOT_FOLDER_ID.to_string()),
             path_stack: Mutex::new(Vec::new()),
             dir_rows: Mutex::default(),
@@ -385,6 +380,21 @@ impl Controller {
 
     fn client(&self) -> Option<Arc<TianyiClient>> {
         lock_or_recover(&self.client).clone()
+    }
+
+    /// UI 线程切换空间时替换整个视图。原有请求、排队传输继续使用旧视图。
+    fn install_space(&self, client: &TianyiClient, space: tianyi_core::Space) -> Arc<TianyiClient> {
+        let next = Arc::new(client.for_space(space));
+        self.space_gen.fetch_add(1, Ordering::SeqCst);
+        *lock_or_recover(&self.client) = Some(Arc::clone(&next));
+        next
+    }
+
+    fn current_client(&self, client: &Arc<TianyiClient>) -> bool {
+        !self.shutting_down.load(Ordering::SeqCst)
+            && self
+                .client()
+                .is_some_and(|active| Arc::ptr_eq(&active, client))
     }
 
     /// 取当前限速值对应的桶（同一个值永远返回同一个 `Arc`）
