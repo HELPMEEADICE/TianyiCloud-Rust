@@ -184,7 +184,11 @@ pub(super) enum DownloadSource<'a> {
 impl DownloadSource<'_> {
     async fn resolve(&self, client: &TianyiClient) -> Result<String> {
         match self {
-            Self::Cloud(file) => client.get_download_url(&file.id).await,
+            // 仅直链查询是可重放的签名 GET。分片地址本身的拒绝由 DownloadLink 处理。
+            Self::Cloud(file) => {
+                let query = || client.get_download_url(&file.id);
+                client.read_with_refresh(query).await
+            }
             #[cfg(test)]
             Self::Direct(url) => Ok((*url).to_owned()),
             #[cfg(test)]
@@ -537,4 +541,62 @@ pub fn parse_content_range(raw: &str) -> Option<(u64, u64, Option<u64>)> {
         return None;
     }
     Some((start, stop, total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::scripted_server;
+
+    #[tokio::test]
+    async fn link_query_refreshes_an_expired_login_at_most_once() {
+        let expired = r#"{"errorCode":"InvalidSessionKey"}"#;
+        let session = r#"{
+            "res_code":0,"res_message":"ok","loginName":"fixture","keepAlive":10,
+            "sessionKey":"renewed","sessionSecret":"fixture",
+            "familySessionKey":"family","familySessionSecret":"fixture"
+        }"#;
+        let success = r#"{"fileDownloadUrl":"https://download.invalid/object"}"#;
+        let file = FileObject {
+            id: "object".into(),
+            ..Default::default()
+        };
+        for reply in [success, expired] {
+            let (base, server) = scripted_server(vec![expired, session, reply]).await;
+            let mut client = TianyiClient::new(Default::default(), Default::default());
+            client.api_base = base;
+            let transfer = client.clone_for_transfer();
+            let result = DownloadSource::Cloud(&file).resolve(&transfer).await;
+            assert_eq!(client.token().session_key, "renewed");
+            if reply == expired {
+                assert!(result.unwrap_err().is_session_invalid());
+            } else {
+                assert_eq!(result.unwrap(), "https://download.invalid/object");
+            }
+            let requests = server.await.unwrap();
+            assert_eq!(requests.len(), 3);
+            assert!(requests[1].starts_with("GET /getSessionForPC.action?"));
+            for i in [0, 2] {
+                assert!(requests[i].starts_with("GET /getFileDownloadUrl.action?"));
+                assert!(requests[i].contains("fileId=object"));
+            }
+            let renewed = requests[2].to_ascii_lowercase();
+            assert!(renewed.contains("sessionkey: renewed"));
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_link_denial_does_not_refresh_the_login() {
+        let (base, server) = scripted_server(vec![r#"{"errorCode":"Denied"}"#]).await;
+        let mut client = TianyiClient::new(Default::default(), Default::default());
+        client.api_base = base;
+        let file = FileObject {
+            id: "object".into(),
+            ..Default::default()
+        };
+        let source = DownloadSource::Cloud(&file);
+        let error = source.resolve(&client).await.unwrap_err();
+        assert_eq!(error.code_name(), Some("Denied"));
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
 }
