@@ -401,6 +401,17 @@ async fn full_search_page_keeps_distinct_ids_with_the_same_display_name() {
 }
 
 #[tokio::test]
+async fn repeated_full_pages_stop_before_a_third_request() {
+    let page = search_page(1..61);
+    let (base, server) = scripted_server(vec![page.clone(), page]).await;
+    let mut client = test_client();
+    client.api_base = base;
+    let error = client.search_files("same").await.unwrap_err();
+    assert!(matches!(error, Error::Api(ref msg) if msg.contains("重复")));
+    assert_eq!(server.await.unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn failed_refresh_is_shared_without_replaying_reads_or_poisoning_the_next_round() {
     let (base, hits) = spawn_mock_server(503, 1, RENEWED).await;
     let mut client = test_client();

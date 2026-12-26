@@ -2,7 +2,7 @@
 use super::TianyiClient;
 use crate::models::*;
 use crate::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 #[derive(Clone, Copy)]
@@ -98,6 +98,7 @@ impl TianyiClient {
         let url = format!("{}/{prefix}{endpoint}.action", self.api_url());
         params.insert("pageSize".into(), page_size.to_string());
         let mut all = Vec::new();
+        let mut seen = HashSet::new();
         for number in 1u64.. {
             params.insert("pageNum".into(), number.to_string());
             let text = self.signed_get_json(&url, &params, family).await?;
@@ -106,9 +107,17 @@ impl TianyiClient {
             let page = resp.file_list_ao;
             let finished =
                 page.count == 0 || page.file_list.len() + page.folder_list.len() < page_size;
+            let start = all.len();
             query.append(page, &mut all);
             if finished {
                 break;
+            }
+            // 服务端忽略 pageNum 时不能不断追加同一批对象。保留重叠页的原始顺序，
+            // 只有满页完全没有新的 (类型, ID) 时才报错，不按显示名去重。
+            let before = seen.len();
+            seen.extend(all[start..].iter().map(|item| (item.is_dir, item.id.clone())));
+            if seen.len() == before {
+                return Err(Error::Api("服务端重复返回同一批目录项".into()));
             }
         }
         Ok(all)
