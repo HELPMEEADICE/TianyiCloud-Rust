@@ -13,7 +13,7 @@ use crate::client::TianyiClient;
 use crate::config::AppConfig;
 use crate::error::Error;
 use crate::ratelimit::RateLimiter;
-use crate::task::{TaskDirection, TransferControl};
+use crate::task::{ControlState, Task, TaskDirection, TransferControl};
 use crate::transfer::{
     self, DownloadOptions, DownloadOutcome, ProgressCallback, UploadOptions, UploadOutcome,
 };
@@ -62,6 +62,19 @@ impl JobRequest {
             remote_name: name,
             remote_size: size,
             local_path,
+        }
+    }
+}
+
+/// GUI 运行和 CLI 恢复均以已登记的任务为准，避免重读本地文件或错误切换云端 ID。
+impl From<&Task> for JobRequest {
+    fn from(task: &Task) -> Self {
+        Self {
+            direction: task.direction,
+            remote_id: task.remote_folder_id.clone(),
+            remote_name: task.file_name.clone(),
+            remote_size: task.file_size,
+            local_path: task.local_path.clone(),
         }
     }
 }
@@ -126,15 +139,22 @@ pub async fn run(
     progress: ProgressCallback,
     control: &TransferControl,
 ) -> JobOutcome {
-    match req.direction {
+    match control.state() {
+        ControlState::Paused => return JobOutcome::Paused,
+        ControlState::Canceled => return JobOutcome::Canceled,
+        ControlState::Running => {}
+    }
+    let result = match req.direction {
         TaskDirection::Download => {
+            let Ok(size) = i64::try_from(req.remote_size) else {
+                return JobOutcome::Failed("下载文件大小超出范围".into());
+            };
             let file = crate::models::FileObject {
                 id: req.remote_id.clone(),
-                name: req.remote_name.clone(),
-                size: req.remote_size as i64,
+                size,
                 ..Default::default()
             };
-            match transfer::download(
+            transfer::download(
                 client,
                 &file,
                 &req.local_path,
@@ -143,54 +163,44 @@ pub async fn run(
                 control,
             )
             .await
-            {
-                Ok(DownloadOutcome::Completed) => JobOutcome::Completed,
-                Ok(DownloadOutcome::Paused) => JobOutcome::Paused,
-                Ok(DownloadOutcome::Canceled) => JobOutcome::Canceled,
-                Err(e) if e.is_interrupted() => from_interrupted(&e),
-                Err(e) => JobOutcome::Failed(e.to_string()),
-            }
+            .map(|outcome| match outcome {
+                DownloadOutcome::Completed => JobOutcome::Completed,
+                DownloadOutcome::Paused => JobOutcome::Paused,
+                DownloadOutcome::Canceled => JobOutcome::Canceled,
+            })
         }
-        TaskDirection::Upload => {
-            if req.local_path.is_dir() {
-                match transfer::upload_folder_recursive(
-                    client,
-                    &req.remote_id,
-                    &req.local_path,
-                    &opts.upload,
-                    progress,
-                    control,
-                )
-                .await
-                {
-                    Ok(_) => JobOutcome::Completed,
-                    Err(e) if e.is_interrupted() => from_interrupted(&e),
-                    Err(e) => JobOutcome::Failed(e.to_string()),
-                }
-            } else {
-                match transfer::upload(
-                    client,
-                    &req.remote_id,
-                    &req.local_path,
-                    &opts.upload,
-                    progress,
-                    control,
-                )
-                .await
-                {
-                    Ok(UploadOutcome::Completed(_)) => JobOutcome::Completed,
-                    Ok(UploadOutcome::Paused) => JobOutcome::Paused,
-                    Ok(UploadOutcome::Canceled) => JobOutcome::Canceled,
-                    Err(e) if e.is_interrupted() => from_interrupted(&e),
-                    Err(e) => JobOutcome::Failed(e.to_string()),
-                }
-            }
-        }
-    }
+        TaskDirection::Upload => match tokio::fs::metadata(&req.local_path).await {
+            Ok(meta) if meta.is_dir() => transfer::upload_folder_recursive(
+                client,
+                &req.remote_id,
+                &req.local_path,
+                &opts.upload,
+                progress,
+                control,
+            )
+            .await
+            .map(|_| JobOutcome::Completed),
+            Ok(_) => transfer::upload(
+                client,
+                &req.remote_id,
+                &req.local_path,
+                &opts.upload,
+                progress,
+                control,
+            )
+            .await
+            .map(|outcome| match outcome {
+                UploadOutcome::Completed(_) => JobOutcome::Completed,
+                UploadOutcome::Paused => JobOutcome::Paused,
+                UploadOutcome::Canceled => JobOutcome::Canceled,
+            }),
+            Err(e) => Err(e.into()),
+        },
+    };
+    result.unwrap_or_else(|e| from_error(&e))
 }
 
-/// 把「用户主动中断」的错误映射成暂停/取消
-fn from_interrupted(e: &Error) -> JobOutcome {
+fn from_error(e: &Error) -> JobOutcome {
     match e {
         Error::Paused => JobOutcome::Paused,
         Error::Canceled => JobOutcome::Canceled,
@@ -202,6 +212,63 @@ fn from_interrupted(e: &Error) -> JobOutcome {
 mod tests {
     use super::*;
     use crate::config::AppConfig;
+
+    #[test]
+    fn job_from_task_preserves_both_kinds_of_remote_id() {
+        for direction in [TaskDirection::Download, TaskDirection::Upload] {
+            let task = Task::pending(
+                direction,
+                "sample".into(),
+                42,
+                "local".into(),
+                "cloud".into(),
+            );
+            let req = JobRequest::from(&task);
+            assert_eq!(req.direction, task.direction);
+            assert_eq!(req.remote_id, task.remote_folder_id);
+            assert_eq!(req.remote_name, task.file_name);
+            assert_eq!(req.remote_size, task.file_size);
+            assert_eq!(req.local_path, task.local_path);
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_folder_job_exits_without_creating_a_directory() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let mut client = TianyiClient::new(AppConfig::default(), Default::default());
+        client.api_base = "http://127.0.0.1:1".into();
+        let req = JobRequest::upload("0", dir.clone());
+        let opts = options_for(&AppConfig::default(), None);
+        let control = TransferControl::new();
+        assert!(control.pause());
+        let paused = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            run(
+                &client,
+                &req,
+                &opts,
+                Arc::new(|_| panic!("unexpected progress")),
+                &control,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(paused, JobOutcome::Paused);
+        assert!(control.cancel());
+        assert_eq!(
+            run(
+                &client,
+                &req,
+                &opts,
+                Arc::new(|_| panic!("unexpected progress")),
+                &control
+            )
+            .await,
+            JobOutcome::Canceled
+        );
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn options_follow_config_and_keep_rate_optional() {
@@ -232,10 +299,10 @@ mod tests {
 
     #[test]
     fn interrupted_errors_map_to_paused_or_canceled() {
-        assert_eq!(from_interrupted(&Error::Paused), JobOutcome::Paused);
-        assert_eq!(from_interrupted(&Error::Canceled), JobOutcome::Canceled);
+        assert_eq!(from_error(&Error::Paused), JobOutcome::Paused);
+        assert_eq!(from_error(&Error::Canceled), JobOutcome::Canceled);
         assert!(matches!(
-            from_interrupted(&Error::Api("x".into())),
+            from_error(&Error::Api("x".into())),
             JobOutcome::Failed(_)
         ));
         assert!(JobOutcome::Paused.is_interrupted());
