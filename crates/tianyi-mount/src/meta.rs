@@ -111,10 +111,10 @@ pub fn build_listing(folder_id: &str, mut items: Vec<FileObject>) -> DirListing 
     let mut entries = Vec::with_capacity(items.len());
     let mut by_key = HashMap::with_capacity(items.len());
     for (idx, (obj, name)) in items.into_iter().zip(display).enumerate() {
+        let modified = parse_cloud_time(&obj.last_op_time);
         let created = parse_cloud_time(&obj.create_date)
-            .or_else(|| parse_cloud_time(&obj.last_op_time))
+            .or(modified)
             .unwrap_or(SystemTime::UNIX_EPOCH);
-        let modified = parse_cloud_time(&obj.last_op_time).unwrap_or(created);
         by_key.insert(paths::lookup_key(&name), idx);
         entries.push(Entry {
             id: obj.id,
@@ -127,7 +127,7 @@ pub fn build_listing(folder_id: &str, mut items: Vec<FileObject>) -> DirListing 
                 obj.size.max(0) as u64
             },
             created,
-            modified,
+            modified: modified.unwrap_or(created),
         });
     }
 
@@ -219,21 +219,17 @@ pub fn parse_cloud_time(raw: &str) -> Option<SystemTime> {
     if raw.is_empty() {
         return None;
     }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
-        return Some(SystemTime::UNIX_EPOCH + Duration::from_secs(dt.timestamp().max(0) as u64));
-    }
-    let naive = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S")
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M"))
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw, "%Y/%m/%d %H:%M:%S"))
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S"))
-        .ok()?;
-    let offset = chrono::FixedOffset::east_opt(8 * 3600)?;
-    let dt = naive.and_local_timezone(offset).single()?;
-    let secs = dt.timestamp();
-    if secs < 0 {
-        return Some(SystemTime::UNIX_EPOCH);
-    }
-    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs as u64))
+    let zoned = chrono::DateTime::parse_from_rfc3339(raw).ok();
+    let dt = zoned.or_else(|| {
+        let naive = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S")
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M"))
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw, "%Y/%m/%d %H:%M:%S"))
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S"))
+            .ok()?;
+        let offset = chrono::FixedOffset::east_opt(8 * 3600)?;
+        naive.and_local_timezone(offset).single()
+    })?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(dt.timestamp().max(0) as u64))
 }
 
 /// 把 SystemTime 转成 Windows FILETIME（1601-01-01 起的 100 纳秒数）
@@ -244,7 +240,11 @@ pub fn to_filetime(t: SystemTime) -> u64 {
     /// 1970-01-01 与 1601-01-01 之间相差的 100ns 计数
     const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
     match t.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(d) => EPOCH_DIFF_100NS.saturating_add(d.as_nanos() as u64 / 100),
+        Ok(d) => {
+            // 先在 u128 内换算，再缩窄。超过约 584 年时纳秒数已经放不进 u64。
+            let ticks = u64::try_from(d.as_nanos() / 100).unwrap_or(u64::MAX);
+            EPOCH_DIFF_100NS.saturating_add(ticks)
+        }
         Err(_) => EPOCH_DIFF_100NS,
     }
 }
@@ -340,8 +340,9 @@ mod tests {
     #[test]
     fn expired_entries_are_not_returned_but_stale_access_works() {
         let cache = DirCache::new(Duration::from_millis(1), 8);
-        cache.put(build_listing("-11", vec![object("1", "a", false, 1)]));
-        std::thread::sleep(Duration::from_millis(10));
+        let mut listing = build_listing("-11", vec![object("1", "a", false, 1)]);
+        listing.fetched -= cache.ttl();
+        cache.put(listing);
         assert!(
             cache.get("-11").unwrap().is_none(),
             "过期条目不能再被当作新鲜数据"
@@ -365,5 +366,19 @@ mod tests {
         assert_eq!(to_filetime(SystemTime::UNIX_EPOCH), 116_444_736_000_000_000);
         let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
         assert_eq!(to_filetime(t), 116_444_736_000_000_000 + 10_000_000);
+        let distant = SystemTime::UNIX_EPOCH + Duration::from_secs(18_921_600_000);
+        assert_eq!(to_filetime(distant), 305_660_736_000_000_000);
+    }
+
+    #[test]
+    fn missing_creation_time_uses_the_same_instant_as_modification() {
+        let mut file = object("1", "later", false, 1);
+        file.create_date.clear();
+        file.last_op_time = "2026-11-08T15:55:23Z".into();
+        let listing = build_listing("-11", vec![file]);
+        let entry = listing.lookup("later").unwrap();
+        let local = parse_cloud_time("2026-11-08 23:55:23").unwrap();
+        assert_eq!(entry.created, entry.modified);
+        assert_eq!(entry.modified, local);
     }
 }
