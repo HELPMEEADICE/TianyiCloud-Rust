@@ -68,7 +68,10 @@ pub fn sanitize_component(raw: &str) -> String {
     }
 
     // 保留设备名：任何一个目录下都保留，加下划线前缀即可
-    let stem = stem_of(&cleaned);
+    let stem = cleaned
+        .split_once('.')
+        .map_or(cleaned.as_str(), |(stem, _)| stem)
+        .trim_end_matches(' ');
     if RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
         cleaned.insert(0, '_');
     }
@@ -82,8 +85,11 @@ fn truncate_component(name: &str) -> String {
         return name.to_string();
     }
     let hash = format!("~{:08x}", fnv1a(name.as_bytes()) as u32);
-    let ext = extension_of(name).unwrap_or("");
-    let budget = MAX_COMPONENT_UTF16.saturating_sub(hash.len() + ext.chars().count());
+    // 文件名与扩展名都按 UTF-16 计数。扩展名本身已占满预算时，保留前缀和完整哈希。
+    let ext = extension_of(name)
+        .filter(|ext| utf16_len(ext) + hash.len() < MAX_COMPONENT_UTF16)
+        .unwrap_or("");
+    let budget = MAX_COMPONENT_UTF16 - hash.len() - utf16_len(ext);
     let mut head = String::new();
     let mut taken = 0usize;
     for ch in name.chars() {
@@ -102,8 +108,13 @@ fn truncate_component(name: &str) -> String {
 /// 输入顺序即优先级：先到者保留原名（这是 [crate::fs] 里按 id 稳定排序后的顺序），
 /// 后来者在扩展名前插入 ` (n)`。调用方拿到的是与输入一一对应的 Vec。
 pub fn unique_display_names(raw_names: &[String]) -> Vec<String> {
+    distinct_names(raw_names.iter().map(String::as_str))
+}
+
+pub(crate) fn distinct_names<'a>(raw_names: impl ExactSizeIterator<Item = &'a str>) -> Vec<String> {
     let mut used: std::collections::HashSet<String> =
         std::collections::HashSet::with_capacity(raw_names.len());
+    let mut suffixes = std::collections::HashMap::new();
     let mut out = Vec::with_capacity(raw_names.len());
     for raw in raw_names {
         let base = sanitize_component(raw);
@@ -112,24 +123,18 @@ pub fn unique_display_names(raw_names: &[String]) -> Vec<String> {
             out.push(base);
             continue;
         }
-        let ext = extension_of(&base).unwrap_or("").to_string();
-        let stem = if ext.is_empty() {
-            base.clone()
-        } else {
-            base[..base.len() - ext.len()].to_string()
-        };
-        let mut resolved = None;
-        for n in 1..10_000u32 {
-            let candidate = format!("{stem} ({n}){ext}");
+        let ext = extension_of(&base).unwrap_or("");
+        let stem = &base[..base.len() - ext.len()];
+        // 同一清洗结果从上次的编号继续，避免重复遍历已占用的名字。
+        let next = suffixes.entry(lookup_key(&base)).or_insert(0usize);
+        loop {
+            *next += 1;
+            let candidate = format!("{stem} ({next}){ext}");
             if used.insert(lookup_key(&candidate)) {
-                resolved = Some(candidate);
+                out.push(candidate);
                 break;
             }
         }
-        // 一万个同名文件已经超出任何真实场景；仍然给出确定性的兜底而不是死循环
-        let candidate = resolved
-            .unwrap_or_else(|| format!("{stem}~{:08x}{ext}", fnv1a(base.as_bytes()) as u32));
-        out.push(candidate);
     }
     out
 }
@@ -145,13 +150,6 @@ pub fn display_path(segments: &[String]) -> String {
         "\\".to_string()
     } else {
         format!("\\{}", segments.join("\\"))
-    }
-}
-
-fn stem_of(name: &str) -> &str {
-    match name.rfind('.') {
-        Some(i) if i > 0 => &name[..i],
-        _ => name,
     }
 }
 
@@ -220,6 +218,20 @@ mod tests {
         assert_eq!(sanitize_component("con.txt"), "_con.txt");
         assert_eq!(sanitize_component("COM1"), "_COM1");
         assert_eq!(sanitize_component("CONSOLE"), "CONSOLE");
+        assert_eq!(sanitize_component("NUL.tar.gz"), "_NUL.tar.gz");
+        assert_eq!(sanitize_component("com1 .data"), "_com1 .data");
+    }
+
+    #[test]
+    fn oversized_extensions_obey_the_utf16_budget() {
+        for ext in ["📄".repeat(40), "a".repeat(512)] {
+            let name = format!("{}.{ext}", "长".repeat(240));
+            let display = sanitize_component(&name);
+            assert!(utf16_len(&display) <= MAX_COMPONENT_UTF16);
+            if ext.starts_with('📄') {
+                assert!(display.ends_with(&ext));
+            }
+        }
     }
 
     #[test]
@@ -251,6 +263,17 @@ mod tests {
         let out = unique_display_names(&names);
         assert_eq!(out[0], "a_b");
         assert_eq!(out[1], "a_b (1)");
+    }
+
+    #[test]
+    fn repeated_name_collisions_skip_existing_suffixes_and_stay_unique() {
+        let mut names = vec!["a (1).txt".into()];
+        names.extend(std::iter::repeat_n("a.txt".into(), 10_005));
+        let display = unique_display_names(&names);
+        assert_eq!(display[2], "a (2).txt");
+        assert_eq!(display.last().unwrap(), "a (10005).txt");
+        let unique: std::collections::HashSet<_> = display.iter().collect();
+        assert_eq!(unique.len(), names.len());
     }
 
     #[test]

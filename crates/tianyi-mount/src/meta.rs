@@ -106,17 +106,15 @@ pub fn build_listing(folder_id: &str, mut items: Vec<FileObject>) -> DirListing 
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let raw_names: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
-    let display = paths::unique_display_names(&raw_names);
+    let display = paths::distinct_names(items.iter().map(|item| item.name.as_str()));
 
     let mut entries = Vec::with_capacity(items.len());
     let mut by_key = HashMap::with_capacity(items.len());
-    for (idx, obj) in items.into_iter().enumerate() {
+    for (idx, (obj, name)) in items.into_iter().zip(display).enumerate() {
         let created = parse_cloud_time(&obj.create_date)
             .or_else(|| parse_cloud_time(&obj.last_op_time))
             .unwrap_or(SystemTime::UNIX_EPOCH);
         let modified = parse_cloud_time(&obj.last_op_time).unwrap_or(created);
-        let name = display[idx].clone();
         by_key.insert(paths::lookup_key(&name), idx);
         entries.push(Entry {
             id: obj.id,
