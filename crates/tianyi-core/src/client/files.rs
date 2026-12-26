@@ -5,91 +5,111 @@ use crate::{Error, Result};
 use std::collections::HashMap;
 use std::time::Duration;
 
+#[derive(Clone, Copy)]
+enum Listing<'a> {
+    Folder(&'a str),
+    Search(&'a str),
+}
+
+impl Listing<'_> {
+    fn parent(self, id: &str) -> String {
+        // 旧版搜索结果使用对象 ID 占位，不能据此推导真实父目录。
+        match self {
+            Self::Folder(parent) => parent.to_owned(),
+            Self::Search(_) => id.to_owned(),
+        }
+    }
+
+    fn append(self, page: FileListAo, items: &mut Vec<FileObject>) {
+        items.reserve(page.file_list.len() + page.folder_list.len());
+        for f in page.file_list {
+            let id = f.id.into_string();
+            items.push(FileObject {
+                parent_id: self.parent(&id),
+                id,
+                name: f.name,
+                size: f.size,
+                md5: f.md5,
+                is_dir: false,
+                last_op_time: f.last_op_time,
+                create_date: f.create_date,
+                thumb: f.icon.small_url,
+            });
+        }
+        for d in page.folder_list {
+            let id = d.id.into_string();
+            items.push(FileObject {
+                parent_id: self.parent(&id),
+                id,
+                name: d.name,
+                is_dir: true,
+                last_op_time: d.last_op_time,
+                create_date: d.create_date,
+                ..Default::default()
+            });
+        }
+    }
+}
+
 impl TianyiClient {
     /// 获取文件列表
     pub async fn list_files(&self, folder_id: &str) -> Result<Vec<FileObject>> {
-        let mut all = Vec::new();
-        let is_family = self.is_family();
-        let page_size = 1000i64;
-        let mut page_num = 1i64;
+        self.listing(Listing::Folder(folder_id)).await
+    }
 
-        loop {
-            let mut params = HashMap::new();
-            params.insert("folderId".to_string(), folder_id.to_string());
-            params.insert("fileType".to_string(), "0".to_string());
-            params.insert("mediaAttr".to_string(), "0".to_string());
-            params.insert("iconOption".to_string(), "5".to_string());
-            params.insert("pageNum".to_string(), page_num.to_string());
-            params.insert("pageSize".to_string(), page_size.to_string());
-            params.insert("orderBy".to_string(), self.account().order_by.clone());
-            params.insert(
-                "descending".to_string(),
-                if self.account().order_direction == "desc" {
-                    "true".to_string()
-                } else {
-                    "false".to_string()
-                },
-            );
-            if is_family {
-                params.insert("familyId".to_string(), self.account().family_id.clone());
-                params.insert("recursive".to_string(), "0".to_string());
-            } else {
-                params.insert("recursive".to_string(), "0".to_string());
+    /// 搜索文件
+    pub async fn search_files(&self, keyword: &str) -> Result<Vec<FileObject>> {
+        self.listing(Listing::Search(keyword)).await
+    }
+
+    async fn listing(&self, query: Listing<'_>) -> Result<Vec<FileObject>> {
+        let mut params = HashMap::from([
+            ("fileType".into(), "0".into()),
+            ("recursive".into(), "0".into()),
+            ("iconOption".into(), "5".into()),
+        ]);
+        let (family, endpoint, page_size) = {
+            let account = crate::lock_or_recover(&self.account);
+            let family = account.is_family();
+            if family {
+                params.insert("familyId".into(), account.family_id.clone());
             }
-
-            let url = if is_family {
-                format!("{}/family/file/listFiles.action", self.api_url())
-            } else {
-                format!("{}/listFiles.action", self.api_url())
-            };
-
-            let text = match self.signed_get_json(&url, params, is_family).await {
-                Ok(t) => t,
-                Err(Error::Session(_)) => {
-                    // 标记会话失效，由上层统一刷新；这里直接返回错误，
-                    // 调用方（ApiClient）会处理刷新重试
-                    return Err(Error::Session("session invalid".into()));
+            let (endpoint, size) = match query {
+                Listing::Folder(id) => {
+                    params.insert("folderId".into(), id.to_owned());
+                    params.insert("mediaAttr".into(), "0".into());
+                    params.insert("orderBy".into(), account.order_by.clone());
+                    params.insert(
+                        "descending".into(),
+                        (account.order_direction == "desc").to_string(),
+                    );
+                    ("listFiles", 1000usize)
                 }
-                Err(e) => return Err(e),
+                Listing::Search(keyword) => {
+                    params.insert("searchValue".into(), keyword.to_owned());
+                    params.insert("orderBy".into(), "lastOpTime".into());
+                    params.insert("descending".into(), "true".into());
+                    ("searchFiles", 60)
+                }
             };
-
-            let resp: Cloud189FilesResp =
-                serde_json::from_str(&text).map_err(|e| Error::Api(format!("parse list: {e}")))?;
-
-            let count = resp.file_list_ao.count;
-            for f in &resp.file_list_ao.file_list {
-                all.push(FileObject {
-                    id: f.id.as_string(),
-                    name: f.name.clone(),
-                    size: f.size,
-                    md5: f.md5.clone(),
-                    parent_id: folder_id.to_string(),
-                    is_dir: false,
-                    last_op_time: f.last_op_time.clone(),
-                    create_date: f.create_date.clone(),
-                    thumb: f.icon.small_url.clone(),
-                });
-            }
-            for d in &resp.file_list_ao.folder_list {
-                all.push(FileObject {
-                    id: d.id.as_string(),
-                    name: d.name.clone(),
-                    size: 0,
-                    md5: String::new(),
-                    parent_id: folder_id.to_string(),
-                    is_dir: true,
-                    last_op_time: d.last_op_time.clone(),
-                    create_date: d.create_date.clone(),
-                    thumb: String::new(),
-                });
-            }
-
-            let page_count =
-                resp.file_list_ao.folder_list.len() + resp.file_list_ao.file_list.len();
-            if count == 0 || page_count < page_size as usize {
+            (family, endpoint, size)
+        };
+        let prefix = if family { "family/file/" } else { "" };
+        let url = format!("{}/{prefix}{endpoint}.action", self.api_url());
+        params.insert("pageSize".into(), page_size.to_string());
+        let mut all = Vec::new();
+        for number in 1u64.. {
+            params.insert("pageNum".into(), number.to_string());
+            let text = self.signed_get_json(&url, &params, family).await?;
+            let resp: Cloud189FilesResp = serde_json::from_str(&text)
+                .map_err(|e| Error::Api(format!("parse listing: {e}")))?;
+            let page = resp.file_list_ao;
+            let finished =
+                page.count == 0 || page.file_list.len() + page.folder_list.len() < page_size;
+            query.append(page, &mut all);
+            if finished {
                 break;
             }
-            page_num += 1;
         }
         Ok(all)
     }
@@ -100,7 +120,7 @@ impl TianyiClient {
         let mut params = HashMap::new();
         params.insert("fileId".to_string(), file_id.to_string());
         if is_family {
-            params.insert("familyId".to_string(), self.account().family_id.clone());
+            params.insert("familyId".to_string(), self.family_id());
         } else {
             params.insert("dt".to_string(), "3".to_string());
             params.insert("flag".to_string(), "1".to_string());
@@ -112,7 +132,7 @@ impl TianyiClient {
             format!("{}/getFileDownloadUrl.action", self.api_url())
         };
 
-        let text = self.signed_get_json(&url, params, is_family).await?;
+        let text = self.signed_get_json(&url, &params, is_family).await?;
         let resp: DownloadUrlResp =
             serde_json::from_str(&text).map_err(|e| Error::Api(format!("parse dl url: {e}")))?;
         let mut dl = resp.file_download_url;
@@ -130,7 +150,7 @@ impl TianyiClient {
         params.insert("folderName".to_string(), name.to_string());
         params.insert("relativePath".to_string(), String::new());
         if is_family {
-            params.insert("familyId".to_string(), self.account().family_id.clone());
+            params.insert("familyId".to_string(), self.family_id());
             params.insert("parentId".to_string(), parent_id.to_string());
         } else {
             params.insert("parentFolderId".to_string(), parent_id.to_string());
@@ -176,7 +196,7 @@ impl TianyiClient {
             form.push(("targetFolderId", target_folder_id.to_string()));
         }
         if is_family {
-            form.push(("familyId", self.account().family_id.clone()));
+            form.push(("familyId", self.family_id()));
         }
 
         let url = format!("{}/batch/createBatchTask.action", self.api_url());
@@ -239,7 +259,7 @@ impl TianyiClient {
         let is_family = self.is_family();
         let mut params = HashMap::new();
         if is_family {
-            params.insert("familyId".to_string(), self.account().family_id.clone());
+            params.insert("familyId".to_string(), self.family_id());
         }
         let (endpoint, id_key, name_key) = if obj.is_dir {
             ("renameFolder.action", "folderId", "destFolderName")
@@ -281,7 +301,7 @@ impl TianyiClient {
     /// 获取容量信息
     pub async fn get_capacity(&self) -> Result<CapacityResp> {
         let url = format!("{}/portal/getUserSizeInfo.action", self.api_url());
-        let text = self.signed_get_json(&url, HashMap::new(), false).await?;
+        let text = self.signed_get_json(&url, &HashMap::new(), false).await?;
         let resp: CapacityResp =
             serde_json::from_str(&text).map_err(|e| Error::Api(format!("parse capacity: {e}")))?;
         Ok(resp)
@@ -290,7 +310,7 @@ impl TianyiClient {
     /// 获取家庭云列表
     pub async fn get_family_list(&self) -> Result<Vec<FamilyInfo>> {
         let url = format!("{}/family/manage/getFamilyList.action", self.api_url());
-        let text = self.signed_get_json(&url, HashMap::new(), true).await?;
+        let text = self.signed_get_json(&url, &HashMap::new(), true).await?;
         let resp: FamilyListResp = serde_json::from_str(&text)
             .map_err(|e| Error::Api(format!("parse family list: {e}")))?;
         Ok(resp.family_info_resp)
@@ -320,74 +340,10 @@ impl TianyiClient {
         Ok(id)
     }
 
-    /// 搜索文件
-    pub async fn search_files(&self, keyword: &str) -> Result<Vec<FileObject>> {
-        let is_family = self.is_family();
-        let mut all = Vec::new();
-        let page_size = 60i64;
-        let mut page_num = 1i64;
-        loop {
-            let mut params = HashMap::new();
-            params.insert("pageSize".to_string(), page_size.to_string());
-            params.insert("pageNum".to_string(), page_num.to_string());
-            params.insert("iconOption".to_string(), "5".to_string());
-            params.insert("fileType".to_string(), "0".to_string());
-            params.insert("recursive".to_string(), "0".to_string());
-            params.insert("orderBy".to_string(), "lastOpTime".to_string());
-            params.insert("descending".to_string(), "true".to_string());
-            params.insert("searchValue".to_string(), keyword.to_string());
-            if is_family {
-                params.insert("familyId".to_string(), self.account().family_id.clone());
-            }
-            let url = if is_family {
-                format!("{}/family/file/searchFiles.action", self.api_url())
-            } else {
-                format!("{}/searchFiles.action", self.api_url())
-            };
-            let text = self.signed_get_json(&url, params, is_family).await?;
-            let resp: SearchResp = serde_json::from_str(&text)
-                .map_err(|e| Error::Api(format!("parse search: {e}")))?;
-            let count = resp.file_list_ao.count;
-            for f in &resp.file_list_ao.file_list {
-                all.push(FileObject {
-                    id: f.id.as_string(),
-                    name: f.name.clone(),
-                    size: f.size,
-                    md5: f.md5.clone(),
-                    parent_id: f.id.as_string(),
-                    is_dir: false,
-                    last_op_time: f.last_op_time.clone(),
-                    create_date: f.create_date.clone(),
-                    thumb: f.icon.small_url.clone(),
-                });
-            }
-            for d in &resp.file_list_ao.folder_list {
-                all.push(FileObject {
-                    id: d.id.as_string(),
-                    name: d.name.clone(),
-                    size: 0,
-                    md5: String::new(),
-                    parent_id: d.id.as_string(),
-                    is_dir: true,
-                    last_op_time: d.last_op_time.clone(),
-                    create_date: d.create_date.clone(),
-                    thumb: String::new(),
-                });
-            }
-            let page_count =
-                resp.file_list_ao.folder_list.len() + resp.file_list_ao.file_list.len();
-            if count == 0 || page_count < page_size as usize {
-                break;
-            }
-            page_num += 1;
-        }
-        Ok(all)
-    }
-
     /// 获取当前用户信息（用于登录态检查）
     pub async fn get_user_info(&self) -> Result<String> {
         let url = format!("{}/getUserInfo.action", self.api_url());
-        let text = self.signed_get_json(&url, HashMap::new(), false).await?;
+        let text = self.signed_get_json(&url, &HashMap::new(), false).await?;
         Ok(text)
     }
 }

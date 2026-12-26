@@ -124,11 +124,11 @@ impl TianyiClient {
     pub(super) async fn signed_get_json(
         &self,
         url: &str,
-        params: HashMap<String, String>,
+        params: &HashMap<String, String>,
         is_family: bool,
     ) -> Result<String> {
         retry::with_retry(&retry::RetryPolicy::default(), || {
-            self.signed_get_json_once(url, &params, is_family)
+            self.signed_get_json_once(url, params, is_family)
         })
         .await
     }
@@ -195,7 +195,7 @@ impl TianyiClient {
         params: HashMap<String, String>,
         is_family: bool,
     ) -> Result<String> {
-        self.signed_get_json(url, params, is_family).await
+        self.signed_get_json(url, &params, is_family).await
     }
 
     /// 带签名的 POST 表单（返回原始 JSON 文本）

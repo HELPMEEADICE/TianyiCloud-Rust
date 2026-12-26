@@ -83,7 +83,7 @@ async fn test_signed_get_json_retries_5xx_then_succeeds() {
     let (base, hits) = spawn_mock_server(500, 2, "{}").await;
     let client = test_client();
     let text = client
-        .signed_get_json(&format!("{base}/listFiles.action"), HashMap::new(), false)
+        .signed_get_json(&format!("{base}/listFiles.action"), &HashMap::new(), false)
         .await
         .expect("两次 500 后应成功");
     assert_eq!(text, "{}");
@@ -96,7 +96,7 @@ async fn test_signed_get_json_does_not_retry_4xx() {
     let (base, hits) = spawn_mock_server(400, usize::MAX, "{}").await;
     let client = test_client();
     let err = client
-        .signed_get_json(&format!("{base}/listFiles.action"), HashMap::new(), false)
+        .signed_get_json(&format!("{base}/listFiles.action"), &HashMap::new(), false)
         .await
         .expect_err("400 应失败");
     assert!(
@@ -112,7 +112,7 @@ async fn test_signed_get_json_does_not_retry_session_invalid() {
     let (base, hits) = spawn_mock_server(200, 0, "{\"errorMsg\":\"userSessionBO is null\"}").await;
     let client = test_client();
     let err = client
-        .signed_get_json(&format!("{base}/listFiles.action"), HashMap::new(), false)
+        .signed_get_json(&format!("{base}/listFiles.action"), &HashMap::new(), false)
         .await
         .expect_err("会话失效应报错");
     assert!(err.is_session_invalid(), "实际错误: {err:?}");

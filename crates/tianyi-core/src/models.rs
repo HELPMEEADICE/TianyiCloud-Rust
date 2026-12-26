@@ -469,6 +469,13 @@ impl Default for Cloud189Id {
 }
 
 impl Cloud189Id {
+    pub(crate) fn into_string(self) -> String {
+        match self {
+            Self::Str(value) => value,
+            Self::Num(value) => value.to_string(),
+        }
+    }
+
     pub fn as_string(&self) -> String {
         match self {
             Cloud189Id::Str(s) => s.clone(),

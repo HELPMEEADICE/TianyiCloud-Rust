@@ -87,7 +87,6 @@ fn build_http_client() -> Client {
 /// 天翼云盘 API 客户端
 pub struct TianyiClient {
     http: Client,
-    config: AppConfig,
     account: std::sync::Mutex<AccountConfig>,
     session: Arc<Session>,
     upload_base: std::sync::Mutex<Option<String>>,
@@ -106,10 +105,9 @@ impl TianyiClient {
         Self::connect(config, account, Some(store))
     }
 
-    fn connect(config: AppConfig, account: AccountConfig, store: Option<ConfigStore>) -> Self {
+    fn connect(_config: AppConfig, account: AccountConfig, store: Option<ConfigStore>) -> Self {
         TianyiClient {
             http: build_http_client(),
-            config,
             session: Arc::new(Session::new(&account, store)),
             account: std::sync::Mutex::new(account),
             upload_base: std::sync::Mutex::new(None),
@@ -206,7 +204,6 @@ impl TianyiClient {
     pub fn clone_for_transfer(&self) -> Self {
         TianyiClient {
             http: self.http.clone(),
-            config: self.config.clone(),
             account: std::sync::Mutex::new(self.account()),
             session: Arc::clone(&self.session),
             upload_base: std::sync::Mutex::new(lock_or_recover(&self.upload_base).clone()),
