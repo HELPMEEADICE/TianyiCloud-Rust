@@ -55,6 +55,7 @@ fn main() -> ExitCode {
 #[cfg(all(windows, feature = "gui", not(debug_assertions), not(test)))]
 fn attach_parent_console() {
     use windows_sys::Win32::{Storage::FileSystem::GetFileType, System::Console::*};
+    // SAFETY: 在启动单线程阶段只借用系统标准句柄。不关闭句柄，只恢复有效重定向。
     unsafe {
         let saved = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|id| {
             let handle = GetStdHandle(id);

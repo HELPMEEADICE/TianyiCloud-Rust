@@ -204,6 +204,7 @@ pub(super) fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
+    // SAFETY: 非空进程句柄仅在本作用域内使用，退出码缓冲有效，查询后关闭一次。
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {

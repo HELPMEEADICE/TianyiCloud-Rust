@@ -282,40 +282,31 @@ fn split_command_line(command: &str) -> Vec<String> {
     args
 }
 
+/// 两次查询之间环境可能改变。第二次返回所需长度大于实际缓冲区时不能使用内容。
+#[cfg(any(windows, test))]
+fn expanded_value(original: &str, buf: &[u16], written: u32) -> String {
+    match buf.get(..written as usize).and_then(|s| s.strip_suffix(&[0])) {
+        Some(value) => String::from_utf16_lossy(value),
+        None => original.to_owned(),
+    }
+}
+
 /// 展开路径中的 %VAR% 环境变量
 #[cfg(target_os = "windows")]
 fn expand_env(s: &str) -> String {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = std::ffi::OsStr::new(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        let len = windows_sys_expand(wide.as_ptr());
-        if len == 0 {
-            return s.to_string();
-        }
-        let mut buf = vec![0u16; len as usize];
-        windows_sys_expand_buf(wide.as_ptr(), buf.as_mut_ptr());
-        String::from_utf16_lossy(&buf[..len as usize - 1])
-    }
-}
-
-/// 调用 ExpandEnvironmentStringsW（避免 cmd.exe 的 % 转义问题）
-#[cfg(target_os = "windows")]
-unsafe fn windows_sys_expand(src: *const u16) -> u32 {
     extern "system" {
         fn ExpandEnvironmentStringsW(lpSrc: *const u16, lpDst: *mut u16, nSize: u32) -> u32;
     }
-    ExpandEnvironmentStringsW(src, std::ptr::null_mut(), 0)
-}
-
-#[cfg(target_os = "windows")]
-unsafe fn windows_sys_expand_buf(src: *const u16, dst: *mut u16) {
-    extern "system" {
-        fn ExpandEnvironmentStringsW(lpSrc: *const u16, lpDst: *mut u16, nSize: u32) -> u32;
+    let wide: Vec<_> = s.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: wide 在两次同步调用期间保持 NUL 结尾，空目标和零容量只查询所需字符数。
+    let len = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if len == 0 {
+        return s.to_owned();
     }
-    ExpandEnvironmentStringsW(src, dst, 0xFFFF);
+    let mut buf = vec![0u16; len as usize];
+    // SAFETY: 独占输出恰有 len 个 u16，与 wide 不重叠，API 不保留指针。
+    let written = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), buf.as_mut_ptr(), len) };
+    expanded_value(s, &buf, written)
 }
 
 /// 使用系统默认程序打开文件
@@ -546,6 +537,15 @@ mod tests {
             assert!((0.0..=100.0).contains(&p));
             assert!(p >= last);
             last = p;
+        }
+    }
+
+    #[test]
+    fn expanded_environment_uses_actual_capacity_and_second_length() {
+        let buf = [65, 0, 66, 0];
+        assert_eq!(expanded_value("%X%", &buf, 2), "A");
+        for invalid in [0, 1, 5, u32::MAX] {
+            assert_eq!(expanded_value("%X%", &buf, invalid), "%X%");
         }
     }
 
