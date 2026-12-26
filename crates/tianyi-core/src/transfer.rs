@@ -10,6 +10,7 @@
 mod download;
 mod folder;
 mod protocol;
+mod source;
 mod upload;
 
 pub use download::{
@@ -21,7 +22,8 @@ pub use protocol::{
     commit_multipart_upload, get_multi_upload_urls, init_multipart_upload, parse_http_headers,
     put_part,
 };
-pub use upload::{upload, UploadOptions, UploadOutcome};
+pub use source::{MemoryUpload, UploadSource};
+pub use upload::{upload, upload_source, UploadOptions, UploadOutcome};
 
 use std::sync::Arc;
 

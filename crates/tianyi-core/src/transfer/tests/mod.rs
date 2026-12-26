@@ -1,5 +1,5 @@
 use super::download::{download_impl, fetch_chunk_once, part_path_of, DownloadSource};
-use super::upload::{compute_md5s, read_part_throttled};
+use super::source::{compute_md5s, read_part_throttled, Digests};
 use super::*;
 use crate::client::TianyiClient;
 use crate::crypto;
@@ -23,9 +23,19 @@ async fn test_compute_md5s_slice_md5() {
     f.write_all(&data).unwrap();
     drop(f);
 
-    let (whole_hex, parts, _) = compute_md5s(&path, 10 * 1024 * 1024, &TransferControl::new())
-        .await
-        .unwrap();
+    let Digests {
+        whole: whole_hex,
+        parts,
+        ..
+    } = compute_md5s(
+        path.as_path(),
+        data.len() as u64,
+        10 * 1024 * 1024,
+        true,
+        &TransferControl::new(),
+    )
+    .await
+    .unwrap();
 
     // 两个分片：满 10MiB + 123 字节
     assert_eq!(parts.len(), 2);
@@ -1032,7 +1042,7 @@ async fn test_upload_read_is_throttled() {
     std::fs::write(&path, &data).expect("写测试文件");
 
     // 不限速：直通路径
-    let free = read_part_throttled(&path, 0, len, None)
+    let free = read_part_throttled(path.as_path(), 0, len, None, &TransferControl::new())
         .await
         .expect("不限速读取");
     assert_eq!(free, data);
@@ -1040,9 +1050,15 @@ async fn test_upload_read_is_throttled() {
     // 限速 2 MiB/s：512 KiB 至少 250 ms
     let rate = crate::ratelimit::bucket_for(2 * MIB);
     let start = std::time::Instant::now();
-    let slow = read_part_throttled(&path, 0, len, rate.as_deref())
-        .await
-        .expect("限速读取");
+    let slow = read_part_throttled(
+        path.as_path(),
+        0,
+        len,
+        rate.as_deref(),
+        &TransferControl::new(),
+    )
+    .await
+    .expect("限速读取");
     let elapsed = start.elapsed();
     assert_eq!(slow, data, "限速不能改变读到的数据");
 
@@ -1053,7 +1069,7 @@ async fn test_upload_read_is_throttled() {
     );
 
     // 非零偏移也要正确：从 64 KiB 处读 64 KiB
-    let tail = read_part_throttled(&path, KIB_U, KIB_U, None)
+    let tail = read_part_throttled(path.as_path(), KIB_U, KIB_U, None, &TransferControl::new())
         .await
         .expect("带偏移读取");
     assert_eq!(tail, data[KIB_U as usize..2 * KIB_U as usize].to_vec());
@@ -1157,4 +1173,83 @@ async fn failed_commit_wrong_authorization_and_denied_put_are_not_replayed() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn memory_source_uses_the_same_multipart_protocol_and_exact_tail() {
+    let source = MemoryUpload {
+        name: "sample",
+        data: b"123456789",
+    };
+    let (client, calls, server) = mock_upload_client(false).await;
+    let opts = UploadOptions {
+        part_size: 5,
+        thread_count: 2,
+        ..Default::default()
+    };
+    let (progress, seen) = collect_progress();
+    let result = upload_source(
+        &client,
+        "0",
+        &source,
+        &opts,
+        progress,
+        &TransferControl::new(),
+    )
+    .await;
+    server.abort();
+    assert!(
+        matches!(result, Ok(UploadOutcome::Completed(_))),
+        "{result:?}"
+    );
+    let mut puts = calls.puts.lock().unwrap().clone();
+    puts.sort();
+    assert_eq!(puts, [("/part1".into(), 5), ("/part2".into(), 4)]);
+    assert_eq!(calls.inits.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.commits.load(Ordering::SeqCst), 1);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.last(), Some(&9));
+    assert!(seen.windows(2).all(|p| p[0] <= p[1]));
+}
+
+#[tokio::test]
+async fn source_digests_follow_exact_part_boundaries_and_reject_size_drift() {
+    use sha1::{Digest, Sha1};
+    let bytes = vec![42u8; MIB as usize + 13];
+    let source = MemoryUpload {
+        name: "data",
+        data: &bytes,
+    };
+    let control = TransferControl::new();
+    for size in [13, MIB as usize + 5, bytes.len()] {
+        let piece_size = MIB as usize + 5;
+        let data = &bytes[..size];
+        let source = MemoryUpload { name: "data", data };
+        let digests = compute_md5s(&source, size as u64, piece_size as u64, true, &control)
+            .await
+            .unwrap();
+        assert_eq!(digests.whole, crypto::md5_hex(data));
+        assert_eq!(
+            digests.parts,
+            data.chunks(piece_size)
+                .map(crypto::md5_hex)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            digests.piece_sha1s,
+            data.chunks(piece_size)
+                .flat_map(Sha1::digest)
+                .collect::<Vec<_>>()
+        );
+    }
+    for size in [bytes.len() - 1, bytes.len() + 1] {
+        assert!(compute_md5s(&source, size as u64, MIB, false, &control)
+            .await
+            .is_err());
+    }
+    let digests = compute_md5s(&source, bytes.len() as u64, MIB, false, &control)
+        .await
+        .unwrap();
+    assert!(digests.piece_sha1s.is_empty());
+    assert!(source.open_at(u64::MAX).await.is_err());
 }
