@@ -1,0 +1,110 @@
+name: Refactor CI
+
+on:
+  push:
+    branches: [refactor/architecture-decoupling]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: refactor-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+      - name: Source metrics
+        run: |
+          python3 -m pip install --only-binary=:all: tree-sitter==0.27.0 tree-sitter-rust==0.24.2
+          python3 tools/architecture-metrics.py
+      - name: Packaging versions
+        shell: pwsh
+        run: ./tools/check-versions.ps1
+
+  native:
+    name: ${{ matrix.os }} / ${{ matrix.suite }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        suite: [workspace, release]
+        include:
+          - os: ubuntu-latest
+            suite: msrv
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Native Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libgl-dev libegl-dev libx11-dev libxcursor-dev libxrandr-dev \
+            libxi-dev libxinerama-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.suite != 'msrv'
+        with:
+          components: clippy
+      - uses: dtolnay/rust-toolchain@1.92.0
+        if: matrix.suite == 'msrv'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: refactor-${{ matrix.suite }}
+      - name: Locked workspace and all targets
+        if: matrix.suite != 'release'
+        run: cargo check --workspace --all-targets --locked
+      - name: Release without packaging
+        if: matrix.suite == 'release'
+        run: cargo build --workspace --release --locked
+      - name: Native tests including mock backends and zero-cache audit
+        if: matrix.suite == 'workspace'
+        run: cargo test --workspace --locked
+      - name: Strict Clippy
+        if: matrix.suite == 'workspace' && !cancelled()
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Debug workspace
+        if: matrix.suite == 'workspace'
+        run: cargo build --workspace --locked
+      - name: Mount without default features
+        if: matrix.suite == 'workspace'
+        run: cargo check -p tianyi-mount --no-default-features --all-targets --locked
+      - name: GUI only
+        if: matrix.suite == 'workspace'
+        run: cargo build -p tianyi-app --no-default-features --features gui --locked
+      - name: CLI dependency boundary
+        if: matrix.suite == 'workspace'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo tree --locked -p tianyi-app --no-default-features --features cli --prefix none > "$RUNNER_TEMP/cli-tree.txt"
+          if grep -Ei '^(i-slint|slint|winit|arboard|rfd|tianyi-gui)(-| )' "$RUNNER_TEMP/cli-tree.txt"; then
+            exit 1
+          fi
+      - name: CLI only
+        if: matrix.suite == 'workspace'
+        run: cargo build -p tianyi-app --no-default-features --features cli --locked
+      - name: Isolated CLI processes
+        if: matrix.suite == 'workspace'
+        run: cargo test -p tianyi-app --no-default-features --features cli --locked
+      - name: Parallel registration in disposable profiles
+        if: matrix.suite == 'workspace'
+        run: python tools/check-queue.py --current target/debug/tianyi-app${{ runner.os == 'Windows' && '.exe' || '' }} --rounds 5 --workers 8
