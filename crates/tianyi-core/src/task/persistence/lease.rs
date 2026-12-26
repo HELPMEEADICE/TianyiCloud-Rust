@@ -1,11 +1,12 @@
 //! 运行中的作业独占自己的 ID。整表事务只负责认领和落盘，不跨网络请求持锁。
 
 use super::TableStore;
-use crate::flock::{try_lock_exclusive, FileLock};
+use crate::flock::{lock_exclusive_checked, try_lock_exclusive, FileLock};
 use crate::fsutil::sibling_path;
 use crate::{lock_or_recover, Error, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 fn lease_path(table: &Path, id: u64) -> PathBuf {
     sibling_path(table, &format!("run-{id}.lock"))
@@ -23,11 +24,13 @@ pub struct TaskLease {
 impl TaskLease {
     /// 所有认领者先持有任务表写锁，再非阻塞地尝试取得单个任务锁。
     pub(super) fn acquire(store: &Arc<TableStore>, id: u64) -> Result<Self> {
-        let busy = || Error::InvalidRequest(format!("任务 {id} 已被占用或无法加锁"));
+        let busy = || Error::InvalidRequest(format!("任务 {id} 已被占用"));
         let file = store
             .path
             .as_deref()
-            .map(|path| try_lock_exclusive(&lease_path(path, id)).ok_or_else(busy))
+            .map(|path| {
+                lock_exclusive_checked(&lease_path(path, id), Duration::ZERO)?.ok_or_else(busy)
+            })
             .transpose()?;
         match lock_or_recover(&store.active).entry(id) {
             std::collections::hash_map::Entry::Occupied(_) => return Err(busy()),
@@ -42,15 +45,15 @@ impl TaskLease {
         })
     }
 
-    pub(super) fn held_elsewhere(store: &TableStore, id: u64) -> bool {
+    pub(super) fn held_elsewhere(store: &TableStore, id: u64) -> Result<bool> {
         let Some(path) = &store.path else {
-            return false;
+            return Ok(false);
         };
         if lock_or_recover(&store.active).contains_key(&id) {
-            return false;
+            return Ok(false);
         }
         let path = lease_path(path, id);
-        path.try_exists().unwrap_or(true) && try_lock_exclusive(&path).is_none()
+        Ok(path.try_exists()? && lock_exclusive_checked(&path, Duration::ZERO)?.is_none())
     }
 }
 

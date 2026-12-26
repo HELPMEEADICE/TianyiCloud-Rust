@@ -301,8 +301,9 @@ impl AppStore {
     // 避免把另一写者刚替换的正常文件当成原先的损坏版本移走。
     fn lock(path: &Path) -> Result<FileLock> {
         let lock = path.with_extension("lock");
-        flock::lock_exclusive(&lock, std::time::Duration::from_secs(3))
-            .ok_or_else(|| Error::Config(format!("获取文件锁失败：{}", lock.display())))
+        flock::lock_exclusive_checked(&lock, std::time::Duration::from_secs(3))
+            .map_err(|e| Error::Config(format!("获取文件锁 {} 失败：{e}", lock.display())))?
+            .ok_or_else(|| Error::Config(format!("等待文件锁超时：{}", lock.display())))
     }
 
     fn read_document<T>(
@@ -448,6 +449,21 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn config_lock_open_failure_remains_a_config_error_and_prevents_initialization() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = AppStore::new(Some(dir.clone())).unwrap();
+        let lock = dir.join("config.lock");
+        std::fs::create_dir(&lock).unwrap();
+        let error = store.load_config().unwrap_err();
+        assert!(matches!(error, Error::Config(ref msg) if msg.contains("config.lock")));
+        assert!(!dir.join("config.json").exists());
+        std::fs::remove_dir(lock).unwrap();
+        store.load_config().unwrap();
+        assert!(dir.join("config.json").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

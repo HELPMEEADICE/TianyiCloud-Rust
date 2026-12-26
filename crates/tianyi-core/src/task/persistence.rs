@@ -211,11 +211,9 @@ impl TableStore {
                 // 生产写者原子替换整表，普通读取无需排队争写锁。损坏时加锁重读再留档。
                 let result = match read_table(path, false) {
                     Err(Error::Serde(_)) => {
-                        let guard = crate::flock::lock_exclusive(
-                            &sibling_path(path, "lock"),
-                            LOCK_BUSY_TIMEOUT,
-                        );
-                        read_table(path, guard.is_some())
+                        let guard = Self::lock_table(path)
+                            .inspect_err(|e| log::warn!("任务表留档前加锁失败：{e}"));
+                        read_table(path, guard.is_ok())
                     }
                     result => result,
                 };
@@ -274,7 +272,11 @@ impl TableStore {
     }
 
     pub(super) fn running_elsewhere(&self, id: u64) -> bool {
-        TaskLease::held_elsewhere(self, id)
+        // 启动恢复时无法证明租约已释放，暂不把 Running 降级为 Paused。
+        TaskLease::held_elsewhere(self, id).unwrap_or_else(|e| {
+            log::warn!("检查任务 {id} 执行锁失败：{e}");
+            true
+        })
     }
 
     pub(super) fn try_start(self: &Arc<Self>, id: u64) -> Result<TaskLease> {
@@ -291,7 +293,7 @@ impl TableStore {
 
     pub(super) fn edit(&self, id: u64, action: TaskEdit) -> Result<()> {
         let _transaction = self.transaction()?;
-        if self.is_running_here(id) || self.running_elsewhere(id) {
+        if self.is_running_here(id) || TaskLease::held_elsewhere(self, id)? {
             return Err(Error::InvalidRequest("当前任务仍有执行实例".into()));
         }
         self.edit_locked(id, action)
@@ -313,22 +315,31 @@ impl TableStore {
         Err(Error::InvalidRequest("任务已改变，请重新确认".into()))
     }
 
+    fn lock_table(path: &Path) -> Result<FileLock> {
+        let lock = sibling_path(path, "lock");
+        let guard = crate::flock::lock_exclusive_checked(&lock, LOCK_BUSY_TIMEOUT)?;
+        guard.ok_or_else(|| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "等待任务表写锁超时",
+            ))
+        })
+    }
+
     fn transaction(&self) -> Result<(MutexGuard<'_, ()>, Option<FileLock>)> {
         let serial = lock_or_recover(&self.writer);
-        let guard = self
-            .path
-            .as_deref()
-            .map(|path| {
-                crate::flock::lock_exclusive(&sibling_path(path, "lock"), LOCK_BUSY_TIMEOUT)
-                    .ok_or_else(|| {
-                        Error::Io(std::io::Error::new(
-                            std::io::ErrorKind::WouldBlock,
-                            "无法锁定任务表",
-                        ))
-                    })
-            })
-            .transpose()?;
+        let guard = self.path.as_deref().map(Self::lock_table).transpose()?;
         Ok((serial, guard))
+    }
+
+    fn write_conflicts(&self, snapshot: &Table, disk: &Table) -> Result<HashSet<u64>> {
+        let mut conflicts = snapshot.conflicts(disk);
+        for &id in snapshot.changes.keys() {
+            if TaskLease::held_elsewhere(self, id)? {
+                conflicts.insert(id);
+            }
+        }
+        Ok(conflicts)
     }
 
     /// 在同一临界区读取最新 ID、分配新任务、原子替换整表。失败的入队不会出现在内存里。
@@ -345,12 +356,13 @@ impl TableStore {
             .transpose()?;
         let mut snapshot = self.lock().snapshot();
         let (mut merged, conflicts, rejected) = if let Some(mut disk) = disk {
-            let mut conflicts = snapshot.conflicts(&disk);
-            for &id in snapshot.changes.keys() {
-                if self.running_elsewhere(id) {
-                    conflicts.insert(id);
+            let conflicts = match self.write_conflicts(&snapshot, &disk) {
+                Ok(conflicts) => conflicts,
+                Err(e) => {
+                    self.lock().restore(snapshot.changes);
+                    return Err(e);
                 }
-            }
+            };
             let rejected = snapshot.apply_to(&mut disk, &conflicts);
             (disk, conflicts, rejected)
         } else {
@@ -465,6 +477,41 @@ mod tests {
         );
         row.id = id;
         row
+    }
+
+    #[test]
+    fn lock_io_errors_block_edits_and_preserve_pending_changes() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("tasks.json");
+        let table_lock = sibling_path(&path, "lock");
+        let lease = sibling_path(&path, "run-1.lock");
+        let tasks = crate::task::TaskManager::new(Some(path.clone()));
+
+        std::fs::create_dir(&table_lock).unwrap();
+        assert!(matches!(
+            tasks.enqueue(row(0)),
+            Err(Error::Io(e)) if e.kind() != std::io::ErrorKind::WouldBlock
+        ));
+        assert!(!path.exists());
+        std::fs::remove_dir(table_lock).unwrap();
+        let id = tasks.enqueue(row(0)).unwrap();
+        assert_eq!(id, 1);
+        let original = std::fs::read(&path).unwrap();
+
+        // 无法打开租约文件时，不能误判为别的实例占用并丢弃本地待写数据。
+        std::fs::create_dir(&lease).unwrap();
+        assert!(matches!(tasks.try_start(id), Err(Error::Io(_))));
+        assert!(matches!(tasks.try_remove(id), Err(Error::Io(_))));
+        tasks.update(id, |task| task.file_size = 19);
+        assert!(!tasks.flush_progress());
+        assert_eq!(tasks.get(id).unwrap().file_size, 19);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        std::fs::remove_dir(lease).unwrap();
+        assert!(tasks.flush_progress());
+        assert_eq!(read_table(&path, false).unwrap().rows[0].file_size, 19);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
