@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
+use tianyi_core::{flock, store::write_atomic};
 use tianyi_mount::mount::{MountHandle, MountStatus};
 
 /// 注册表文件名
@@ -115,7 +116,7 @@ fn lock_registry(root: &Path) -> CliResult<RegistryLock> {
                     .unwrap_or(false);
                 if stale {
                     log::warn!("挂载注册表的锁文件已陈旧（{}），回收", path.display());
-                    let _ = std::fs::remove_file(&path);
+                    std::fs::remove_file(&path)?;
                     continue;
                 }
                 if Instant::now() >= deadline {
@@ -153,7 +154,7 @@ pub fn read_registry(root: &Path) -> CliResult<Vec<MountRecord>> {
     match serde_json::from_str::<Vec<MountRecord>>(&raw) {
         Ok(list) => Ok(list),
         Err(e) => {
-            log::warn!("挂载注册表 {} 解析失败（{e}），按空表处理", path.display());
+            log::warn!("挂载注册表第 {} 行解析失败，按空表处理", e.line());
             Ok(Vec::new())
         }
     }
@@ -161,15 +162,9 @@ pub fn read_registry(root: &Path) -> CliResult<Vec<MountRecord>> {
 
 fn write_registry(root: &Path, list: &[MountRecord]) -> CliResult<()> {
     let path = registry_path(root);
-    let tmp = root.join(format!("{REGISTRY_FILE}.tmp{}", std::process::id()));
     let body = serde_json::to_vec_pretty(list)
         .map_err(|e| CliError::new(ErrorCode::Internal, format!("序列化挂载注册表失败：{e}")))?;
-    std::fs::write(&tmp, body)?;
-    // 原子替换：读到的永远是完整 JSON，不会撞上写了一半的注册表
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        CliError::from(e)
-    })?;
+    write_atomic(&path, &body)?;
     Ok(())
 }
 
@@ -178,6 +173,10 @@ pub(super) fn with_registry<R>(
     root: &Path,
     f: impl FnOnce(&mut Vec<MountRecord>) -> R,
 ) -> CliResult<R> {
+    // 内核锁在崩溃时自动释放。保留旧的 create_new 锁名以与旧 CLI 互斥。
+    std::fs::create_dir_all(root)?;
+    let _writer = flock::lock_exclusive(&root.join("mounts.writer.lock"), LOCK_TIMEOUT)
+        .ok_or_else(|| CliError::new(ErrorCode::LocalIo, "无法取得挂载注册表写锁"))?;
     let _lock = lock_registry(root)?;
     let mut list = read_registry(root)?;
     let out = f(&mut list);
@@ -247,8 +246,8 @@ pub(super) fn write_snapshot(path: &Path, handle: &MountHandle, pid: u32) -> std
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let body = serde_json::to_vec(&value).unwrap_or_default();
-    std::fs::write(path, body)
+    let body = serde_json::to_vec(&value).map_err(std::io::Error::other)?;
+    write_atomic(path, &body)
 }
 
 pub(super) fn read_snapshot(root: &Path, mount_point: &str) -> Option<MountStatus> {

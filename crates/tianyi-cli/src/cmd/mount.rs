@@ -736,6 +736,28 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_registry_updates_leave_each_record_once() {
+        let dir = std::env::temp_dir().join(format!("tianyi-reg-writers-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::thread::scope(|scope| {
+            for pid in 1..=8 {
+                let root = &dir;
+                scope.spawn(move || {
+                    with_registry(root, |list| list.push(record(&pid.to_string(), pid))).unwrap()
+                });
+            }
+        });
+        let mut ids: Vec<_> = read_registry(&dir)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.pid)
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=8).collect::<Vec<_>>());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn mount_errors_map_to_the_documented_exit_codes() {
         use tianyi_mount::Error as M;
         // 缺 WinFsp：环境不可用(10)，不是「挂载失败」
