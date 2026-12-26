@@ -1253,3 +1253,88 @@ async fn source_digests_follow_exact_part_boundaries_and_reject_size_drift() {
     assert!(digests.piece_sha1s.is_empty());
     assert!(source.open_at(u64::MAX).await.is_err());
 }
+
+#[tokio::test]
+async fn legacy_prefixes_are_migrated_only_after_comparison() {
+    let data = b"123456789";
+    let (base, server) = spawn_range_server(data.to_vec(), false).await;
+    let client = test_client();
+    let dir = tmp_dir("legacy-prefix");
+    let dest = dir.join("a.bin");
+    let legacy = dest.with_extension("download.part");
+    let other = dir.join("a.jpg");
+    assert_ne!(part_path_of(&dest), part_path_of(&other));
+    assert_ne!(part_path_of(&dest), legacy);
+    let opts = DownloadOptions {
+        chunk_size: 3,
+        ..Default::default()
+    };
+    for (prefix, migrate) in [
+        (b"wrong".as_slice(), false),
+        (b"12345", true),
+        (b"123456789", true),
+        (b"oversized-data", false),
+    ] {
+        std::fs::write(&legacy, prefix).unwrap();
+        let (progress, seen) = collect_progress();
+        let outcome = download_impl(
+            &client,
+            DownloadSource::Direct(&base),
+            data.len() as u64,
+            &dest,
+            &opts,
+            progress,
+            &TransferControl::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        if migrate {
+            assert!(!legacy.exists());
+            assert!(seen.lock().unwrap()[0] > prefix.len() as u64 || prefix.len() == data.len());
+        } else {
+            assert_eq!(std::fs::read(&legacy).unwrap(), prefix);
+            assert_eq!(seen.lock().unwrap()[0], 3);
+        }
+        assert!(!part_path_of(&dest).exists());
+    }
+    server.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn canceled_migration_keeps_the_legacy_file_intact() {
+    let dir = tmp_dir("legacy-cancel");
+    let dest = dir.join("same.txt");
+    let legacy = dest.with_extension("download.part");
+    std::fs::write(&legacy, b"abc").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let control = TransferControl::new();
+    let cancel = control.clone();
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut req = [0; 1024];
+        let _ = sock.read(&mut req).await.unwrap();
+        cancel.cancel();
+        sock.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 0-2/6\r\n\r\nabc").await.unwrap();
+    });
+    let result = download_impl(
+        &test_client(),
+        DownloadSource::Direct(&url),
+        6,
+        &dest,
+        &DownloadOptions::default(),
+        Arc::new(|_| panic!("unverified prefix")),
+        &control,
+    )
+    .await;
+    server.await.unwrap();
+    assert_eq!(result.unwrap(), DownloadOutcome::Canceled);
+    assert_eq!(std::fs::read(&legacy).unwrap(), b"abc");
+    assert!(!part_path_of(&dest).exists());
+    assert!(!dest.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}

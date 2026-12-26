@@ -69,11 +69,68 @@ pub fn plan_chunks(file_size: u64, start: u64, chunk_size: u64) -> Vec<(u64, u64
     chunk_ranges(file_size, start, chunk_size).collect()
 }
 
-/// `.part` 临时文件路径：`<目标文件名>.download.part`
-///
-/// 与旧版本保持一致，保证升级后仍能接着续传已有临时文件。
+/// 保留完整文件名，并使用与所有旧 .download.part 都不相交的后缀。
 pub(super) fn part_path_of(dest_path: &Path) -> PathBuf {
-    dest_path.with_extension("download.part")
+    dest_path.with_added_extension("tianyi.part")
+}
+
+/// 旧版用 with_extension 丢掉扩展名，a.jpg 和 a.txt 共用 a.download.part。
+/// 仅在首次迁移时使用有界 Range 对照旧文件，匹配后原地改名，不复制旧前缀。
+/// 返回协商好的直链，后续真正下载时无需再请求一次。
+async fn migrate_legacy(
+    client: &TianyiClient,
+    source: &DownloadSource<'_>,
+    dest: &Path,
+    file_size: u64,
+    opts: &DownloadOptions,
+    control: &TransferControl,
+) -> Result<Option<String>> {
+    use tokio::io::AsyncReadExt;
+
+    let legacy = dest.with_extension("download.part");
+    let Ok(meta) = tokio::fs::symlink_metadata(&legacy).await else {
+        return Ok(None);
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > file_size {
+        return Ok(None);
+    }
+    let Ok(file) = tokio::fs::File::open(&legacy).await else {
+        return Ok(None);
+    };
+    let file = file.into_std().await;
+    if file.try_lock().is_err() {
+        return Ok(None);
+    }
+    let mut reader = tokio::fs::File::from_std(file);
+    control.checkpoint().await?;
+    let mut url = source.resolve(client).await?;
+    let mut buffer = vec![0u8; 64 * 1024];
+    for (offset, len) in chunk_ranges(meta.len(), 0, DEFAULT_CHUNK_SIZE) {
+        let parked = Instant::now();
+        control.checkpoint().await?;
+        if parked.elapsed() >= URL_REFRESH_AFTER {
+            url = source.resolve(client).await?;
+        }
+        let bytes = fetch_chunk(client, &url, offset, len, file_size, opts.rate.as_deref()).await?;
+        for segment in bytes.chunks(buffer.len()) {
+            control.checkpoint().await?;
+            let local = &mut buffer[..segment.len()];
+            if reader.read_exact(local).await.is_err() || local != segment {
+                return Ok(Some(url));
+            }
+        }
+    }
+    control.checkpoint().await?;
+    let new_path = part_path_of(dest);
+    let current = tokio::fs::symlink_metadata(&legacy).await?;
+    if current.is_file()
+        && current.len() == meta.len()
+        && current.modified().ok() == meta.modified().ok()
+        && !tokio::fs::try_exists(&new_path).await?
+    {
+        tokio::fs::rename(&legacy, &new_path).await?;
+    }
+    Ok(Some(url))
 }
 
 /// 单轮分片下载的结束原因
@@ -95,7 +152,7 @@ enum RoundEnd {
 /// （不创建任何文件、不联网）；传输过程中暂停则在分片边界挂起，
 /// future 与文件句柄都保活，恢复后从同一个偏移继续写。
 ///
-/// `.part` 文件名由 [`part_path_of`] 决定，任何时刻它的内容都是目标文件的
+/// `.part` 文件名由 `part_path_of` 决定，任何时刻它的内容都是目标文件的
 /// 合法前缀（见 `DownloadRound` 的前缀不变量），因此它的长度可以直接
 /// 作为续传点使用。
 pub async fn download(
@@ -157,32 +214,41 @@ pub(super) async fn download_impl(
         }
     }
 
-    // 续传点 = `.part` 当前长度。前缀不变量保证这个长度就是已落盘的前缀长度。
-    // `.part` 比目标文件还大说明它是脏数据（换过文件/曾被外部改写），只能从头开始。
-    let part_len = match tokio::fs::metadata(&part_path).await {
-        Ok(meta) => meta.len(),
-        Err(_) => 0,
-    };
+    let mut cached_url = None;
+    match tokio::fs::symlink_metadata(&part_path).await {
+        Ok(meta) if !meta.is_file() => {
+            return Err(Error::Transfer("下载临时路径不是普通文件".into()))
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if opts.resume {
+                cached_url = match migrate_legacy(
+                    client, &source, dest_path, file_size, opts, control,
+                )
+                .await
+                {
+                    Ok(url) => url,
+                    Err(Error::Canceled) => return Ok(DownloadOutcome::Canceled),
+                    Err(e) => return Err(e),
+                };
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+
+    let mut part_file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&part_path)
+        .await?;
+    let part_len = part_file.metadata().await?.len();
     let start = if opts.resume && part_len <= file_size {
         part_len
     } else {
+        part_file.set_len(0).await?;
         0
-    };
-
-    let mut part_file = if start > 0 {
-        tokio::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&part_path)
-            .await?
-    } else {
-        tokio::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&part_path)
-            .await?
     };
 
     if start == file_size {
@@ -198,7 +264,10 @@ pub(super) async fn download_impl(
 
     let (outcome, written) = loop {
         // 每轮都取一次直链：长时间暂停后旧直链可能已过期
-        let dl_url = source.resolve(client).await?;
+        let dl_url = match cached_url.take() {
+            Some(url) => url,
+            None => source.resolve(client).await?,
+        };
         let (end, done) = DownloadRound {
             client,
             url: &dl_url,
