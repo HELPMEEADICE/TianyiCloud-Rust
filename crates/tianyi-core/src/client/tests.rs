@@ -549,3 +549,29 @@ async fn malformed_listing_does_not_echo_private_field_values() {
     assert!(matches!(err, Error::Api(_)));
     assert!(!err.to_string().contains("private-value"));
 }
+
+#[tokio::test]
+async fn missing_family_id_is_resolved_once_and_used_by_file_reads() {
+    let (base,server)=scripted_server(vec![
+        r#"{"familyInfoResp":[{"familyId":1,"remarkName":"other","count":1,"userRole":2},{"familyId":42,"remarkName":"offline","count":1,"userRole":1}]}"#,
+        r#"{"fileListAO":{"count":0,"fileList":[],"folderList":[]}}"#
+    ]).await;
+    let mut client = TianyiClient::new(
+        AppConfig::default(),
+        AccountConfig {
+            space_type: "family".into(),
+            token: TokenInfo {
+                login_name: "offline".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    client.api_base = base;
+    assert_eq!(client.ensure_family_id().await.unwrap(), "42");
+    assert_eq!(client.ensure_family_id().await.unwrap(), "42");
+    assert!(client.list_files("root").await.unwrap().is_empty());
+    let requests = server.await.unwrap();
+    assert!(requests[0].contains("getFamilyList.action"));
+    assert!(requests[1].contains("familyId=42"));
+}

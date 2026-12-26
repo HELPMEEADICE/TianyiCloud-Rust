@@ -7,12 +7,13 @@ use crate::fs::{BoxFut, CloudBackend};
 use std::future::Future;
 use std::sync::Arc;
 use tianyi_core::{CloudService, ConfigStore, Error, FileObject, Space, TianyiClient};
+use tokio::sync::OnceCell;
 
 pub struct CloudSession {
     service: CloudService,
     username: String,
     space: Space,
-    family_id: String,
+    family_id: OnceCell<String>,
 }
 
 impl std::fmt::Debug for CloudSession {
@@ -35,7 +36,11 @@ impl CloudSession {
             service,
             username: identity.username,
             space: identity.space,
-            family_id: identity.family_id,
+            family_id: if identity.family_id.is_empty() {
+                OnceCell::new()
+            } else {
+                OnceCell::new_with(Some(identity.family_id))
+            },
         })
     }
 
@@ -48,7 +53,20 @@ impl CloudSession {
     }
 
     pub fn family_id(&self) -> &str {
-        &self.family_id
+        self.family_id.get().map(String::as_str).unwrap_or_default()
+    }
+
+    /// 挂载独立打开账号时，GUI 解析出的家庭 ID 不一定已保存。首次读取时再解析，
+    /// 并发回调等待同一次成功结果。失败或中断后下次仍可重试，不修改账号偏好。
+    async fn ensure_space(&self) -> Result<(), Error> {
+        if self.space == Space::Family {
+            self.family_id
+                .get_or_try_init(|| {
+                    self.call(|client| async move { client.ensure_family_id().await })
+                })
+                .await?;
+        }
+        Ok(())
     }
 
     /// 带「会话失效 → 刷新 → 回写 → 重试一次」的调用
@@ -64,11 +82,13 @@ impl CloudSession {
 
     /// 文件系统会在构建大小写索引时统一排序，这里保留云端顺序。
     pub async fn list_raw(&self, folder_id: &str) -> Result<Vec<FileObject>, Error> {
+        self.ensure_space().await?;
         self.call(|client| async move { client.list_files(folder_id).await })
             .await
     }
 
     pub async fn download_url(&self, file_id: &str) -> Result<String, Error> {
+        self.ensure_space().await?;
         self.call(|client| async move { client.get_download_url(file_id).await })
             .await
     }
@@ -100,5 +120,47 @@ impl CloudBackend for CloudSession {
                 .await
                 .ok_or_else(|| MountError::Other("容量不可用".into()))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tianyi_core::{AccountConfig, TokenInfo};
+
+    #[tokio::test]
+    async fn family_mount_reuses_resolved_id_without_writing_preference() {
+        let root = std::env::temp_dir().join(format!("tianyi-family-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let store = ConfigStore::open_at(root.clone()).unwrap();
+        store
+            .update_accounts(|accounts| {
+                accounts.upsert(AccountConfig {
+                    username: "offline".into(),
+                    token: TokenInfo {
+                        session_key: "fixture".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        let mount = CloudSession::open(store.clone(), None, Space::Family).unwrap();
+        assert!(mount.family_id().is_empty());
+        // 注入已解析的实例内 ID，避免真实网络。
+        let client = mount.service.require_client().unwrap();
+        client.set_account(|a| a.family_id = "42".into());
+        let (a, b) = tokio::join!(mount.ensure_space(), mount.ensure_space());
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(mount.family_id(), "42");
+        assert!(store
+            .load_accounts()
+            .unwrap()
+            .find("offline")
+            .unwrap()
+            .family_id
+            .is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
