@@ -73,17 +73,18 @@ pub async fn upload(r: &mut Runner, args: UploadArgs) -> CliResult<Output> {
         } else {
             meta.len()
         };
-        let req = JobRequest::upload(&folder_id, src.clone());
-        let name = req.remote_name.clone();
-        let task_id = add_task(
-            r,
+        let name = src
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".into());
+        let task = Task::pending(
             TaskDirection::Upload,
-            &name,
+            name.clone(),
             size,
-            src.clone(),
-            &folder_id,
-        )
-        .await?;
+            src,
+            folder_id.clone(),
+        );
+        let (task_id, req) = add_task(r, task).await?;
         if args.no_wait {
             items.push(json!({
                 "task_id": task_id,
@@ -160,16 +161,9 @@ pub async fn download(r: &mut Runner, args: DownloadArgs) -> CliResult<Output> {
                 std::fs::create_dir_all(parent)?;
             }
             let size = file_obj.size.max(0) as u64;
-            let task_id = add_task(
-                r,
-                TaskDirection::Download,
-                &rel,
-                size,
-                local.clone(),
-                &file_obj.id,
-            )
-            .await?;
-            let req = JobRequest::download(&file_obj.id, &file_obj.name, size, local.clone());
+            let mut task = Task::pending_download(&file_obj, local.clone());
+            task.file_name.clone_from(&rel);
+            let (task_id, req) = add_task(r, task).await?;
             if args.no_wait {
                 items.push(json!({
                     "task_id": task_id,
@@ -235,16 +229,7 @@ pub async fn download(r: &mut Runner, args: DownloadArgs) -> CliResult<Output> {
         }
     }
     let size = obj.size.max(0) as u64;
-    let task_id = add_task(
-        r,
-        TaskDirection::Download,
-        &obj.name,
-        size,
-        local.clone(),
-        &obj.id,
-    )
-    .await?;
-    let req = JobRequest::download(&obj.id, &obj.name, size, local.clone());
+    let (task_id, req) = add_task(r, Task::pending_download(&obj, local.clone())).await?;
     let queued = args.no_wait;
     let outcome = if queued {
         None
@@ -336,34 +321,62 @@ async fn walk_remote(r: &mut Runner, root: &CloudPath) -> CliResult<Vec<(String,
 }
 
 /// 登记一条任务
-async fn add_task(
-    r: &Runner,
-    direction: TaskDirection,
-    name: &str,
-    size: u64,
-    local: PathBuf,
-    remote_id: &str,
-) -> CliResult<u64> {
-    let task = Task::pending(
-        direction,
-        name.to_owned(),
-        size,
-        local,
-        remote_id.to_owned(),
-    );
+async fn add_task(r: &Runner, mut task: Task) -> CliResult<(u64, JobRequest)> {
+    if let Some(client) = r.ctx.service.client() {
+        task.bind(&client)?;
+    }
+    let request = JobRequest::from(&task);
     let tasks = Arc::clone(&r.tasks);
-    tokio::task::spawn_blocking(move || tasks.enqueue(task))
+    let id = tokio::task::spawn_blocking(move || tasks.enqueue(task))
         .await
-        .map_err(|_| CliError::new(ErrorCode::Internal, "登记任务的工作线程异常退出"))?
-        .map_err(Into::into)
+        .map_err(|_| CliError::new(ErrorCode::Internal, "登记任务的工作线程异常退出"))??;
+    Ok((id, request))
 }
 
 fn outcome_status(outcome: &JobOutcome) -> &'static str {
-    match outcome {
-        JobOutcome::Completed => "completed",
-        JobOutcome::Paused => "paused",
-        JobOutcome::Canceled => "canceled",
-        JobOutcome::Failed(_) => "failed",
+    outcome.status().as_key()
+}
+
+/// 超时会直接丢弃命令 future。作用域结束时摘掉中断句柄，未收尾的任务保留断点。
+struct RunningJob<'a> {
+    runner: &'a Runner,
+    id: u64,
+    control: TransferControl,
+    finished: bool,
+}
+
+impl<'a> RunningJob<'a> {
+    fn start(runner: &'a Runner, id: u64) -> CliResult<Self> {
+        if !runner.tasks.transition(id, TaskStatus::Running) {
+            return Err(CliError::new(
+                ErrorCode::Conflict,
+                format!("任务 {id} 无法开始，状态已改变"),
+            ));
+        }
+        let control = TransferControl::for_foreground();
+        runner.hub.attach(&control);
+        Ok(Self {
+            runner,
+            id,
+            control,
+            finished: false,
+        })
+    }
+
+    fn finish(&mut self, outcome: &JobOutcome) {
+        job::record_outcome(&self.runner.tasks, self.id, outcome);
+        self.finished = true;
+    }
+}
+
+impl Drop for RunningJob<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.control.suspend();
+            self.finish(&JobOutcome::Paused);
+        }
+        self.runner.hub.detach();
+        self.runner.ctx.printer.progress_done();
     }
 }
 
@@ -379,10 +392,7 @@ pub async fn run_job(
     let rate = tianyi_core::ratelimit::bucket_for(cfg.speed_limit);
     let opts = job::options_for(&cfg, rate);
 
-    let control = TransferControl::new();
-    r.hub.attach(&control);
-    r.tasks.transition(task_id, TaskStatus::Running);
-
+    let mut active = RunningJob::start(r, task_id)?;
     let done = Arc::new(AtomicU64::new(0));
     let progress: ProgressCallback = {
         let tasks = Arc::clone(&r.tasks);
@@ -393,77 +403,43 @@ pub async fn run_job(
         })
     };
 
-    let printer = r.ctx.printer.clone();
-    let ticker_printer = printer.clone();
+    let printer = &r.ctx.printer;
     let is_upload = req.direction == TaskDirection::Upload;
     let label = format!(
         "{} {}",
         if is_upload { "上传" } else { "下载" },
         req.remote_name
     );
-    let ticker = {
-        let done = Arc::clone(&done);
-        tokio::spawn(async move {
-            let mut last = 0u64;
-            loop {
-                tokio::time::sleep(PROGRESS_TICK).await;
-                let now = done.load(Ordering::Relaxed);
-                let speed = now.saturating_sub(last) * 5;
-                last = now;
-                // total 为 0（大小未知）时不能除，按 0% 显示
-                let pct = (now.min(total) * 100).checked_div(total).unwrap_or(0);
-                ticker_printer.progress(&format!(
-                    "{label}  {pct}%  {}/{}  {}/s",
-                    file::format_size(now),
-                    file::format_size(total),
-                    file::format_speed(speed)
-                ));
+    // 与传输共用一个 future。取消和超时都会同步释放计时器。
+    let outcome = {
+        let run = job::run(&client, &req, &opts, progress, &active.control);
+        tokio::pin!(run);
+        let mut last = 0;
+        loop {
+            tokio::select! {
+                outcome=&mut run => break outcome,
+                _=tokio::time::sleep(PROGRESS_TICK)=>{
+                    let now=done.load(Ordering::Relaxed);
+                    let speed=now.saturating_sub(last).saturating_mul(5);
+                    last=now;
+                    let pct=(u128::from(now.min(total))*100).checked_div(u128::from(total)).unwrap_or(0);
+                    printer.progress(&format!(
+                        "{label}  {pct}%  {}/{}  {}/s",
+                        file::format_size(now),file::format_size(total),file::format_speed(speed)
+                    ));
+                }
             }
-        })
+        }
     };
-
-    let outcome = job::run(&client, &req, &opts, progress, &control).await;
     let interrupts = r.hub.hits();
-    ticker.abort();
-    printer.progress_done();
-    r.hub.detach();
+    active.finish(&outcome);
+    drop(active);
     if interrupts > 0 && matches!(outcome, JobOutcome::Paused) {
         printer.diag(&format!(
             "任务 {task_id} 已暂停：断点已保留，用 task resume {task_id} 继续"
         ));
     }
 
-    // 回写任务表：这里是状态机的唯一写入口
-    match &outcome {
-        JobOutcome::Completed => {
-            r.tasks.transition(task_id, TaskStatus::Completed);
-            r.tasks.update(task_id, |t| {
-                t.status = TaskStatus::Completed;
-                t.progress = 100.0;
-                t.bytes_done = t.file_size;
-                t.speed = 0;
-                t.error = None;
-            });
-        }
-        JobOutcome::Paused => {
-            r.tasks.transition(task_id, TaskStatus::Paused);
-            r.tasks.update(task_id, |t| t.speed = 0);
-        }
-        JobOutcome::Canceled => {
-            r.tasks.transition(task_id, TaskStatus::Canceled);
-            r.tasks.update(task_id, |t| t.speed = 0);
-        }
-        JobOutcome::Failed(msg) => {
-            r.tasks.transition(task_id, TaskStatus::Failed);
-            r.tasks.update(task_id, |t| {
-                t.status = TaskStatus::Failed;
-                t.speed = 0;
-                t.error = Some(msg.clone());
-            });
-        }
-    }
-    // 关窗级别的收尾：把去抖掉的进度立即落盘
-    r.tasks.flush_progress();
     Ok(outcome)
 }
 
@@ -543,8 +519,6 @@ fn task_pause(r: &mut Runner, id: u64) -> CliResult<Output> {
         ));
     }
     r.tasks.transition(id, TaskStatus::Paused);
-    r.tasks.update(id, |t| t.speed = 0);
-    r.tasks.flush_progress();
     let after = get_task(r, id)?;
     Ok(Output::new(
         table::task_value(&after),
@@ -564,6 +538,15 @@ async fn task_resume(r: &mut Runner, id: u64, no_wait: bool) -> CliResult<Output
         return Err(CliError::new(
             ErrorCode::Conflict,
             format!("任务 {} 当前状态是 {}，无法继续", id, t.status.as_key()),
+        ));
+    }
+    // 无归属的旧任务可继续离线登记，已绑定的任务必须先验证账号和空间。
+    if let Some(client) = r.ctx.service.client() {
+        t.check_scope(&client)?;
+    } else if !no_wait || t.scope.is_bound() {
+        return Err(CliError::new(
+            ErrorCode::AuthRequired,
+            "尚未登录，请先执行 login",
         ));
     }
     // Paused → Pending 不在状态机合法边里（它是「重新排队」而不是状态推进），
@@ -606,8 +589,6 @@ fn task_cancel(r: &mut Runner, id: u64) -> CliResult<Output> {
         ));
     }
     r.tasks.transition(id, TaskStatus::Canceled);
-    r.tasks.update(id, |t| t.speed = 0);
-    r.tasks.flush_progress();
     let after = get_task(r, id)?;
     Ok(Output::new(
         table::task_value(&after),
@@ -656,5 +637,34 @@ mod tests {
         assert_eq!(outcome_status(&JobOutcome::Paused), "paused");
         assert_eq!(outcome_status(&JobOutcome::Canceled), "canceled");
         assert_eq!(outcome_status(&JobOutcome::Failed("x".into())), "failed");
+    }
+
+    #[tokio::test]
+    async fn timeout_drop_preserves_resume_state_and_detaches_control() {
+        let r = Runner::new(
+            crate::context::Context::for_test(false, true),
+            crate::interrupt::InterruptHub::new(),
+        );
+        let task = Task::pending(
+            TaskDirection::Upload,
+            "test".into(),
+            100,
+            "test".into(),
+            "root".into(),
+        );
+        let (id, _) = add_task(&r, task).await.unwrap();
+        let control = {
+            let active = RunningJob::start(&r, id).unwrap();
+            r.tasks.set_progress(id, 23, 100, 1000);
+            active.control.clone()
+        };
+        let row = r.tasks.get(id).unwrap();
+        assert_eq!(row.status, TaskStatus::Paused);
+        assert_eq!(row.bytes_done, 23);
+        assert_eq!(row.speed, 0);
+        assert_eq!(r.hub.hits(), 0);
+        r.hub.on_interrupt();
+        r.hub.on_interrupt();
+        assert!(!control.is_canceled());
     }
 }

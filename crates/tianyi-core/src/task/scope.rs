@@ -21,6 +21,11 @@ enum Version {
 }
 
 impl TaskScope {
+    /// 是否需要在恢复或重新排队前提供已登录的客户端。
+    pub fn is_bound(&self) -> bool {
+        self.owner.is_some()
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.owner.is_none() && self.version.is_none()
     }
